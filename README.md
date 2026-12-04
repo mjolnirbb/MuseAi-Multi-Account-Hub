@@ -6,11 +6,14 @@ Unofficial multi-account app for [muse.ai](https://muse.ai), built for logging i
 
 ## Features
 
-- Starts with a single account; add more with the **+** button
+- Starts with a single account; add more with the **+** icon in the top bar
 - Each account has its own isolated session, so logins never mix
 - Sessions persist on the device, no repeated logins
-- Long-press a tab to rename or delete an account
-- Only one WebView is loaded at a time, which keeps memory usage low on budget phones
+- Compact top bar with small colored account icons and names; tap to switch, long-press to reload, rename, or delete
+- Small switch to keep **all accounts loaded at once** (uses more RAM); off keeps only the selected account loaded
+- Smooth crossfade between accounts, no URL bar, no zoom or overscroll glow, loading progress bar, follows system light/dark mode
+- Optional **background mode**: after you agree on first launch, a foreground service keeps your accounts connected even after the app is cleared from recents. Android settings always win: Force stop or restricting background activity stops it, and the app does not work around that
+- Back button sends the app to the background instead of closing it
 
 ## Known limitations
 
@@ -25,6 +28,16 @@ Unofficial multi-account app for [muse.ai](https://muse.ai), built for logging i
 3. When it finishes, download the **MuseHub-apk** artifact and extract `app-debug.apk`.
 4. Copy it to your phone and install it (allow "install from unknown sources").
 
+## Cara pasang (Bahasa Indonesia)
+
+1. Upload seluruh isi repository ini ke akun GitHub kamu.
+2. Buka tab **Actions** dan tunggu **Build APK** selesai (centang hijau, sekitar 3-5 menit).
+3. Unduh artifact **MuseHub-apk**, ekstrak, lalu kirim `app-debug.apk` ke HP.
+4. Install di HP, buka aplikasinya, ketuk tab akun untuk login, dan tekan **+** untuk menambah akun.
+
+## Build from source
+
+Open the project in Android Studio and run it, or use `gradle assembleDebug` (Gradle 8.7, JDK 17). The target site is set by `MUSE_URL` in `Hub.kt`.
 
 ## License
 
