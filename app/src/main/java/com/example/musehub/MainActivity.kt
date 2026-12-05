@@ -34,13 +34,14 @@ import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewFeature
 
 class MainActivity : Activity() {
-    private class Slot(val root: LinearLayout, val avatar: TextView, val label: TextView)
+    private class Slot(val root: LinearLayout, val avatar: TextView, val label: TextView, val dot: View)
 
     private val slots = mutableMapOf<Int, Slot>()
     private val revealed = mutableSetOf<Int>()
     private var currentId = -1
     private var allActive = false
     private var bgEnabled = false
+    private var resumedFlag = false
 
     private lateinit var container: FrameLayout
     private lateinit var strip: LinearLayout
@@ -116,6 +117,7 @@ class MainActivity : Activity() {
 
         allSwitch.setOnCheckedChangeListener { _, checked -> setAllActive(checked) }
         Hub.onProgress = { id, p -> onProgress(id, p) }
+        Hub.onUnread = { runOnUiThread { updateBadges() } }
 
         if (!multi) {
             toast("WebView HP ini belum mendukung multi-akun. Update Android System WebView di Play Store.", true)
@@ -124,7 +126,17 @@ class MainActivity : Activity() {
         val last = prefs.getInt("last", Hub.accounts.first().id)
         open(Hub.accounts.firstOrNull { it.id == last }?.id ?: Hub.accounts.first().id)
 
-        if (bgEnabled) startKeepAlive() else window.decorView.post { askBackgroundConsent() }
+        if (bgEnabled) {
+            startKeepAlive()
+            if (Build.VERSION.SDK_INT >= 33 &&
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
+            }
+        } else {
+            window.decorView.post { askBackgroundConsent() }
+        }
+        handleIntent(intent)
     }
 
     @Suppress("DEPRECATION")
@@ -182,9 +194,20 @@ class MainActivity : Activity() {
                 setOnLongClickListener { showMenu(acc); true }
             }
             item.addView(lb, LinearLayout.LayoutParams(dp(46), WRAP_CONTENT))
-            item.addView(av, LinearLayout.LayoutParams(dp(28), dp(28)).apply { topMargin = dp(2) })
+            val dot = View(this).apply {
+                visibility = View.GONE
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor("#E5484D"))
+                    setStroke(dp(1), bg)
+                }
+            }
+            val box = FrameLayout(this)
+            box.addView(av, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            box.addView(dot, FrameLayout.LayoutParams(dp(10), dp(10), Gravity.TOP or Gravity.END))
+            item.addView(box, LinearLayout.LayoutParams(dp(28), dp(28)).apply { topMargin = dp(2) })
             strip.addView(item, LinearLayout.LayoutParams(dp(50), WRAP_CONTENT))
-            slots[acc.id] = Slot(item, av, lb)
+            slots[acc.id] = Slot(item, av, lb, dot)
         }
 
         val plusItem = LinearLayout(this).apply {
@@ -208,6 +231,7 @@ class MainActivity : Activity() {
         strip.addView(plusItem, LinearLayout.LayoutParams(dp(50), WRAP_CONTENT))
 
         updateSelection(false)
+        updateBadges()
         if (animateId != -1) {
             slots[animateId]?.root?.let {
                 it.scaleX = 0f
@@ -241,6 +265,14 @@ class MainActivity : Activity() {
         }
     }
 
+    // Titik merah di ikon akun yang punya notifikasi belum dilihat.
+    private fun updateBadges() {
+        Hub.accounts.forEach { acc ->
+            val s = slots[acc.id] ?: return@forEach
+            s.dot.visibility = if (Hub.hasUnread(acc.id) && acc.id != currentId) View.VISIBLE else View.GONE
+        }
+    }
+
     // ---------- dialog akun ----------
     private fun askNewAccount() {
         if (!multi && Hub.accounts.isNotEmpty()) {
@@ -267,15 +299,36 @@ class MainActivity : Activity() {
     }
 
     private fun showMenu(acc: Acc) {
+        val capture = Hub.captureEnabled(this)
         AlertDialog.Builder(this)
             .setTitle(acc.name)
-            .setItems(arrayOf("Muat ulang", "Ganti nama", "Hapus akun")) { _, which ->
+            .setItems(
+                arrayOf(
+                    "Muat ulang",
+                    "Ganti nama",
+                    "Info notifikasi",
+                    if (capture) "Matikan tangkap notifikasi" else "Aktifkan tangkap notifikasi",
+                    "Hapus akun"
+                )
+            ) { _, which ->
                 when (which) {
                     0 -> {
                         if (acc.id != currentId) open(acc.id)
                         Hub.view(acc.id)?.reload()
                     }
                     1 -> rename(acc)
+                    2 -> AlertDialog.Builder(this)
+                        .setTitle("Info notifikasi: ${acc.name}")
+                        .setMessage(Hub.info(this, acc.id))
+                        .setPositiveButton("Tutup", null)
+                        .show()
+                    3 -> {
+                        Hub.setCapture(this, !capture)
+                        Hub.destroyAll()
+                        revealed.clear()
+                        open(currentId)
+                        toast(if (capture) "Tangkap notifikasi dimatikan" else "Tangkap notifikasi diaktifkan", false)
+                    }
                     else -> confirmDelete(acc)
                 }
             }
@@ -324,12 +377,15 @@ class MainActivity : Activity() {
     private fun open(id: Int) {
         prefs.edit().putInt("last", id).apply()
         currentId = id
+        if (resumedFlag) Hub.visibleAccountId = id
+        Hub.clearUnread(id)
         if (allActive) Hub.accounts.forEach { attachView(it.id) } else attachView(id)
         val target = Hub.view(id) ?: return
         container.bringChildToFront(target)
         progress.visibility = View.INVISIBLE
         if (id in revealed) fadeInCurrent()
         updateSelection(true)
+        updateBadges()
     }
 
     @Suppress("DEPRECATION")
@@ -451,20 +507,39 @@ class MainActivity : Activity() {
         Toast.makeText(this, s, if (long) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
     }
 
+    // Ketuk notifikasi: langsung buka akun yang sesuai.
+    private fun handleIntent(i: Intent?) {
+        val id = i?.getIntExtra("account_id", -1) ?: -1
+        if (id != -1 && Hub.accounts.any { it.id == id }) open(id)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntent(intent)
+    }
+
     // ---------- siklus hidup ----------
     override fun onPause() {
         // Tanpa mode latar belakang: jeda halaman saat app disembunyikan (hemat baterai).
         if (!bgEnabled) Hub.ids().forEach { Hub.view(it)?.onPause() }
+        resumedFlag = false
+        Hub.visibleAccountId = -1
         super.onPause()
     }
 
     override fun onResume() {
         super.onResume()
+        resumedFlag = true
+        Hub.visibleAccountId = currentId
+        Hub.clearUnread(currentId)
         Hub.ids().forEach { Hub.view(it)?.onResume() }
     }
 
     override fun onDestroy() {
         Hub.onProgress = null
+        Hub.onUnread = null
+        Hub.visibleAccountId = -1
         // Halaman dilepas dari layar tapi tetap hidup di Hub (dan dijaga service kalau diizinkan).
         Hub.detachAll(this)
         if (!bgEnabled && isFinishing) Hub.destroyAll()
