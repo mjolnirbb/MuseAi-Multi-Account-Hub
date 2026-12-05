@@ -15,9 +15,12 @@ Unofficial multi-account app for [muse.ai](https://muse.ai), built for logging i
 - Optional **background mode**: after you agree on first launch, a foreground service keeps your accounts connected even after the app is cleared from recents. Android settings always win: Force stop or restricting background activity stops it, and the app does not work around that
 - Back button sends the app to the background instead of closing it
 
+## Update
+- Notifications per account: tap one to open the right account, and a red dot marks accounts with unseen alerts
+
 ## Installation
-Download apk and instal.
-done.
+Download the latest APK from the Releases page and install it.
+Enjoy.
 
 ## License
 
