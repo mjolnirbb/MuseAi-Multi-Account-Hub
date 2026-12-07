@@ -8,13 +8,25 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 
 // Menjaga proses dan halaman akun tetap hidup di latar belakang,
 // termasuk setelah aplikasi dibersihkan dari daftar aplikasi terbaru.
 // Berjalan hanya setelah pengguna menyetujuinya. Pengaturan HP tetap berlaku:
 // Paksa berhenti atau pembatasan latar belakang akan menghentikannya.
 class KeepAliveService : Service() {
+    private val handler = Handler(Looper.getMainLooper())
+    // Hanya membangunkan listener di dalam halaman. Deteksi notifikasi sendiri dilakukan
+    // oleh script di Hub (satu sumber), supaya tidak ada dua pendeteksi yang saling rebutan.
+    private val tickRunnable = object : Runnable {
+        override fun run() {
+            Hub.tickAll()
+            handler.postDelayed(this, 30_000)
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -48,12 +60,22 @@ class KeepAliveService : Service() {
         val p = getSharedPreferences("hub", MODE_PRIVATE)
         if (Hub.accounts.isNotEmpty()) {
             if (p.getBoolean("all", false)) {
-                Hub.accounts.forEach { Hub.ensure(this, it.id) }
+                Hub.accounts.forEach { acc -> Hub.ensure(this, acc.id) }
             } else {
                 val last = p.getInt("last", Hub.accounts.first().id)
-                Hub.ensure(this, Hub.accounts.firstOrNull { it.id == last }?.id ?: Hub.accounts.first().id)
+                val acc = Hub.accounts.firstOrNull { it.id == last } ?: Hub.accounts.first()
+                Hub.ensure(this, acc.id)
             }
         }
+
+        handler.removeCallbacks(tickRunnable)
+        handler.postDelayed(tickRunnable, 30_000)
+
         return START_STICKY
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        handler.removeCallbacks(tickRunnable)
     }
 }

@@ -17,6 +17,7 @@ Unofficial multi-account app for [muse.ai](https://muse.ai), built for logging i
 
 ## Update
 - Notifications per account: tap one to open the right account, and a red dot marks accounts with unseen alerts
+- Quieter notifications: only the AI's final reply and Allow/Deny approval requests notify. Small toasts and intermediate agent steps are ignored, and each account gets at most one message notification every 20 seconds (the red dot still marks every new alert)
 
 ## Installation
 Download the latest APK from the Releases page and install it.

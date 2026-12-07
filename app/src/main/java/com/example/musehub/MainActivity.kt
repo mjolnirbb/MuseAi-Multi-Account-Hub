@@ -126,14 +126,12 @@ class MainActivity : Activity() {
         val last = prefs.getInt("last", Hub.accounts.first().id)
         open(Hub.accounts.firstOrNull { it.id == last }?.id ?: Hub.accounts.first().id)
 
-        if (bgEnabled) {
-            startKeepAlive()
-            if (Build.VERSION.SDK_INT >= 33 &&
-                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-            ) {
-                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
-            }
-        } else {
+        if (bgEnabled) startKeepAlive()
+        // Android 13+: tanpa izin ini tidak ada notifikasi sama sekali, termasuk kalau
+        // pengguna memilih "Nanti saja" pada mode latar belakang.
+        if (needsNotificationPermission()) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
+        } else if (!bgEnabled) {
             window.decorView.post { askBackgroundConsent() }
         }
         handleIntent(intent)
@@ -379,6 +377,7 @@ class MainActivity : Activity() {
         currentId = id
         if (resumedFlag) Hub.visibleAccountId = id
         Hub.clearUnread(id)
+        NotificationHelper.cancelForAccount(this, id)
         if (allActive) Hub.accounts.forEach { attachView(it.id) } else attachView(id)
         val target = Hub.view(id) ?: return
         container.bringChildToFront(target)
@@ -481,7 +480,12 @@ class MainActivity : Activity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == 1) requestBatteryExemption()
+        if (requestCode == 2 && !bgEnabled) askBackgroundConsent()
     }
+
+    private fun needsNotificationPermission(): Boolean =
+        Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
 
     private fun requestBatteryExemption() {
         try {
@@ -509,7 +513,8 @@ class MainActivity : Activity() {
 
     // Ketuk notifikasi: langsung buka akun yang sesuai.
     private fun handleIntent(i: Intent?) {
-        val id = i?.getIntExtra("account_id", -1) ?: -1
+        val id = i?.getIntExtra("open_account_id", -1)?.takeIf { it != -1 }
+            ?: i?.getIntExtra("account_id", -1) ?: -1
         if (id != -1 && Hub.accounts.any { it.id == id }) open(id)
     }
 
@@ -533,6 +538,7 @@ class MainActivity : Activity() {
         resumedFlag = true
         Hub.visibleAccountId = currentId
         Hub.clearUnread(currentId)
+        if (currentId != -1) NotificationHelper.cancelForAccount(this, currentId)
         Hub.ids().forEach { Hub.view(it)?.onResume() }
     }
 
