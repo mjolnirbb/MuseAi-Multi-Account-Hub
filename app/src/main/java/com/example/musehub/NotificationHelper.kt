@@ -1,4 +1,4 @@
-package com.example.musehub
+﻿package com.example.musehub
 
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -9,23 +9,22 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 
 object NotificationHelper {
-    // ID channel baru (v2) karena importance channel lama tidak bisa diubah setelah dibuat.
-    private const val CH_MESSAGES = "muse_messages_v2"
-    private const val CH_APPROVALS = "muse_approvals_v2"
-    private const val OLD_CHANNEL = "muse_notifications"
+    private const val CH_MESSAGES = "muse_messages_v3"
+    private const val CH_APPROVALS = "muse_approvals_v3"
     private const val ID_BASE = 10_000
 
-    // Pesan biasa dan approval punya ID sendiri per akun, jadi approval tidak tertimpa pesan.
     private fun notifId(accountId: Int, approval: Boolean) =
         ID_BASE + accountId * 2 + if (approval) 1 else 0
 
     fun initChannels(ctx: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val nm = ctx.getSystemService(NotificationManager::class.java)
-        nm.deleteNotificationChannel(OLD_CHANNEL)
+        nm.deleteNotificationChannel("muse_notifications")
+        nm.deleteNotificationChannel("muse_messages_v2")
+        nm.deleteNotificationChannel("muse_approvals_v2")
         nm.createNotificationChannel(
-            NotificationChannel(CH_MESSAGES, "Pesan Muse", NotificationManager.IMPORTANCE_HIGH).apply {
-                description = "Pesan baru dari akun Muse.ai"
+            NotificationChannel(CH_MESSAGES, "Pesan Muse", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                description = "Pesan baru selesai dari akun Muse.ai"
                 enableVibration(true)
             }
         )
@@ -65,13 +64,13 @@ object NotificationHelper {
             .setStyle(NotificationCompat.BigTextStyle().bigText(message))
             .setContentIntent(pi)
             .setAutoCancel(true)
-            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setOnlyAlertOnce(!approval)
+            .setCategory(if (approval) NotificationCompat.CATEGORY_CALL else NotificationCompat.CATEGORY_MESSAGE)
+            .setPriority(if (approval) NotificationCompat.PRIORITY_MAX else NotificationCompat.PRIORITY_DEFAULT)
             .build()
         nm.notify(id, n)
     }
 
-    // Dipanggil saat pengguna membuka akun tersebut: notifikasinya sudah tidak relevan.
     fun cancelForAccount(ctx: Context, accountId: Int) {
         val nm = ctx.applicationContext.getSystemService(NotificationManager::class.java)
         nm.cancel(notifId(accountId, false))

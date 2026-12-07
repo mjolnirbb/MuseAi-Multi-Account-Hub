@@ -1,4 +1,4 @@
-package com.example.musehub
+﻿package com.example.musehub
 
 import android.Manifest
 import android.app.Activity
@@ -22,6 +22,8 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -34,6 +36,10 @@ import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewFeature
 
 class MainActivity : Activity() {
+    companion object {
+        private const val FILE_CHOOSER_REQ = 1001
+    }
+
     private class Slot(val root: LinearLayout, val avatar: TextView, val label: TextView, val dot: View)
 
     private val slots = mutableMapOf<Int, Slot>()
@@ -42,6 +48,7 @@ class MainActivity : Activity() {
     private var allActive = false
     private var bgEnabled = false
     private var resumedFlag = false
+    private var filePathCallback: ValueCallback<Array<Uri>>? = null
 
     private lateinit var container: FrameLayout
     private lateinit var strip: LinearLayout
@@ -79,7 +86,6 @@ class MainActivity : Activity() {
             fitsSystemWindows = true
         }
 
-        // ----- header: ikon akun kecil + switch kecil -----
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -118,6 +124,7 @@ class MainActivity : Activity() {
         allSwitch.setOnCheckedChangeListener { _, checked -> setAllActive(checked) }
         Hub.onProgress = { id, p -> onProgress(id, p) }
         Hub.onUnread = { runOnUiThread { updateBadges() } }
+        Hub.onFileChooser = { callback, params -> launchFileChooser(callback, params) }
 
         if (!multi) {
             toast("WebView HP ini belum mendukung multi-akun. Update Android System WebView di Play Store.", true)
@@ -127,14 +134,56 @@ class MainActivity : Activity() {
         open(Hub.accounts.firstOrNull { it.id == last }?.id ?: Hub.accounts.first().id)
 
         if (bgEnabled) startKeepAlive()
-        // Android 13+: tanpa izin ini tidak ada notifikasi sama sekali, termasuk kalau
-        // pengguna memilih "Nanti saja" pada mode latar belakang.
         if (needsNotificationPermission()) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
         } else if (!bgEnabled) {
             window.decorView.post { askBackgroundConsent() }
         }
         handleIntent(intent)
+    }
+
+    private fun launchFileChooser(
+        callback: ValueCallback<Array<Uri>>,
+        params: WebChromeClient.FileChooserParams?
+    ): Boolean {
+        filePathCallback?.onReceiveValue(null)
+        filePathCallback = callback
+        return try {
+            val intent = params?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+            }
+            if (params?.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE) {
+                intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }
+            startActivityForResult(Intent.createChooser(intent, "Pilih File"), FILE_CHOOSER_REQ)
+            true
+        } catch (e: Exception) {
+            filePathCallback = null
+            toast("Gagal membuka pemilih file di HP.", false)
+            false
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == FILE_CHOOSER_REQ) {
+            val cb = filePathCallback ?: return
+            filePathCallback = null
+            if (resultCode != RESULT_OK || data == null) {
+                cb.onReceiveValue(null)
+                return
+            }
+            val clip = data.clipData
+            if (clip != null && clip.itemCount > 0) {
+                val uris = Array(clip.itemCount) { i -> clip.getItemAt(i).uri }
+                cb.onReceiveValue(uris)
+            } else {
+                val uri = data.data
+                cb.onReceiveValue(if (uri != null) arrayOf(uri) else null)
+            }
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -147,7 +196,6 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------- ikon akun di atas ----------
     private fun initialOf(name: String): String {
         val m = Regex("""^Akun\s*(\d+)$""", RegexOption.IGNORE_CASE).find(name.trim())
         if (m != null) return m.groupValues[1]
@@ -263,7 +311,6 @@ class MainActivity : Activity() {
         }
     }
 
-    // Titik merah di ikon akun yang punya notifikasi belum dilihat.
     private fun updateBadges() {
         Hub.accounts.forEach { acc ->
             val s = slots[acc.id] ?: return@forEach
@@ -271,7 +318,6 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------- dialog akun ----------
     private fun askNewAccount() {
         if (!multi && Hub.accounts.isNotEmpty()) {
             toast("Tidak bisa tambah akun: update Android System WebView dulu.", true)
@@ -371,7 +417,6 @@ class MainActivity : Activity() {
         open(next)
     }
 
-    // ---------- buka akun, dengan transisi halus ----------
     private fun open(id: Int) {
         prefs.edit().putInt("last", id).apply()
         currentId = id
@@ -417,7 +462,6 @@ class MainActivity : Activity() {
         }
     }
 
-    // Mode hemat: setelah akun baru tampil, halaman akun lain dilepas dari memori.
     private fun cleanupOthers() {
         Hub.ids().filter { it != currentId }.forEach {
             revealed.remove(it)
@@ -433,7 +477,6 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------- switch "semua akun aktif" ----------
     private fun setAllActive(on: Boolean) {
         allActive = on
         prefs.edit().putBoolean("all", on).apply()
@@ -449,7 +492,6 @@ class MainActivity : Activity() {
         open(currentId)
     }
 
-    // ---------- latar belakang (dengan persetujuan pengguna) ----------
     private fun askBackgroundConsent() {
         AlertDialog.Builder(this)
             .setTitle("Jalankan di latar belakang?")
@@ -499,7 +541,6 @@ class MainActivity : Activity() {
     }
 
     private fun startKeepAlive() {
-        // Hormati pengaturan HP: kalau pengguna membatasi latar belakang untuk app ini, jangan dipaksa.
         if (Build.VERSION.SDK_INT >= 28) {
             val am = getSystemService(ActivityManager::class.java)
             if (am != null && am.isBackgroundRestricted) return
@@ -511,7 +552,6 @@ class MainActivity : Activity() {
         Toast.makeText(this, s, if (long) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
     }
 
-    // Ketuk notifikasi: langsung buka akun yang sesuai.
     private fun handleIntent(i: Intent?) {
         val id = i?.getIntExtra("open_account_id", -1)?.takeIf { it != -1 }
             ?: i?.getIntExtra("account_id", -1) ?: -1
@@ -524,9 +564,7 @@ class MainActivity : Activity() {
         handleIntent(intent)
     }
 
-    // ---------- siklus hidup ----------
     override fun onPause() {
-        // Tanpa mode latar belakang: jeda halaman saat app disembunyikan (hemat baterai).
         if (!bgEnabled) Hub.ids().forEach { Hub.view(it)?.onPause() }
         resumedFlag = false
         Hub.visibleAccountId = -1
@@ -545,8 +583,8 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         Hub.onProgress = null
         Hub.onUnread = null
+        Hub.onFileChooser = null
         Hub.visibleAccountId = -1
-        // Halaman dilepas dari layar tapi tetap hidup di Hub (dan dijaga service kalau diizinkan).
         Hub.detachAll(this)
         if (!bgEnabled && isFinishing) Hub.destroyAll()
         super.onDestroy()
@@ -555,7 +593,6 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         val w = Hub.view(currentId)
-        // Back: mundur di halaman; kalau sudah mentok, app ke background (tidak ditutup).
         if (w != null && w.canGoBack()) w.goBack() else moveTaskToBack(true)
     }
 }
