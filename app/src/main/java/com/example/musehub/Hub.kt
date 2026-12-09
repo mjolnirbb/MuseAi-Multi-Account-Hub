@@ -1,0 +1,870 @@
+package com.example.musehub
+
+import android.app.AlertDialog
+import android.content.Context
+import android.content.Intent
+import android.content.MutableContextWrapper
+import android.graphics.Color
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.os.Message
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+
+const val MUSE_URL = "https://muse.ai"
+const val DEFAULT_BROWSER_URL = "https://www.google.com"
+
+private val MUSE_HOSTS = listOf(
+    "muse.ai", "firebaseapp.com", "googleapis.com", "accounts.google.com"
+)
+
+private val BRIDGE_JS = """
+(function(){
+  if (window.__museHub) return;
+  window.__museHub = true;
+  function send(o){ try { MuseBridge.postMessage(JSON.stringify(o)); } catch(e){} }
+
+  var pendingReq = {};
+  var reqSeq = 1;
+  window.__mhBrowserReply = function(reqId, resJson) {
+    var cb = pendingReq[reqId];
+    if (cb) { delete pendingReq[reqId]; cb(resJson); }
+  };
+  window.MuseBrowser = {
+    exec: function(cmd) {
+      return new Promise(function(resolve) {
+        var id = 'req_' + (reqSeq++);
+        pendingReq[id] = function(raw) {
+          try { resolve(JSON.parse(raw)); } catch(e) { resolve({ok:false, error:String(raw)}); }
+        };
+        send(Object.assign({t:'browser_cmd', reqId: id}, cmd || {}));
+      });
+    },
+    open: function(url) { return this.exec({action:'open', url:url}); },
+    getText: function() { return this.exec({action:'get_text'}); },
+    getHtml: function() { return this.exec({action:'get_html'}); },
+    evalJs: function(code) { return this.exec({action:'eval_js', script:code}); }
+  };
+
+  function N(title, opts){
+    opts = opts || {};
+    this.title = title; this.body = opts.body || ''; this.tag = opts.tag || '';
+    if (!title && !opts.body) return;
+    send({t:'n', title:String(title||''), body:String(opts.body||''), tag:String(opts.tag||'')});
+  }
+  N.permission = 'granted';
+  N.requestPermission = function(cb){ if (typeof cb === 'function') cb('granted'); return Promise.resolve('granted'); };
+  N.prototype.close = function(){};
+  N.prototype.addEventListener = function(){};
+  N.prototype.removeEventListener = function(){};
+  try { Object.defineProperty(window, 'Notification', {value: N, configurable: true, writable: true}); } catch(e) { window.Notification = N; }
+  try {
+    if (window.ServiceWorkerRegistration) {
+      ServiceWorkerRegistration.prototype.showNotification = function(title, opts){
+        opts = opts || {};
+        if (!title && !opts.body) return Promise.resolve();
+        send({t:'n', title:String(title||''), body:String(opts.body||''), tag:String(opts.tag||'')});
+        return Promise.resolve();
+      };
+    }
+  } catch(e) {}
+  var vis = false;
+  try {
+    Object.defineProperty(document, 'hidden', {configurable: true, get: function(){ return !vis; }});
+    Object.defineProperty(document, 'visibilityState', {configurable: true, get: function(){ return vis ? 'visible' : 'hidden'; }});
+    document.hasFocus = function(){ return vis; };
+  } catch(e) {}
+  window.__mhSetVisible = function(v){
+    v = !!v;
+    if (vis === v) return;
+    vis = v;
+    try {
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new Event(v ? 'focus' : 'blur'));
+    } catch(e) {}
+  };
+  var last = null;
+  function chk(){
+    var t = document.title || '';
+    if (t !== last) {
+      last = t;
+      var m = /^\((\d+)\)/.exec(t);
+      send({t:'title', title:t, n: m ? parseInt(m[1], 10) : 0});
+    }
+  }
+  setInterval(chk, 2000);
+})();
+""".trimIndent()
+
+private val DOM_JS = """
+(function () {
+  if (window.__museNotifInstalled) return;
+  window.__museNotifInstalled = true;
+
+  var MESSAGE_STABLE_MS = 3500;
+  var APPROVAL_STABLE_MS = 500;
+  var QUIET_INITIAL_MS = 5000;
+  var QUIET_NAV_MS = 2500;
+
+  var MESSAGE_SELECTORS = [
+    '[data-message-item="true"][data-message-role="assistant"]',
+    '[data-message-item="true"][data-message-side="agent"]'
+  ];
+  var CONTAINER_SELECTOR = '[role="dialog"],[aria-modal="true"],[role="alertdialog"],[data-message-item]';
+  var BUTTON_SELECTOR = 'button,[role="button"],a,[tabindex],[class*="btn"],[class*="button"]';
+  var ALLOW_RE = /^(always\s+|allow\s+)?(allow|approve|izinkan|setujui|setuju)\b/i;
+  var DENY_RE = /^(deny|reject|decline|tolak)\b/i;
+
+  var seen = new WeakSet();
+  var handledApproval = new WeakMap();
+  var pending = new Map();
+  var sent = new Set();
+  var executedCmds = new Set();
+  var quietUntil = Date.now() + QUIET_INITIAL_MS;
+  var lastHref = location.href;
+
+  function clean(t) { return (t || '').replace(/\s+/g, ' ').trim(); }
+  function joinedText(root) {
+    var out = [];
+    try {
+      var tw = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+      var n;
+      while ((n = tw.nextNode())) {
+        var v = n.nodeValue;
+        if (v && v.trim()) out.push(v.trim());
+      }
+    } catch (e) { return clean(root.textContent); }
+    return clean(out.join(' '));
+  }
+  function messageText(el) {
+    return clean(joinedText(el).replace(/^assistant message:\s*/i, ''));
+  }
+
+  function checkBrowserTag(rawText) {
+    var m = /\[MUSE_BROWSER\]([\s\S]*?)\[\/MUSE_BROWSER\]/.exec(rawText);
+    if (!m) return;
+    var payload = m[1].trim();
+    if (executedCmds.has(payload)) return;
+    executedCmds.add(payload);
+    try {
+      var cmd = JSON.parse(payload);
+      window.MuseBridge.postMessage(JSON.stringify(Object.assign({t:'browser_tag'}, cmd)));
+    } catch (e) {}
+  }
+
+  function track(el, kind, title, text, stableMs) {
+    var p = pending.get(el);
+    if (p && p.kind === 'approval' && kind !== 'approval') return;
+    if (!p) {
+      pending.set(el, { kind: kind, title: title, text: text, at: Date.now(), stable: stableMs });
+      return;
+    }
+    if (kind === 'approval') { p.kind = 'approval'; p.title = title; p.stable = stableMs; }
+    if (p.text !== text) { p.text = text; p.at = Date.now(); }
+  }
+
+  function isGenerating() {
+    try {
+      return !!document.querySelector(
+        'button[aria-label*="stop" i],button[aria-label*="berhenti" i],[data-testid*="stop" i]');
+    } catch (e) { return false; }
+  }
+
+  function scanMessages(quiet) {
+    MESSAGE_SELECTORS.forEach(function (sel) {
+      var list;
+      try { list = document.querySelectorAll(sel); } catch (e) { return; }
+      if (!list.length) return;
+      var last = list[list.length - 1];
+      list.forEach(function (el) {
+        if (seen.has(el) || handledApproval.has(el)) return;
+        var pend = pending.get(el);
+        if (pend && pend.kind === 'approval') return;
+        if (quiet || el !== last) { seen.add(el); pending.delete(el); return; }
+        track(el, 'message', 'Muse AI selesai membalas', messageText(el), MESSAGE_STABLE_MS);
+      });
+    });
+  }
+
+  function isBtn(b, re) {
+    var t = joinedText(b);
+    return t.length > 0 && t.length <= 40 && re.test(t);
+  }
+
+  function approvalText(c) {
+    var t = '';
+    try {
+      var cl = c.cloneNode(true);
+      cl.querySelectorAll(BUTTON_SELECTOR).forEach(function (b) { b.remove(); });
+      t = joinedText(cl);
+    } catch (e) {}
+    return t || 'Muse membutuhkan persetujuan (Allow / Deny)';
+  }
+
+  var DIALOG_SELECTOR = '[role="dialog"],[aria-modal="true"],[role="alertdialog"]';
+  var ALLOW_WORD = /(allow|approve|izinkan|setujui)/i;
+  var DENY_WORD = /(deny|reject|decline|tolak)/i;
+
+  function scanApprovals() {
+    var containers = new Set();
+    document.querySelectorAll(DIALOG_SELECTOR).forEach(function (d) {
+      var t = joinedText(d);
+      if (ALLOW_WORD.test(t) && DENY_WORD.test(t)) containers.add(d);
+    });
+    document.querySelectorAll(BUTTON_SELECTOR).forEach(function (b) {
+      if (!isBtn(b, ALLOW_RE) && !isBtn(b, DENY_RE)) return;
+      var c = b.closest(CONTAINER_SELECTOR) || (b.parentElement && b.parentElement.parentElement);
+      if (c) containers.add(c);
+    });
+    containers.forEach(function (c) {
+      var hasAllow = false, hasDeny = false;
+      c.querySelectorAll(BUTTON_SELECTOR).forEach(function (b) {
+        if (isBtn(b, ALLOW_RE)) hasAllow = true;
+        if (isBtn(b, DENY_RE)) hasDeny = true;
+      });
+      var dialogMatch = false;
+      if (c.matches && c.matches(DIALOG_SELECTOR)) {
+        var ct = joinedText(c);
+        dialogMatch = ALLOW_WORD.test(ct) && DENY_WORD.test(ct);
+      }
+      if (!(hasAllow && hasDeny) && !dialogMatch) return;
+      var text = approvalText(c);
+      if (handledApproval.get(c) === text) return;
+      track(c, 'approval', 'Butuh Persetujuan', text, APPROVAL_STABLE_MS);
+    });
+  }
+
+  function flush() {
+    var now = Date.now();
+    pending.forEach(function (p, el) {
+      if (!el.isConnected) { pending.delete(el); return; }
+      if (p.kind === 'message' && isGenerating()) { p.at = now; return; }
+      if (now - p.at < p.stable) return;
+      pending.delete(el);
+      if (!p.text) return;
+      if (p.kind === 'approval') { handledApproval.set(el, p.text); seen.add(el); }
+      else {
+        seen.add(el);
+        checkBrowserTag(p.text);
+      }
+      var key = p.kind + '|' + p.text.slice(0, 120);
+      if (sent.has(key)) return;
+      sent.add(key);
+      if (sent.size > 300) sent.clear();
+      var body = p.text.length > 200 ? p.text.slice(0, 197) + '...' : p.text;
+      try {
+        window.MuseBridge.postMessage(JSON.stringify({ t: 'dom', kind: p.kind, title: p.title, body: body }));
+      } catch (e) {}
+    });
+  }
+
+  function scan() {
+    try {
+      if (location.href !== lastHref) {
+        lastHref = location.href;
+        quietUntil = Date.now() + QUIET_NAV_MS;
+        pending.clear();
+      }
+      scanMessages(Date.now() < quietUntil);
+      scanApprovals();
+      flush();
+    } catch (e) {}
+  }
+
+  var scheduled = false;
+  function schedule() {
+    if (scheduled) return;
+    scheduled = true;
+    setTimeout(function () { scheduled = false; scan(); }, 300);
+  }
+
+  function start() {
+    try {
+      new MutationObserver(schedule).observe(document.documentElement,
+        { childList: true, subtree: true, characterData: true });
+    } catch (e) {}
+    setInterval(scan, 1000);
+    window.__museTick = scan;
+  }
+
+  if (document.documentElement) start();
+  else document.addEventListener('DOMContentLoaded', start);
+})();
+""".trimIndent()
+
+class Acc(val id: Int, var name: String, var bridgeUrl: String = "")
+
+object Hub {
+    val accounts = mutableListOf<Acc>()
+    var onProgress: ((Int, Int) -> Unit)? = null
+    var onUnread: (() -> Unit)? = null
+    var onBrowserUrlChanged: ((Int, String) -> Unit)? = null
+    var onRequestOpenBrowser: ((Int, String?) -> Unit)? = null
+    var onFileChooser: ((ValueCallback<Array<Uri>>, WebChromeClient.FileChooserParams?) -> Boolean)? = null
+    var visibleAccountId: Int = -1
+        set(value) {
+            if (field != value) {
+                field = value
+                applyVisibility()
+            }
+        }
+
+    private val chatViews = mutableMapOf<Int, WebView>()
+    private val browserViews = mutableMapOf<Int, WebView>()
+    private val wrappers = mutableMapOf<Int, MutableContextWrapper>()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var loaded = false
+
+    private val unread = mutableMapOf<Int, Int>()
+    private val titleCount = mutableMapOf<Int, Int>()
+    private val titleSeen = mutableSetOf<Int>()
+    private val apiCount = mutableMapOf<Int, Int>()
+    private val titleEvents = mutableMapOf<Int, Int>()
+    private val lastTitle = mutableMapOf<Int, String>()
+    private val lastKey = mutableMapOf<Int, Pair<String, Long>>()
+    private val domCount = mutableMapOf<Int, Int>()
+    private val lastMessageAt = mutableMapOf<Int, Long>()
+    private const val MESSAGE_COOLDOWN_MS = 12_000L
+
+    private fun prefs(ctx: Context) =
+        ctx.applicationContext.getSharedPreferences("hub", Context.MODE_PRIVATE)
+
+    fun load(ctx: Context) {
+        if (loaded) return
+        accounts.clear()
+        val arr = JSONArray(prefs(ctx).getString("accounts", "[]"))
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            accounts.add(
+                Acc(
+                    o.getInt("id"),
+                    o.getString("name"),
+                    o.optString("bridgeUrl", "")
+                )
+            )
+        }
+        loaded = true
+    }
+
+    fun save(ctx: Context) {
+        val arr = JSONArray()
+        accounts.forEach {
+            arr.put(
+                JSONObject()
+                    .put("id", it.id)
+                    .put("name", it.name)
+                    .put("bridgeUrl", it.bridgeUrl)
+            )
+        }
+        prefs(ctx).edit().putString("accounts", arr.toString()).apply()
+    }
+
+    fun createAccount(ctx: Context, name: String): Acc {
+        val p = prefs(ctx)
+        val id = p.getInt("next", 1)
+        p.edit().putInt("next", id + 1).apply()
+        val acc = Acc(id, name)
+        accounts.add(acc)
+        save(ctx)
+        return acc
+    }
+
+    fun removeAccount(ctx: Context, acc: Acc) {
+        destroy(acc.id)
+        accounts.remove(acc)
+        unread.remove(acc.id)
+        save(ctx)
+    }
+
+    fun captureEnabled(ctx: Context): Boolean = prefs(ctx).getBoolean("capture", true)
+
+    fun setCapture(ctx: Context, on: Boolean) {
+        prefs(ctx).edit().putBoolean("capture", on).apply()
+    }
+
+    fun hasUnread(id: Int): Boolean = (unread[id] ?: 0) > 0
+
+    fun clearUnread(id: Int) {
+        if ((unread[id] ?: 0) != 0) {
+            unread[id] = 0
+            onUnread?.invoke()
+        }
+    }
+
+    fun info(ctx: Context, id: Int): String {
+        val on = captureEnabled(ctx)
+        val supported = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) &&
+            WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
+        val state = if (!on) "nonaktif" else if (supported) "aktif" else "tidak didukung WebView HP ini"
+        val bUrl = browserViews[id]?.url ?: "Belum dibuka"
+        return "Penangkap notifikasi: $state" +
+            "\nNotifikasi API web: ${apiCount[id] ?: 0} kali" +
+            "\nTerbaca dari chat/approval: ${domCount[id] ?: 0} kali" +
+            "\nURL Browser akun: $bUrl" +
+            "\nJudul halaman terakhir: ${lastTitle[id] ?: "-"}"
+    }
+
+    fun executeBrowserCommand(app: Context, id: Int, cmd: JSONObject, onResult: (JSONObject) -> Unit) {
+        mainHandler.post {
+            val bw = ensureBrowser(app, id)
+            val action = cmd.optString("action", "open").lowercase()
+            when (action) {
+                "open" -> {
+                    val rawUrl = cmd.optString("url").trim()
+                    if (rawUrl.isEmpty()) {
+                        onResult(JSONObject().put("ok", false).put("error", "URL kosong"))
+                        return@post
+                    }
+                    val target = if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) rawUrl else "https://$rawUrl"
+                    bw.loadUrl(target)
+                    onRequestOpenBrowser?.invoke(id, target)
+                    mainHandler.postDelayed({
+                        bw.evaluateJavascript("(document.body && document.body.innerText || '').slice(0, 3500)") { txt ->
+                            onResult(
+                                JSONObject()
+                                    .put("ok", true)
+                                    .put("url", bw.url ?: target)
+                                    .put("title", bw.title ?: "")
+                                    .put("text", cleanJsString(txt))
+                            )
+                        }
+                    }, 2500L)
+                }
+                "get_text" -> {
+                    bw.evaluateJavascript("(document.body && document.body.innerText || '').slice(0, 6000)") { txt ->
+                        onResult(
+                            JSONObject()
+                                .put("ok", true)
+                                .put("url", bw.url ?: "")
+                                .put("title", bw.title ?: "")
+                                .put("text", cleanJsString(txt))
+                        )
+                    }
+                }
+                "get_html" -> {
+                    bw.evaluateJavascript("(document.documentElement && document.documentElement.outerHTML || '').slice(0, 12000)") { html ->
+                        onResult(
+                            JSONObject()
+                                .put("ok", true)
+                                .put("url", bw.url ?: "")
+                                .put("html", cleanJsString(html))
+                        )
+                    }
+                }
+                "eval_js" -> {
+                    val script = cmd.optString("script")
+                    bw.evaluateJavascript(script) { res ->
+                        onResult(
+                            JSONObject()
+                                .put("ok", true)
+                                .put("url", bw.url ?: "")
+                                .put("result", cleanJsString(res))
+                        )
+                    }
+                }
+                "get_cookies" -> {
+                    val target = cmd.optString("url").ifEmpty { bw.url ?: "" }
+                    val cookies = CookieManager.getInstance().getCookie(target) ?: ""
+                    onResult(JSONObject().put("ok", true).put("url", target).put("cookies", cookies))
+                }
+                else -> {
+                    onResult(JSONObject().put("ok", false).put("error", "Action tidak dikenal: $action"))
+                }
+            }
+        }
+    }
+
+    private fun cleanJsString(raw: String?): String {
+        if (raw == null || raw == "null") return ""
+        return try {
+            JSONObject("{\"v\":$raw}").optString("v", raw)
+        } catch (e: Exception) {
+            raw.trim('"')
+        }
+    }
+
+    private fun injectResultToMuseChat(id: Int, resultJson: JSONObject) {
+        val cw = chatViews[id] ?: return
+        val summary = "[HASIL_BROWSER_HP]\n" + resultJson.toString(2).take(3800)
+        val escaped = JSONObject.quote(summary)
+        val js = """
+            (function(){
+              var box = document.querySelector('textarea, [contenteditable="true"]');
+              if (!box) return;
+              if (box.tagName === 'TEXTAREA' || box.tagName === 'INPUT') {
+                var setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+                setter.call(box, $escaped);
+                box.dispatchEvent(new Event('input', {bubbles: true}));
+              } else {
+                box.innerText = $escaped;
+                box.dispatchEvent(new Event('input', {bubbles: true}));
+              }
+            })();
+        """.trimIndent()
+        cw.evaluateJavascript(js, null)
+    }
+
+    private fun handleMessage(app: Context, id: Int, data: String?) {
+        if (data == null) return
+        try {
+            val o = JSONObject(data)
+            when (o.optString("t")) {
+                "browser_cmd" -> {
+                    val reqId = o.optString("reqId")
+                    executeBrowserCommand(app, id, o) { res ->
+                        val cw = chatViews[id] ?: return@executeBrowserCommand
+                        val quoted = JSONObject.quote(res.toString())
+                        cw.evaluateJavascript("window.__mhBrowserReply && window.__mhBrowserReply('$reqId', $quoted)", null)
+                    }
+                }
+                "browser_tag" -> {
+                    executeBrowserCommand(app, id, o) { res ->
+                        injectResultToMuseChat(id, res)
+                    }
+                }
+                "n" -> {
+                    apiCount[id] = (apiCount[id] ?: 0) + 1
+                    if ((domCount[id] ?: 0) == 0) {
+                        alert(app, id, o.optString("title"), o.optString("body"), "api", 1, false)
+                    }
+                }
+                "dom" -> {
+                    val approval = o.optString("kind") == "approval"
+                    val body = o.optString("body").trim().take(300)
+                    if (body.isNotEmpty()) {
+                        domCount[id] = (domCount[id] ?: 0) + 1
+                        alert(
+                            app, id,
+                            o.optString("title").take(80),
+                            body,
+                            if (approval) "approval" else "dom",
+                            1,
+                            approval
+                        )
+                    }
+                }
+                "title" -> {
+                    lastTitle[id] = o.optString("title")
+                    val n = o.optInt("n", 0)
+                    val prev = titleCount[id] ?: 0
+                    val first = titleSeen.add(id)
+                    titleCount[id] = n
+                    if (n > 0) titleEvents[id] = (titleEvents[id] ?: 0) + 1
+                    if (!first && n > prev && (apiCount[id] ?: 0) == 0 && (domCount[id] ?: 0) == 0) {
+                        alert(app, id, "Pembaruan baru", "Ada ${n - prev} pembaruan baru di Muse", "title", n - prev, false)
+                    }
+                }
+            }
+        } catch (e: Exception) { }
+    }
+
+    private fun alert(
+        app: Context, id: Int, title: String, body: String, tag: String, add: Int,
+        approval: Boolean = false
+    ) {
+        if (id == visibleAccountId && !approval) return
+
+        val key = "$tag|${body.take(80)}"
+        val now = System.currentTimeMillis()
+        val last = lastKey[id]
+        if (last != null && last.first == key && now - last.second < 6000) return
+        lastKey[id] = Pair(key, now)
+
+        if (id != visibleAccountId) {
+            unread[id] = (unread[id] ?: 0) + add
+            onUnread?.invoke()
+        }
+
+        if (!approval) {
+            val lm = lastMessageAt[id]
+            if (lm != null && now - lm < MESSAGE_COOLDOWN_MS) return
+            lastMessageAt[id] = now
+        }
+        try {
+            val name = accounts.firstOrNull { it.id == id }?.name ?: "Akun"
+            NotificationHelper.show(app, id, name, approval, title.ifBlank { "Pemberitahuan baru" }, body)
+        } catch (e: Exception) { }
+    }
+
+    private fun pushVisibility(w: WebView, id: Int) {
+        try {
+            w.evaluateJavascript("window.__mhSetVisible && window.__mhSetVisible(${id == visibleAccountId})", null)
+        } catch (e: Exception) { }
+    }
+
+    private fun applyVisibility() {
+        chatViews.forEach { (id, w) -> pushVisibility(w, id) }
+    }
+
+    fun chatView(id: Int): WebView? = chatViews[id]
+
+    fun browserView(id: Int): WebView? = browserViews[id]
+
+    fun ids(): List<Int> = (chatViews.keys + browserViews.keys).distinct()
+
+    private fun configureWebViewSettings(w: WebView, id: Int, allowZoom: Boolean = false) {
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+            WebViewCompat.setProfile(w, "akun$id")
+        }
+        val defaultUa = w.settings.userAgentString ?: ""
+        w.settings.userAgentString = defaultUa.replace("; wv", "").replace("Version/4.0 ", "")
+
+        w.settings.javaScriptEnabled = true
+        w.settings.domStorageEnabled = true
+        w.settings.databaseEnabled = true
+        w.settings.allowFileAccess = true
+        w.settings.allowContentAccess = true
+        w.settings.setSupportMultipleWindows(true)
+        w.settings.javaScriptCanOpenWindowsAutomatically = true
+        w.settings.useWideViewPort = allowZoom
+        w.settings.loadWithOverviewMode = allowZoom
+        w.settings.setSupportZoom(allowZoom)
+        w.settings.builtInZoomControls = allowZoom
+        w.settings.displayZoomControls = false
+        CookieManager.getInstance().setAcceptCookie(true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(w, true)
+    }
+
+    private fun getOrCreateWrapper(app: Context, id: Int): MutableContextWrapper {
+        return wrappers.getOrPut(id) { MutableContextWrapper(app.applicationContext) }
+    }
+
+    fun ensure(ctx: Context, id: Int): WebView {
+        chatViews[id]?.let { return it }
+        val app = ctx.applicationContext
+        val wrapper = getOrCreateWrapper(app, id)
+        val w = WebView(wrapper)
+        configureWebViewSettings(w, id, allowZoom = false)
+        w.setBackgroundColor(Color.TRANSPARENT)
+        w.overScrollMode = View.OVER_SCROLL_NEVER
+        w.isVerticalScrollBarEnabled = false
+        w.isHorizontalScrollBarEnabled = false
+
+        w.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val req = request ?: return false
+                val uri = req.url
+                val scheme = uri.scheme ?: return false
+                if (scheme == "mailto" || scheme == "tel" || scheme == "sms" ||
+                    scheme == "intent" || scheme == "market"
+                ) {
+                    openExternal(app, uri)
+                    return true
+                }
+                if (scheme != "http" && scheme != "https") return false
+                val host = uri.host ?: return false
+                val isMuseHost = MUSE_HOSTS.any { host == it || host.endsWith(".$it") }
+                if (!isMuseHost && req.hasGesture() && !req.isRedirect) {
+                    val bw = ensureBrowser(app, id)
+                    bw.loadUrl(uri.toString())
+                    onRequestOpenBrowser?.invoke(id, uri.toString())
+                    return true
+                }
+                return false
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                if (view != null) pushVisibility(view, id)
+            }
+        }
+
+        w.webChromeClient = createChromeClient(id, isBrowser = false)
+
+        if (captureEnabled(app) &&
+            WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) &&
+            WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
+        ) {
+            try {
+                val origins = setOf("https://muse.ai", "https://*.muse.ai")
+                WebViewCompat.addWebMessageListener(w, "MuseBridge", origins) { _, message, _, _, _ ->
+                    handleMessage(app, id, message.data)
+                }
+                WebViewCompat.addDocumentStartJavaScript(w, BRIDGE_JS, origins)
+                WebViewCompat.addDocumentStartJavaScript(w, DOM_JS, origins)
+            } catch (e: Exception) { }
+        }
+        chatViews[id] = w
+        w.loadUrl(MUSE_URL)
+        return w
+    }
+
+    fun ensureBrowser(ctx: Context, id: Int): WebView {
+        browserViews[id]?.let { return it }
+        val app = ctx.applicationContext
+        val wrapper = getOrCreateWrapper(app, id)
+        val w = WebView(wrapper)
+        configureWebViewSettings(w, id, allowZoom = true)
+        w.setBackgroundColor(Color.WHITE)
+
+        w.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val uri = request?.url ?: return false
+                val scheme = uri.scheme ?: return false
+                if (scheme != "http" && scheme != "https") {
+                    openExternal(app, uri)
+                    return true
+                }
+                return false
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                if (url != null) onBrowserUrlChanged?.invoke(id, url)
+            }
+        }
+
+        w.webChromeClient = createChromeClient(id, isBrowser = true)
+        browserViews[id] = w
+        w.loadUrl(DEFAULT_BROWSER_URL)
+        return w
+    }
+
+    private fun createChromeClient(id: Int, isBrowser: Boolean): WebChromeClient {
+        return object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                onProgress?.invoke(id, newProgress)
+            }
+
+            override fun onShowFileChooser(
+                webView: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>,
+                fileChooserParams: FileChooserParams?
+            ): Boolean {
+                return onFileChooser?.invoke(filePathCallback, fileChooserParams) ?: false
+            }
+
+            override fun onCreateWindow(
+                view: WebView?,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: Message?
+            ): Boolean {
+                val activityCtx = wrappers[id]?.baseContext ?: return false
+                val popupWeb = WebView(activityCtx)
+                configureWebViewSettings(popupWeb, id, allowZoom = true)
+
+                val dialog = AlertDialog.Builder(activityCtx)
+                    .setView(popupWeb)
+                    .setNegativeButton("Tutup") { d, _ ->
+                        popupWeb.destroy()
+                        d.dismiss()
+                    }
+                    .create()
+
+                popupWeb.webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(v: WebView?, req: WebResourceRequest?): Boolean = false
+                }
+                popupWeb.webChromeClient = object : WebChromeClient() {
+                    override fun onCloseWindow(window: WebView?) {
+                        try { dialog.dismiss() } catch (e: Exception) { }
+                        popupWeb.destroy()
+                    }
+                }
+
+                dialog.show()
+                val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                transport.webView = popupWeb
+                resultMsg.sendToTarget()
+                return true
+            }
+        }
+    }
+
+    fun attach(activity: Context, id: Int, parent: ViewGroup, browserMode: Boolean) {
+        wrappers[id]?.setBaseContext(activity)
+        val w = if (browserMode) browserViews[id] else chatViews[id]
+        if (w != null && w.parent !== parent) {
+            (w.parent as? ViewGroup)?.removeView(w)
+            parent.addView(
+                w,
+                FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            )
+        }
+    }
+
+    fun detachAll(app: Context) {
+        chatViews.values.forEach { (it.parent as? ViewGroup)?.removeView(it) }
+        browserViews.values.forEach { (it.parent as? ViewGroup)?.removeView(it) }
+        wrappers.values.forEach { it.setBaseContext(app.applicationContext) }
+    }
+
+    fun destroy(id: Int) {
+        wrappers.remove(id)
+        titleSeen.remove(id)
+        chatViews.remove(id)?.let {
+            (it.parent as? ViewGroup)?.removeView(it)
+            it.destroy()
+        }
+        browserViews.remove(id)?.let {
+            (it.parent as? ViewGroup)?.removeView(it)
+            it.destroy()
+        }
+    }
+
+    fun tickAll(app: Context) {
+        chatViews.values.forEach {
+            it.evaluateJavascript("window.__museTick && window.__museTick()", null)
+        }
+        accounts.filter { it.bridgeUrl.isNotBlank() }.forEach { acc ->
+            pollRemoteBridge(app, acc)
+        }
+    }
+
+    private fun pollRemoteBridge(app: Context, acc: Acc) {
+        Thread {
+            try {
+                val base = acc.bridgeUrl.trimEnd('/')
+                val conn = (URL("$base/poll?account=${acc.id}").openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 5000
+                    readTimeout = 5000
+                }
+                if (conn.responseCode == 200) {
+                    val body = conn.inputStream.bufferedReader().readText().trim()
+                    if (body.startsWith("{")) {
+                        val cmd = JSONObject(body)
+                        if (cmd.has("action")) {
+                            executeBrowserCommand(app, acc.id, cmd) { res ->
+                                Thread {
+                                    try {
+                                        val post = (URL("$base/result?account=${acc.id}").openConnection() as HttpURLConnection).apply {
+                                            requestMethod = "POST"
+                                            doOutput = true
+                                            setRequestProperty("Content-Type", "application/json")
+                                        }
+                                        post.outputStream.use { it.write(res.toString().toByteArray()) }
+                                        post.responseCode
+                                    } catch (_: Exception) { }
+                                }.start()
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) { }
+        }.start()
+    }
+
+    fun destroyAll() {
+        ids().forEach { destroy(it) }
+    }
+
+    private fun openExternal(app: Context, uri: Uri) {
+        try {
+            app.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (e: Exception) { }
+    }
+}

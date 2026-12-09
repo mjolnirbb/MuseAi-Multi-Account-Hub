@@ -1,0 +1,759 @@
+package com.example.musehub
+
+import android.Manifest
+import android.app.Activity
+import android.app.ActivityManager
+import android.app.AlertDialog
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
+import android.text.InputType
+import android.text.TextUtils
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.inputmethod.EditorInfo
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.Switch
+import android.widget.TextView
+import android.widget.Toast
+import androidx.webkit.ProfileStore
+import androidx.webkit.WebViewFeature
+
+class MainActivity : Activity() {
+    companion object {
+        private const val FILE_CHOOSER_REQ = 1001
+    }
+
+    private class Slot(val root: LinearLayout, val avatar: TextView, val label: TextView, val dot: View)
+
+    private val slots = mutableMapOf<Int, Slot>()
+    private val revealed = mutableSetOf<Int>()
+    private var currentId = -1
+    private var browserMode = false
+    private var allActive = false
+    private var bgEnabled = false
+    private var resumedFlag = false
+    private var filePathCallback: ValueCallback<Array<Uri>>? = null
+
+    private lateinit var container: FrameLayout
+    private lateinit var strip: LinearLayout
+    private lateinit var stripScroll: HorizontalScrollView
+    private lateinit var modeBtn: TextView
+    private lateinit var browserBar: LinearLayout
+    private lateinit var urlInput: EditText
+    private lateinit var allSwitch: Switch
+    private lateinit var progress: ProgressBar
+
+    private val prefs by lazy { getSharedPreferences("hub", MODE_PRIVATE) }
+    private val multi: Boolean get() = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+    private val dark: Boolean
+        get() = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+    private val bg: Int get() = if (dark) Color.parseColor("#111318") else Color.parseColor("#FFFFFF")
+    private val surface: Int get() = if (dark) Color.parseColor("#1B1E25") else Color.parseColor("#F3F4F7")
+    private val textMain: Int get() = if (dark) Color.parseColor("#F1F2F4") else Color.parseColor("#14161A")
+    private val textSub: Int get() = if (dark) Color.parseColor("#9AA0AC") else Color.parseColor("#6B7280")
+    private val accent: Int = Color.parseColor("#5B5BD6")
+    private val palette = intArrayOf(
+        0xFF5B5BD6.toInt(), 0xFF0EA5A4.toInt(), 0xFFE5484D.toInt(), 0xFFF59E0B.toInt(),
+        0xFF3B82F6.toInt(), 0xFF8E4EC6.toInt(), 0xFF30A46C.toInt(), 0xFFE93D82.toInt()
+    )
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        styleSystemBars()
+        Hub.load(this)
+        if (Hub.accounts.isEmpty()) Hub.createAccount(this, "Akun 1")
+        allActive = prefs.getBoolean("all", false)
+        bgEnabled = prefs.getBoolean("bg", false)
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            fitsSystemWindows = true
+        }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), dp(6), dp(4), dp(4))
+        }
+        strip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        stripScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(strip)
+        }
+
+        modeBtn = TextView(this).apply {
+            text = "Web"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(14).toFloat()
+                setColor(accent)
+            }
+            setOnClickListener { toggleBrowserMode(!browserMode) }
+        }
+
+        val switchHolder = FrameLayout(this)
+        allSwitch = Switch(this).apply {
+            isChecked = allActive
+            scaleX = 0.7f
+            scaleY = 0.7f
+        }
+        switchHolder.addView(allSwitch, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
+
+        header.addView(stripScroll, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        header.addView(modeBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+            marginStart = dp(4)
+            marginEnd = dp(2)
+        })
+        header.addView(switchHolder, LinearLayout.LayoutParams(dp(48), dp(36)))
+
+        browserBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(surface)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            visibility = View.GONE
+        }
+        val backBtn = TextView(this).apply {
+            text = "←"
+            textSize = 16f
+            setTextColor(textMain)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setOnClickListener {
+                val bw = Hub.browserView(currentId)
+                if (bw != null && bw.canGoBack()) bw.goBack() else toggleBrowserMode(false)
+            }
+        }
+        urlInput = EditText(this).apply {
+            hint = "Masukkan URL untuk akun ini..."
+            textSize = 12f
+            setTextColor(textMain)
+            setHintTextColor(textSub)
+            singleLine = true
+            imeOptions = EditorInfo.IME_ACTION_GO
+            inputType = InputType.TYPE_TEXT_VARIATION_URI
+            setBackgroundColor(Color.TRANSPARENT)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE) {
+                    navigateBrowser(text.toString())
+                    true
+                } else false
+            }
+        }
+        val reloadBtn = TextView(this).apply {
+            text = "↻"
+            textSize = 16f
+            setTextColor(textMain)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setOnClickListener { Hub.browserView(currentId)?.reload() }
+        }
+        browserBar.addView(backBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        browserBar.addView(urlInput, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        browserBar.addView(reloadBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+
+        progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            visibility = View.INVISIBLE
+            progressTintList = ColorStateList.valueOf(accent)
+        }
+        container = FrameLayout(this).apply { setBackgroundColor(bg) }
+
+        root.addView(header, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        root.addView(browserBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        root.addView(progress, LinearLayout.LayoutParams(MATCH_PARENT, dp(2)))
+        root.addView(container, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        setContentView(root)
+
+        allSwitch.setOnCheckedChangeListener { _, checked -> setAllActive(checked) }
+        Hub.onProgress = { id, p -> onProgress(id, p) }
+        Hub.onUnread = { runOnUiThread { updateBadges() } }
+        Hub.onBrowserUrlChanged = { id, url ->
+            runOnUiThread {
+                if (id == currentId && !urlInput.hasFocus()) urlInput.setText(url)
+            }
+        }
+        Hub.onRequestOpenBrowser = { id, url ->
+            runOnUiThread {
+                if (id != currentId) open(id)
+                if (!browserMode) toggleBrowserMode(true)
+                if (!url.isNullOrBlank()) urlInput.setText(url)
+            }
+        }
+        Hub.onFileChooser = { callback, params -> launchFileChooser(callback, params) }
+
+        if (!multi) {
+            toast("WebView HP ini belum mendukung multi-akun. Update Android System WebView di Play Store.", true)
+        }
+        buildStrip()
+        val last = prefs.getInt("last", Hub.accounts.first().id)
+        open(Hub.accounts.firstOrNull { it.id == last }?.id ?: Hub.accounts.first().id)
+
+        if (bgEnabled) startKeepAlive()
+        if (needsNotificationPermission()) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
+        } else if (!bgEnabled) {
+            window.decorView.post { askBackgroundConsent() }
+        }
+        handleIntent(intent)
+    }
+
+    private fun toggleBrowserMode(enable: Boolean) {
+        browserMode = enable
+        browserBar.visibility = if (enable) View.VISIBLE else View.GONE
+        modeBtn.text = if (enable) "Muse" else "Web"
+        (modeBtn.background as GradientDrawable).setColor(
+            if (enable) Color.parseColor("#0EA5A4") else accent
+        )
+        open(currentId)
+    }
+
+    private fun navigateBrowser(raw: String) {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return
+        val url = if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) trimmed
+        else if (trimmed.contains(".") && !trimmed.contains(" ")) "https://$trimmed"
+        else "https://www.google.com/search?q=${Uri.encode(trimmed)}"
+        urlInput.clearFocus()
+        Hub.ensureBrowser(this, currentId).loadUrl(url)
+    }
+
+    private fun launchFileChooser(
+        callback: ValueCallback<Array<Uri>>,
+        params: WebChromeClient.FileChooserParams?
+    ): Boolean {
+        filePathCallback?.onReceiveValue(null)
+        filePathCallback = callback
+        return try {
+            val intent = params?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+            }
+            if (params?.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE) {
+                intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }
+            startActivityForResult(Intent.createChooser(intent, "Pilih File"), FILE_CHOOSER_REQ)
+            true
+        } catch (e: Exception) {
+            filePathCallback = null
+            toast("Gagal membuka pemilih file di HP.", false)
+            false
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == FILE_CHOOSER_REQ) {
+            val cb = filePathCallback ?: return
+            filePathCallback = null
+            if (resultCode != RESULT_OK || data == null) {
+                cb.onReceiveValue(null)
+                return
+            }
+            val clip = data.clipData
+            if (clip != null && clip.itemCount > 0) {
+                val uris = Array(clip.itemCount) { i -> clip.getItemAt(i).uri }
+                cb.onReceiveValue(uris)
+            } else {
+                val uri = data.data
+                cb.onReceiveValue(if (uri != null) arrayOf(uri) else null)
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun styleSystemBars() {
+        window.statusBarColor = bg
+        window.navigationBarColor = surface
+        if (!dark) {
+            window.decorView.systemUiVisibility =
+                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        }
+    }
+
+    private fun initialOf(name: String): String {
+        val m = Regex("""^Akun\s*(\d+)$""", RegexOption.IGNORE_CASE).find(name.trim())
+        if (m != null) return m.groupValues[1]
+        return name.trim().take(1).uppercase().ifEmpty { "?" }
+    }
+
+    private fun makeAvatar(acc: Acc): TextView {
+        return TextView(this).apply {
+            text = initialOf(acc.name)
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(palette[(acc.id - 1).mod(palette.size)])
+            }
+        }
+    }
+
+    private fun makeLabel(t: String): TextView {
+        return TextView(this).apply {
+            text = t
+            textSize = 10f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER
+            setTextColor(textSub)
+        }
+    }
+
+    private fun buildStrip(animateId: Int = -1) {
+        strip.removeAllViews()
+        slots.clear()
+        Hub.accounts.forEach { acc ->
+            val av = makeAvatar(acc)
+            val lb = makeLabel(acc.name)
+            val item = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setOnClickListener { open(acc.id) }
+                setOnLongClickListener { showMenu(acc); true }
+            }
+            item.addView(lb, LinearLayout.LayoutParams(dp(46), WRAP_CONTENT))
+            val dot = View(this).apply {
+                visibility = View.GONE
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor("#E5484D"))
+                    setStroke(dp(1), bg)
+                }
+            }
+            val box = FrameLayout(this)
+            box.addView(av, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            box.addView(dot, FrameLayout.LayoutParams(dp(10), dp(10), Gravity.TOP or Gravity.END))
+            item.addView(box, LinearLayout.LayoutParams(dp(28), dp(28)).apply { topMargin = dp(2) })
+            strip.addView(item, LinearLayout.LayoutParams(dp(50), WRAP_CONTENT))
+            slots[acc.id] = Slot(item, av, lb, dot)
+        }
+
+        val plusItem = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setOnClickListener { askNewAccount() }
+        }
+        val plus = TextView(this).apply {
+            text = "+"
+            textSize = 18f
+            gravity = Gravity.CENTER
+            setTextColor(textSub)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.TRANSPARENT)
+                setStroke(dp(1), textSub, dp(3).toFloat(), dp(2).toFloat())
+            }
+        }
+        plusItem.addView(makeLabel("Tambah"), LinearLayout.LayoutParams(dp(46), WRAP_CONTENT))
+        plusItem.addView(plus, LinearLayout.LayoutParams(dp(28), dp(28)).apply { topMargin = dp(2) })
+        strip.addView(plusItem, LinearLayout.LayoutParams(dp(50), WRAP_CONTENT))
+
+        updateSelection(false)
+        updateBadges()
+        if (animateId != -1) {
+            slots[animateId]?.root?.let {
+                it.scaleX = 0f
+                it.scaleY = 0f
+                it.animate().scaleX(1f).scaleY(1f).setDuration(220).start()
+            }
+        }
+    }
+
+    private fun updateSelection(animated: Boolean) {
+        Hub.accounts.forEach { acc ->
+            val s = slots[acc.id] ?: return@forEach
+            val sel = acc.id == currentId
+            s.label.setTextColor(if (sel) textMain else textSub)
+            s.label.typeface = if (sel) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            (s.avatar.background as GradientDrawable).setStroke(if (sel) dp(2) else 0, textMain)
+            val scale = if (sel) 1f else 0.82f
+            val a = if (sel) 1f else 0.6f
+            if (animated) {
+                s.avatar.animate().scaleX(scale).scaleY(scale).alpha(a).setDuration(160).start()
+            } else {
+                s.avatar.scaleX = scale
+                s.avatar.scaleY = scale
+                s.avatar.alpha = a
+            }
+        }
+        slots[currentId]?.let { s ->
+            stripScroll.post {
+                stripScroll.smoothScrollTo(s.root.left - (stripScroll.width - s.root.width) / 2, 0)
+            }
+        }
+    }
+
+    private fun updateBadges() {
+        Hub.accounts.forEach { acc ->
+            val s = slots[acc.id] ?: return@forEach
+            s.dot.visibility = if (Hub.hasUnread(acc.id) && acc.id != currentId) View.VISIBLE else View.GONE
+        }
+    }
+
+    private fun askNewAccount() {
+        if (!multi && Hub.accounts.isNotEmpty()) {
+            toast("Tidak bisa tambah akun: update Android System WebView dulu.", true)
+            return
+        }
+        val input = EditText(this).apply {
+            setText("Akun ${Hub.accounts.size + 1}")
+            inputType = InputType.TYPE_CLASS_TEXT
+            selectAll()
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Tambah akun")
+            .setMessage("Beri nama akun ini")
+            .setView(input)
+            .setPositiveButton("Tambah") { _, _ ->
+                val name = input.text.toString().trim().ifEmpty { "Akun ${Hub.accounts.size + 1}" }
+                val acc = Hub.createAccount(this, name)
+                buildStrip(acc.id)
+                open(acc.id)
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun showMenu(acc: Acc) {
+        val capture = Hub.captureEnabled(this)
+        AlertDialog.Builder(this)
+            .setTitle(acc.name)
+            .setItems(
+                arrayOf(
+                    "Muat ulang",
+                    "Ganti nama",
+                    "Set Remote Bridge URL (VM)",
+                    "Info notifikasi & browser",
+                    if (capture) "Matikan tangkap notifikasi" else "Aktifkan tangkap notifikasi",
+                    "Hapus akun"
+                )
+            ) { _, which ->
+                when (which) {
+                    0 -> {
+                        if (acc.id != currentId) open(acc.id)
+                        if (browserMode) Hub.browserView(acc.id)?.reload() else Hub.chatView(acc.id)?.reload()
+                    }
+                    1 -> rename(acc)
+                    2 -> configureBridgeUrl(acc)
+                    3 -> AlertDialog.Builder(this)
+                        .setTitle("Info: ${acc.name}")
+                        .setMessage(Hub.info(this, acc.id))
+                        .setPositiveButton("Tutup", null)
+                        .show()
+                    4 -> {
+                        Hub.setCapture(this, !capture)
+                        Hub.destroyAll()
+                        revealed.clear()
+                        open(currentId)
+                        toast(if (capture) "Tangkap notifikasi dimatikan" else "Tangkap notifikasi diaktifkan", false)
+                    }
+                    else -> confirmDelete(acc)
+                }
+            }
+            .show()
+    }
+
+    private fun configureBridgeUrl(acc: Acc) {
+        val input = EditText(this).apply {
+            hint = "https://relay-kamu.example.com (kosongkan jika tidak pakai)"
+            setText(acc.bridgeUrl)
+            inputType = InputType.TYPE_TEXT_VARIATION_URI
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Remote Browser Bridge (${acc.name})")
+            .setMessage("Opsional: URL server/tunnel tempat VM Muse mengirim perintah browser ke HP ini.")
+            .setView(input)
+            .setPositiveButton("Simpan") { _, _ ->
+                acc.bridgeUrl = input.text.toString().trim()
+                Hub.save(this)
+                toast("Bridge URL disimpan", false)
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun rename(acc: Acc) {
+        val input = EditText(this).apply { setText(acc.name); selectAll() }
+        AlertDialog.Builder(this)
+            .setTitle("Ganti nama")
+            .setView(input)
+            .setPositiveButton("Simpan") { _, _ ->
+                val n = input.text.toString().trim()
+                if (n.isNotEmpty()) {
+                    acc.name = n
+                    Hub.save(this)
+                    buildStrip()
+                }
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun confirmDelete(acc: Acc) {
+        AlertDialog.Builder(this)
+            .setTitle("Hapus ${acc.name}?")
+            .setMessage("Sesi login akun ini di aplikasi dihapus. Akun Muse-nya sendiri tidak terhapus.")
+            .setPositiveButton("Hapus") { _, _ -> delete(acc) }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun delete(acc: Acc) {
+        revealed.remove(acc.id)
+        Hub.removeAccount(this, acc)
+        if (multi) {
+            try { ProfileStore.getInstance().deleteProfile("akun${acc.id}") } catch (e: Exception) { }
+        }
+        if (Hub.accounts.isEmpty()) Hub.createAccount(this, "Akun 1")
+        val next = if (Hub.accounts.any { it.id == currentId }) currentId else Hub.accounts.first().id
+        buildStrip()
+        open(next)
+    }
+
+    private fun open(id: Int) {
+        prefs.edit().putInt("last", id).apply()
+        currentId = id
+        if (resumedFlag) Hub.visibleAccountId = id
+        Hub.clearUnread(id)
+        NotificationHelper.cancelForAccount(this, id)
+
+        if (allActive) Hub.accounts.forEach { attachView(it.id) } else attachView(id)
+
+        val cw = Hub.chatView(id)
+        val bw = Hub.browserView(id)
+        cw?.visibility = if (browserMode) View.GONE else View.VISIBLE
+        bw?.visibility = if (browserMode) View.VISIBLE else View.GONE
+        val target = if (browserMode) bw else cw
+        if (target != null) {
+            container.bringChildToFront(target)
+            target.alpha = 1f
+        }
+        if (browserMode) {
+            urlInput.setText(Hub.browserView(id)?.url ?: DEFAULT_BROWSER_URL)
+        }
+        progress.visibility = View.INVISIBLE
+        if (!browserMode && id in revealed) fadeInCurrent()
+        updateSelection(true)
+        updateBadges()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun attachView(id: Int) {
+        val cw = Hub.ensure(this, id)
+        val fresh = cw.parent !== container
+        Hub.attach(this, id, container, browserMode = false)
+        if (browserMode) {
+            val bw = Hub.ensureBrowser(this, id)
+            Hub.attach(this, id, container, browserMode = true)
+            bw.alpha = 1f
+        }
+        if (cw.progress >= 70) revealed.add(id)
+        if (fresh) {
+            cw.alpha = 0f
+            if (id !in revealed) cw.postDelayed({ reveal(id) }, 3000L)
+        }
+    }
+
+    private fun reveal(id: Int) {
+        if (!revealed.add(id)) return
+        if (id == currentId && !browserMode) fadeInCurrent()
+    }
+
+    private fun fadeInCurrent() {
+        val t = Hub.chatView(currentId) ?: return
+        t.animate().cancel()
+        t.animate().alpha(1f).setDuration(180).withEndAction {
+            if (!allActive) cleanupOthers()
+        }.start()
+        if (allActive) {
+            Hub.ids().filter { it != currentId }.forEach { other ->
+                Hub.chatView(other)?.animate()?.alpha(0f)?.setDuration(180)?.start()
+                Hub.browserView(other)?.animate()?.alpha(0f)?.setDuration(180)?.start()
+            }
+        }
+    }
+
+    private fun cleanupOthers() {
+        Hub.ids().filter { it != currentId }.forEach {
+            revealed.remove(it)
+            Hub.destroy(it)
+        }
+    }
+
+    private fun onProgress(id: Int, p: Int) {
+        if (p >= 70) reveal(id)
+        if (id == currentId) {
+            progress.progress = p
+            progress.visibility = if (p in 1..99) View.VISIBLE else View.INVISIBLE
+        }
+    }
+
+    private fun setAllActive(on: Boolean) {
+        allActive = on
+        prefs.edit().putBoolean("all", on).apply()
+        if (on) {
+            val heavy = Hub.accounts.size >= 4
+            toast(
+                if (heavy) "Semua akun aktif. Butuh RAM besar, matikan kalau HP terasa berat." else "Semua akun aktif",
+                heavy
+            )
+        } else {
+            toast("Hanya akun terpilih yang aktif", false)
+        }
+        open(currentId)
+    }
+
+    private fun askBackgroundConsent() {
+        AlertDialog.Builder(this)
+            .setTitle("Jalankan di latar belakang?")
+            .setMessage(
+                "Muse Hub bisa tetap berjalan di belakang layar, bahkan setelah dibersihkan dari " +
+                    "daftar aplikasi terbaru, supaya akun-akunmu tetap terhubung.\n\n" +
+                    "Selama aktif akan ada notifikasi kecil. Kamu bisa menghentikannya kapan saja lewat " +
+                    "Pengaturan HP (Info aplikasi, lalu Paksa berhenti atau batasi aktivitas latar belakang)."
+            )
+            .setPositiveButton("Izinkan") { _, _ -> enableBackground() }
+            .setNegativeButton("Nanti saja", null)
+            .show()
+    }
+
+    private fun enableBackground() {
+        prefs.edit().putBoolean("bg", true).apply()
+        bgEnabled = true
+        startKeepAlive()
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        } else {
+            requestBatteryExemption()
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 1) requestBatteryExemption()
+        if (requestCode == 2 && !bgEnabled) askBackgroundConsent()
+    }
+
+    private fun needsNotificationPermission(): Boolean =
+        Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+
+    private fun requestBatteryExemption() {
+        try {
+            val pm = getSystemService(PowerManager::class.java)
+            if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                startActivity(
+                    Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
+                )
+            }
+        } catch (e: Exception) { }
+    }
+
+    private fun startKeepAlive() {
+        if (Build.VERSION.SDK_INT >= 28) {
+            val am = getSystemService(ActivityManager::class.java)
+            if (am != null && am.isBackgroundRestricted) return
+        }
+        try { startForegroundService(Intent(this, KeepAliveService::class.java)) } catch (e: Exception) { }
+    }
+
+    private fun toast(s: String, long: Boolean) {
+        Toast.makeText(this, s, if (long) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
+    }
+
+    private fun handleIntent(i: Intent?) {
+        val id = i?.getIntExtra("open_account_id", -1)?.takeIf { it != -1 }
+            ?: i?.getIntExtra("account_id", -1) ?: -1
+        if (id != -1 && Hub.accounts.any { it.id == id }) open(id)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntent(intent)
+    }
+
+    override fun onPause() {
+        if (!bgEnabled) {
+            Hub.ids().forEach {
+                Hub.chatView(it)?.onPause()
+                Hub.browserView(it)?.onPause()
+            }
+        }
+        resumedFlag = false
+        Hub.visibleAccountId = -1
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumedFlag = true
+        Hub.visibleAccountId = currentId
+        Hub.clearUnread(currentId)
+        if (currentId != -1) NotificationHelper.cancelForAccount(this, currentId)
+        Hub.ids().forEach {
+            Hub.chatView(it)?.onResume()
+            Hub.browserView(it)?.onResume()
+        }
+    }
+
+    override fun onDestroy() {
+        Hub.onProgress = null
+        Hub.onUnread = null
+        Hub.onBrowserUrlChanged = null
+        Hub.onRequestOpenBrowser = null
+        Hub.onFileChooser = null
+        Hub.visibleAccountId = -1
+        Hub.detachAll(this)
+        if (!bgEnabled && isFinishing) Hub.destroyAll()
+        super.onDestroy()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (browserMode) {
+            val bw = Hub.browserView(currentId)
+            if (bw != null && bw.canGoBack()) {
+                bw.goBack()
+            } else {
+                toggleBrowserMode(false)
+            }
+            return
+        }
+        val cw = Hub.chatView(currentId)
+        if (cw != null && cw.canGoBack()) cw.goBack() else moveTaskToBack(true)
+    }
+}
