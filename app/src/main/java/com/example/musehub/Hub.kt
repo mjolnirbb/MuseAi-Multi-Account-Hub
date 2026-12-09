@@ -500,6 +500,9 @@ object Hub {
     }
 
     private fun injectResultToMuseChat(id: Int, resultJson: JSONObject) {
+        browserBusyMap[id] = false
+        touchActivity(id)
+        scheduleBrowserCleanup(id)
         val cw = chatViews[id] ?: return
         val summary = "[HASIL_BROWSER_HP]\n" + resultJson.toString(2).take(3800)
         val escaped = JSONObject.quote(summary)
@@ -824,9 +827,67 @@ object Hub {
         wrappers.values.forEach { it.setBaseContext(app.applicationContext) }
     }
 
+    fun touchActivity(id: Int) {
+        lastActivityMap[id] = System.currentTimeMillis()
+        if (sleepingSet.remove(id)) {
+            mainHandler.post {
+                chatViews[id]?.onResume()
+                chatViews[id]?.resumeTimers()
+            }
+        }
+    }
+
+    fun isAccountBusy(id: Int): Boolean {
+        if (browserBusyMap[id] == true) return true
+        val last = lastActivityMap[id] ?: return false
+        return (System.currentTimeMillis() - last) < 15 * 60 * 1000L
+    }
+
+    fun scheduleBrowserCleanup(id: Int, delayMs: Long = 90_000L) {
+        browserCleanupRunnables.remove(id)?.let { mainHandler.removeCallbacks(it) }
+        val task = Runnable {
+            if (browserBusyMap[id] != true) {
+                browserViews.remove(id)?.let { bw ->
+                    (bw.parent as? android.view.ViewGroup)?.removeView(bw)
+                    bw.stopLoading()
+                    bw.destroy()
+                }
+            }
+        }
+        browserCleanupRunnables[id] = task
+        mainHandler.postDelayed(task, delayMs)
+    }
+
+    fun trimMemoryNow() {
+        mainHandler.post {
+            chatViews.values.forEach { it.clearCache(false) }
+            browserViews.values.forEach { it.clearCache(false) }
+            System.gc()
+        }
+    }
+
+    fun checkAutoSleep(activeId: Int, keepAllActive: Boolean) {
+        if (!keepAllActive) return
+        val now = System.currentTimeMillis()
+        chatViews.forEach { (id, wv) ->
+            if (id != activeId && browserBusyMap[id] != true) {
+                val last = lastActivityMap[id] ?: now
+                if (now - last >= 15 * 60 * 1000L && sleepingSet.add(id)) {
+                    mainHandler.post {
+                        wv.clearCache(false)
+                        wv.onPause()
+                    }
+                }
+            }
+        }
+    }
     fun destroy(id: Int) {
         wrappers.remove(id)
         titleSeen.remove(id)
+        lastActivityMap.remove(id)
+        browserBusyMap.remove(id)
+        sleepingSet.remove(id)
+        browserCleanupRunnables.remove(id)?.let { mainHandler.removeCallbacks(it) }
         chatViews.remove(id)?.let {
             (it.parent as? ViewGroup)?.removeView(it)
             it.destroy()
