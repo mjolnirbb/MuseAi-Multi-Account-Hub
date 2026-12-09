@@ -32,6 +32,7 @@ android {
         }
         getByName("release") {
             isMinifyEnabled = false
+            isDebuggable = true
             val keystorePath = System.getenv("KEYSTORE_FILE")
             if (!keystorePath.isNullOrEmpty()) {
                 signingConfig = signingConfigs.getByName("release")
