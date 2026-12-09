@@ -156,7 +156,7 @@ class MainActivity : Activity() {
             textSize = 12f
             setTextColor(textMain)
             setHintTextColor(textSub)
-            singleLine = true
+            setSingleLine(true)
             imeOptions = EditorInfo.IME_ACTION_GO
             inputType = InputType.TYPE_TEXT_VARIATION_URI
             setBackgroundColor(Color.TRANSPARENT)
