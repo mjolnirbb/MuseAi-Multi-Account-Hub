@@ -227,6 +227,7 @@ class MainActivity : Activity() {
             window.decorView.post { askBackgroundConsent() }
         }
         handleIntent(intent)
+        AppUpdater.checkInBackground(this)
     }
 
     private fun toggleBrowserMode(enable: Boolean) {
@@ -746,6 +747,7 @@ class MainActivity : Activity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIntent(intent)
+        AppUpdater.checkInBackground(this)
     }
 
     override fun onPause() {
