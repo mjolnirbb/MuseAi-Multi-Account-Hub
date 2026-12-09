@@ -775,15 +775,63 @@ object Hub {
                 return onFileChooser?.invoke(filePathCallback, fileChooserParams) ?: false
             }
 
-                                                            override fun onCreateWindow(
+            private var customView: View? = null
+            private var customViewCallback: CustomViewCallback? = null
+
+            override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                val rootActivity = (wrappers[id]?.baseContext as? android.app.Activity) ?: return
+                if (customView != null) {
+                    callback?.onCustomViewHidden()
+                    return
+                }
+                customView = view
+                customViewCallback = callback
+                val decor = rootActivity.window.decorView as FrameLayout
+                decor.addView(
+                    view,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                )
+            }
+
+            override fun onHideCustomView() {
+                val rootActivity = (wrappers[id]?.baseContext as? android.app.Activity) ?: return
+                val decor = rootActivity.window.decorView as FrameLayout
+                customView?.let { decor.removeView(it) }
+                customView = null
+                customViewCallback?.onCustomViewHidden()
+                customViewCallback = null
+            }
+
+            override fun onCreateWindow(
                 view: WebView?,
                 isDialog: Boolean,
                 isUserGesture: Boolean,
                 resultMsg: Message?
             ): Boolean {
-                val ctx = view?.context ?: return false
+                val activityCtx = (wrappers[id]?.baseContext as? android.app.Activity) ?: view?.context ?: return false
                 CookieManager.getInstance().flush()
-                val popupWeb = WebView(ctx).apply {
+
+                val screenH = activityCtx.resources.displayMetrics.heightPixels
+                val wrapperLayout = android.widget.LinearLayout(activityCtx).apply {
+                    orientation = android.widget.LinearLayout.VERTICAL
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        (screenH * 0.80).toInt()
+                    )
+                }
+
+                val popupBar = android.widget.ProgressBar(activityCtx, null, android.R.attr.progressBarStyleHorizontal).apply {
+                    max = 100
+                    layoutParams = android.widget.LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        (3 * activityCtx.resources.displayMetrics.density).toInt()
+                    )
+                }
+
+                val popupWeb = WebView(activityCtx).apply {
                     if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
                         WebViewCompat.setProfile(this, "akun$id")
                     }
@@ -798,14 +846,17 @@ object Hub {
                     settings.userAgentString = (settings.userAgentString ?: "").replace("; wv", "").replace("Version/4.0 ", "")
                     CookieManager.getInstance().setAcceptCookie(true)
                     CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-                    layoutParams = FrameLayout.LayoutParams(
+                    layoutParams = android.widget.LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
-                        (ctx.resources.displayMetrics.heightPixels * 0.78).toInt()
+                        (screenH * 0.78).toInt()
                     )
                 }
 
-                val dialog = AlertDialog.Builder(ctx)
-                    .setView(popupWeb)
+                wrapperLayout.addView(popupBar)
+                wrapperLayout.addView(popupWeb)
+
+                val dialog = AlertDialog.Builder(activityCtx)
+                    .setView(wrapperLayout)
                     .setNegativeButton("TUTUP") { d, _ -> d.dismiss() }
                     .create()
 
@@ -819,7 +870,12 @@ object Hub {
                         return false
                     }
                 }
-                popupWeb.webChromeClient = WebChromeClient()
+                popupWeb.webChromeClient = object : WebChromeClient() {
+                    override fun onProgressChanged(v: WebView?, newProgress: Int) {
+                        popupBar.progress = newProgress
+                        popupBar.visibility = if (newProgress in 1..99) View.VISIBLE else View.GONE
+                    }
+                }
                 popupWeb.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
                     try {
                         val req = android.app.DownloadManager.Request(Uri.parse(url))
@@ -831,15 +887,20 @@ object Hub {
                         req.setTitle(fileName)
                         req.setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                         req.setDestinationInExternalPublicDir(android.os.Environment.DIRECTORY_DOWNLOADS, fileName)
-                        val dm = ctx.getSystemService(Context.DOWNLOAD_SERVICE) as android.app.DownloadManager
+                        val dm = activityCtx.getSystemService(Context.DOWNLOAD_SERVICE) as android.app.DownloadManager
                         dm.enqueue(req)
-                        android.widget.Toast.makeText(ctx, "Mengunduh: $fileName", android.widget.Toast.LENGTH_SHORT).show()
+                        android.widget.Toast.makeText(activityCtx, "Mengunduh: $fileName", android.widget.Toast.LENGTH_SHORT).show()
                     } catch (_: Exception) {
-                        openExternal(ctx.applicationContext, Uri.parse(url))
+                        openExternal(activityCtx.applicationContext, Uri.parse(url))
                     }
                 }
 
                 dialog.show()
+                dialog.window?.setLayout(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    (screenH * 0.85).toInt()
+                )
+
                 val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
                 transport.webView = popupWeb
                 resultMsg.sendToTarget()
@@ -847,7 +908,6 @@ object Hub {
             }
         }
     }
-
     fun attach(activity: Context, id: Int, parent: ViewGroup, browserMode: Boolean) {
         wrappers[id]?.setBaseContext(activity)
         val w = if (browserMode) browserViews[id] else chatViews[id]
