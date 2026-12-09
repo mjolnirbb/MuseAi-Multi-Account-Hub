@@ -23,6 +23,7 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.inputmethod.EditorInfo
+import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.widget.EditText
@@ -39,6 +40,7 @@ import androidx.webkit.WebViewFeature
 class MainActivity : Activity() {
     companion object {
         private const val FILE_CHOOSER_REQ = 1001
+        private const val MEDIA_PERM_REQ = 1002
     }
 
     private class Slot(val root: LinearLayout, val avatar: TextView, val label: TextView, val dot: View)
@@ -51,6 +53,7 @@ class MainActivity : Activity() {
     private var bgEnabled = false
     private var resumedFlag = false
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingWebPermission: PermissionRequest? = null
 
     private lateinit var container: FrameLayout
     private lateinit var strip: LinearLayout
@@ -208,6 +211,7 @@ class MainActivity : Activity() {
             }
         }
         Hub.onFileChooser = { callback, params -> launchFileChooser(callback, params) }
+        Hub.onPermissionRequest = { req -> handleWebPermission(req) }
 
         if (!multi) {
             toast("WebView HP ini belum mendukung multi-akun. Update Android System WebView di Play Store.", true)
@@ -661,8 +665,46 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun handleWebPermission(req: PermissionRequest) {
+        val needed = mutableListOf<String>()
+        if (PermissionRequest.RESOURCE_AUDIO_CAPTURE in req.resources &&
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed.add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (PermissionRequest.RESOURCE_VIDEO_CAPTURE in req.resources &&
+            checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed.add(Manifest.permission.CAMERA)
+        }
+        if (needed.isEmpty()) {
+            req.grant(req.resources)
+        } else {
+            pendingWebPermission?.deny()
+            pendingWebPermission = req
+            requestPermissions(needed.toTypedArray(), MEDIA_PERM_REQ)
+        }
+    }
+
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == MEDIA_PERM_REQ) {
+            val req = pendingWebPermission ?: return
+            pendingWebPermission = null
+            val allowed = mutableListOf<String>()
+            if (PermissionRequest.RESOURCE_AUDIO_CAPTURE in req.resources &&
+                checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            ) {
+                allowed.add(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+            }
+            if (PermissionRequest.RESOURCE_VIDEO_CAPTURE in req.resources &&
+                checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+            ) {
+                allowed.add(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
+            }
+            if (allowed.isNotEmpty()) req.grant(allowed.toTypedArray()) else req.deny()
+            return
+        }
         if (requestCode == 1) requestBatteryExemption()
         if (requestCode == 2 && !bgEnabled) askBackgroundConsent()
     }
@@ -736,6 +778,9 @@ class MainActivity : Activity() {
         Hub.onBrowserUrlChanged = null
         Hub.onRequestOpenBrowser = null
         Hub.onFileChooser = null
+        Hub.onPermissionRequest = null
+        pendingWebPermission?.deny()
+        pendingWebPermission = null
         Hub.visibleAccountId = -1
         Hub.detachAll(this)
         if (!bgEnabled && isFinishing) Hub.destroyAll()

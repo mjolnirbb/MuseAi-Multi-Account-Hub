@@ -12,6 +12,7 @@ import android.os.Message
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -315,6 +316,7 @@ object Hub {
     var onBrowserUrlChanged: ((Int, String) -> Unit)? = null
     var onRequestOpenBrowser: ((Int, String?) -> Unit)? = null
     var onFileChooser: ((ValueCallback<Array<Uri>>, WebChromeClient.FileChooserParams?) -> Boolean)? = null
+    var onPermissionRequest: ((PermissionRequest) -> Unit)? = null
     var visibleAccountId: Int = -1
         set(value) {
             if (field != value) {
@@ -638,6 +640,7 @@ object Hub {
         w.settings.allowContentAccess = true
         w.settings.setSupportMultipleWindows(true)
         w.settings.javaScriptCanOpenWindowsAutomatically = true
+        w.settings.mediaPlaybackRequiresUserGesture = false
         w.settings.useWideViewPort = allowZoom
         w.settings.loadWithOverviewMode = allowZoom
         w.settings.setSupportZoom(allowZoom)
@@ -746,6 +749,16 @@ object Hub {
         return object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                 onProgress?.invoke(id, newProgress)
+            }
+
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                if (request == null) return
+                val handler = onPermissionRequest
+                if (handler != null) {
+                    mainHandler.post { handler.invoke(request) }
+                } else {
+                    request.deny()
+                }
             }
 
             override fun onShowFileChooser(
