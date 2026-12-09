@@ -513,6 +513,14 @@ object Hub {
                 box.innerText = $escaped;
                 box.dispatchEvent(new Event('input', {bubbles: true}));
               }
+              setTimeout(function(){
+                var sendBtn = document.querySelector('button[type="submit"], button[aria-label*="send" i], button[aria-label*="kirim" i], [data-testid*="send" i]');
+                if (sendBtn && !sendBtn.disabled) {
+                  sendBtn.click();
+                } else {
+                  box.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true}));
+                }
+              }, 400);
             })();
         """.trimIndent()
         cw.evaluateJavascript(js, null)
