@@ -156,7 +156,7 @@ private val DOM_JS = """
   }
 
   function checkBrowserTag(rawText) {
-    var m = /\[MUSE_BROWSER\]([\s\S]*?)\[\/MUSE_BROWSER\]/.exec(rawText);
+    var m = /\[MUSE_BROWSER\]\s*(\{[\s\S]*?\})(?:\s*\[\/MUSE_BROWSER\])?/.exec(rawText);
     if (!m) return;
     var payload = m[1].trim();
     if (executedCmds.has(payload)) return;
@@ -426,7 +426,7 @@ object Hub {
 
     fun executeBrowserCommand(app: Context, id: Int, cmd: JSONObject, onResult: (JSONObject) -> Unit) {
         mainHandler.post {
-            browserBusyMap[id] = true; touchActivity(id); val bw = ensureBrowser(app, id)
+            browserBusyMap[id] = true; touchActivity(id); browserBusyMap[id] = true; touchActivity(id); val bw = ensureBrowser(app, id)
             val action = cmd.optString("action", "open").lowercase()
             when (action) {
                 "open" -> {
@@ -641,7 +641,6 @@ object Hub {
 
         w.settings.javaScriptEnabled = true
         w.settings.domStorageEnabled = true
-        w.settings.domStorageEnabled = true
         w.settings.databaseEnabled = true
         w.settings.allowFileAccess = true
         w.settings.allowContentAccess = true
@@ -687,7 +686,7 @@ object Hub {
                 val host = uri.host ?: return false
                 val isMuseHost = MUSE_HOSTS.any { host == it || host.endsWith(".$it") }
                 if (!isMuseHost && req.hasGesture() && !req.isRedirect) {
-                    browserBusyMap[id] = true; touchActivity(id); val bw = ensureBrowser(app, id)
+                    browserBusyMap[id] = true; touchActivity(id); browserBusyMap[id] = true; touchActivity(id); val bw = ensureBrowser(app, id)
                     bw.loadUrl(uri.toString())
                     onRequestOpenBrowser?.invoke(id, uri.toString())
                     return true
@@ -776,13 +775,14 @@ object Hub {
                 return onFileChooser?.invoke(filePathCallback, fileChooserParams) ?: false
             }
 
-                                                override fun onCreateWindow(
+                                                            override fun onCreateWindow(
                 view: WebView?,
                 isDialog: Boolean,
                 isUserGesture: Boolean,
                 resultMsg: Message?
             ): Boolean {
                 val ctx = view?.context ?: return false
+                CookieManager.getInstance().flush()
                 val popupWeb = WebView(ctx).apply {
                     if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
                         WebViewCompat.setProfile(this, "akun$id")

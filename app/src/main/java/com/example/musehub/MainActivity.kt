@@ -574,7 +574,7 @@ class MainActivity : Activity() {
 
     @Suppress("DEPRECATION")
     private fun attachView(id: Int) {
-        Hub.touchActivity(id); val cw = Hub.ensure(this, id)
+        Hub.touchActivity(id); Hub.touchActivity(id); val cw = Hub.ensure(this, id)
         val fresh = cw.parent !== container
         Hub.attach(this, id, container, browserMode = false)
         if (browserMode) {
