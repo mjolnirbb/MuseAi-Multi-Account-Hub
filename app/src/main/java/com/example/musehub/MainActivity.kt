@@ -205,9 +205,9 @@ class MainActivity : Activity() {
         }
         Hub.onRequestOpenBrowser = { id, url ->
             runOnUiThread {
-                if (id != currentId) open(id)
-                if (!browserMode) toggleBrowserMode(true)
-                if (!url.isNullOrBlank()) urlInput.setText(url)
+                // Jalankan browser di latar belakang tanpa memaksa layar berpindah ke tab Web
+                Hub.ensureBrowser(this, id)
+                if (id == currentId && !url.isNullOrBlank()) urlInput.setText(url)
             }
         }
         Hub.onFileChooser = { callback, params -> launchFileChooser(callback, params) }
