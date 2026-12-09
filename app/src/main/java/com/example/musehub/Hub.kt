@@ -634,7 +634,7 @@ object Hub {
             WebViewCompat.setProfile(w, "akun$id")
         }
         val defaultUa = w.settings.userAgentString ?: ""
-        w.settings.userAgentString = defaultUa.replace("; wv", "").replace("Version/4.0 ", "")
+        w.settings.userAgentString = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
         w.settings.javaScriptEnabled = true
         w.settings.domStorageEnabled = true
