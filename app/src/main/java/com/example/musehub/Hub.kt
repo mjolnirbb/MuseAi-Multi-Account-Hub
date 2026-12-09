@@ -638,10 +638,8 @@ object Hub {
             WebViewCompat.setProfile(w, "akun$id")
         }
         val defaultUa = w.settings.userAgentString ?: ""
-        w.settings.userAgentString = w.settings.userAgentString.replace("; wv", "").replace("Version/4.0 ", "")
 
         w.settings.javaScriptEnabled = true
-        w.setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null)
         w.settings.domStorageEnabled = true
         w.settings.domStorageEnabled = true
         w.settings.databaseEnabled = true
@@ -778,7 +776,7 @@ object Hub {
                 return onFileChooser?.invoke(filePathCallback, fileChooserParams) ?: false
             }
 
-                        override fun onCreateWindow(
+                                    override fun onCreateWindow(
                 view: WebView?,
                 isDialog: Boolean,
                 isUserGesture: Boolean,
@@ -786,16 +784,12 @@ object Hub {
             ): Boolean {
                 val ctx = view?.context ?: return false
                 val popupWeb = WebView(ctx).apply {
-                    setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null)
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
                     settings.mediaPlaybackRequiresUserGesture = false
-                    settings.loadWithOverviewMode = true
-                    settings.useWideViewPort = true
-                    settings.userAgentString = settings.userAgentString.replace("; wv", "").replace("Version/4.0 ", "")
                     layoutParams = android.widget.FrameLayout.LayoutParams(
                         android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                        (ctx.resources.displayMetrics.heightPixels * 0.72).toInt()
+                        (ctx.resources.displayMetrics.heightPixels * 0.75).toInt()
                     )
                 }
 
@@ -809,11 +803,7 @@ object Hub {
                     popupWeb.destroy()
                 }
 
-                popupWeb.webViewClient = object : WebViewClient() {
-                    override fun shouldOverrideUrlLoading(v: WebView?, request: WebResourceRequest?): Boolean {
-                        return false
-                    }
-                }
+                popupWeb.webViewClient = WebViewClient()
                 popupWeb.webChromeClient = WebChromeClient()
                 popupWeb.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
                     try {
