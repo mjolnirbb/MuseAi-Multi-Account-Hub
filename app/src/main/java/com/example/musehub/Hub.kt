@@ -426,7 +426,7 @@ object Hub {
 
     fun executeBrowserCommand(app: Context, id: Int, cmd: JSONObject, onResult: (JSONObject) -> Unit) {
         mainHandler.post {
-            val bw = ensureBrowser(app, id)
+            browserBusyMap[id] = true; touchActivity(id); val bw = ensureBrowser(app, id)
             val action = cmd.optString("action", "open").lowercase()
             when (action) {
                 "open" -> {
@@ -637,7 +637,7 @@ object Hub {
         if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
             WebViewCompat.setProfile(w, "akun$id")
         }
-        val defaultUa = w.settings.userAgentString ?: ""
+        w.settings.userAgentString = (w.settings.userAgentString ?: "").replace("; wv", "").replace("Version/4.0 ", "")
 
         w.settings.javaScriptEnabled = true
         w.settings.domStorageEnabled = true
@@ -687,7 +687,7 @@ object Hub {
                 val host = uri.host ?: return false
                 val isMuseHost = MUSE_HOSTS.any { host == it || host.endsWith(".$it") }
                 if (!isMuseHost && req.hasGesture() && !req.isRedirect) {
-                    val bw = ensureBrowser(app, id)
+                    browserBusyMap[id] = true; touchActivity(id); val bw = ensureBrowser(app, id)
                     bw.loadUrl(uri.toString())
                     onRequestOpenBrowser?.invoke(id, uri.toString())
                     return true
@@ -776,24 +776,35 @@ object Hub {
                 return onFileChooser?.invoke(filePathCallback, fileChooserParams) ?: false
             }
 
-                                    override fun onCreateWindow(
+                                                override fun onCreateWindow(
                 view: WebView?,
                 isDialog: Boolean,
                 isUserGesture: Boolean,
-                resultMsg: android.os.Message?
+                resultMsg: Message?
             ): Boolean {
                 val ctx = view?.context ?: return false
                 val popupWeb = WebView(ctx).apply {
+                    if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                        WebViewCompat.setProfile(this, "akun$id")
+                    }
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
+                    settings.databaseEnabled = true
+                    settings.allowFileAccess = true
+                    settings.allowContentAccess = true
                     settings.mediaPlaybackRequiresUserGesture = false
-                    layoutParams = android.widget.FrameLayout.LayoutParams(
-                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                        (ctx.resources.displayMetrics.heightPixels * 0.75).toInt()
+                    settings.loadWithOverviewMode = true
+                    settings.useWideViewPort = true
+                    settings.userAgentString = (settings.userAgentString ?: "").replace("; wv", "").replace("Version/4.0 ", "")
+                    CookieManager.getInstance().setAcceptCookie(true)
+                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                    layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        (ctx.resources.displayMetrics.heightPixels * 0.78).toInt()
                     )
                 }
 
-                val dialog = android.app.AlertDialog.Builder(ctx)
+                val dialog = AlertDialog.Builder(ctx)
                     .setView(popupWeb)
                     .setNegativeButton("TUTUP") { d, _ -> d.dismiss() }
                     .create()
@@ -803,26 +814,28 @@ object Hub {
                     popupWeb.destroy()
                 }
 
-                popupWeb.webViewClient = WebViewClient()
+                popupWeb.webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(v: WebView?, request: WebResourceRequest?): Boolean {
+                        return false
+                    }
+                }
                 popupWeb.webChromeClient = WebChromeClient()
                 popupWeb.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
                     try {
-                        val req = android.app.DownloadManager.Request(android.net.Uri.parse(url))
+                        val req = android.app.DownloadManager.Request(Uri.parse(url))
                         val fileName = android.webkit.URLUtil.guessFileName(url, contentDisposition, mimetype)
                         req.setMimeType(mimetype)
-                        val cookies = android.webkit.CookieManager.getInstance().getCookie(url)
+                        val cookies = CookieManager.getInstance().getCookie(url)
                         if (!cookies.isNullOrEmpty()) req.addRequestHeader("Cookie", cookies)
                         req.addRequestHeader("User-Agent", userAgent)
                         req.setTitle(fileName)
                         req.setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                         req.setDestinationInExternalPublicDir(android.os.Environment.DIRECTORY_DOWNLOADS, fileName)
-                        val dm = ctx.getSystemService(android.content.Context.DOWNLOAD_SERVICE) as android.app.DownloadManager
+                        val dm = ctx.getSystemService(Context.DOWNLOAD_SERVICE) as android.app.DownloadManager
                         dm.enqueue(req)
                         android.widget.Toast.makeText(ctx, "Mengunduh: $fileName", android.widget.Toast.LENGTH_SHORT).show()
                     } catch (_: Exception) {
-                        val i = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
-                        i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                        ctx.startActivity(i)
+                        openExternal(ctx.applicationContext, Uri.parse(url))
                     }
                 }
 

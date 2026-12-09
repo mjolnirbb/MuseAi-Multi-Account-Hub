@@ -574,7 +574,7 @@ class MainActivity : Activity() {
 
     @Suppress("DEPRECATION")
     private fun attachView(id: Int) {
-        val cw = Hub.ensure(this, id)
+        Hub.touchActivity(id); val cw = Hub.ensure(this, id)
         val fresh = cw.parent !== container
         Hub.attach(this, id, container, browserMode = false)
         if (browserMode) {
@@ -601,7 +601,7 @@ class MainActivity : Activity() {
             if (!allActive) cleanupOthers()
         }.start()
         if (allActive) {
-            Hub.ids().filter { it != currentId }.forEach { other ->
+            Hub.ids().filter { it != currentId && !Hub.isAccountBusy(it) }.forEach { other ->
                 Hub.chatView(other)?.animate()?.alpha(0f)?.setDuration(180)?.start()
                 Hub.browserView(other)?.animate()?.alpha(0f)?.setDuration(180)?.start()
             }
@@ -609,7 +609,7 @@ class MainActivity : Activity() {
     }
 
     private fun cleanupOthers() {
-        Hub.ids().filter { it != currentId }.forEach {
+        Hub.ids().filter { it != currentId && !Hub.isAccountBusy(it) }.forEach {
             revealed.remove(it)
             Hub.destroy(it)
         }
@@ -769,6 +769,13 @@ class MainActivity : Activity() {
         Hub.ids().forEach {
             Hub.chatView(it)?.onResume()
             Hub.browserView(it)?.onResume()
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            Hub.trimMemoryNow()
         }
     }
 

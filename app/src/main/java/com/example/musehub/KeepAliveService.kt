@@ -16,7 +16,7 @@ class KeepAliveService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private val tickRunnable = object : Runnable {
         override fun run() {
-            Hub.tickAll(this@KeepAliveService)
+            Hub.tickAll(this@KeepAliveService); val p = getSharedPreferences("hub", MODE_PRIVATE); Hub.checkAutoSleep(Hub.visibleAccountId, p.getBoolean("all", false))
             handler.postDelayed(this, 15_000)
         }
     }
