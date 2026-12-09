@@ -310,6 +310,10 @@ private val DOM_JS = """
 class Acc(val id: Int, var name: String, var bridgeUrl: String = "")
 
 object Hub {
+    private val lastActivityMap = java.util.concurrent.ConcurrentHashMap<Int, Long>()
+    private val browserBusyMap = java.util.concurrent.ConcurrentHashMap<Int, Boolean>()
+    private val sleepingSet = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
+    private val browserCleanupRunnables = java.util.concurrent.ConcurrentHashMap<Int, Runnable>()
     val accounts = mutableListOf<Acc>()
     var onProgress: ((Int, Int) -> Unit)? = null
     var onUnread: (() -> Unit)? = null
