@@ -22,6 +22,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
@@ -161,7 +162,7 @@ class MainActivity : Activity() {
             setHintTextColor(textSub)
             setSingleLine(true)
             imeOptions = EditorInfo.IME_ACTION_GO
-            inputType = InputType.TYPE_TEXT_VARIATION_URI
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             setBackgroundColor(Color.TRANSPARENT)
             setPadding(dp(8), dp(4), dp(8), dp(4))
             setOnEditorActionListener { _, actionId, _ ->
@@ -256,17 +257,29 @@ class MainActivity : Activity() {
     ): Boolean {
         filePathCallback?.onReceiveValue(null)
         filePathCallback = callback
+        val multiple = params?.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
+        val primaryIntent = try {
+            params?.createIntent()?.apply {
+                if (multiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }
+        } catch (_: Exception) {
+            null
+        }
+        if (primaryIntent != null) {
+            try {
+                startActivityForResult(Intent.createChooser(primaryIntent, "Pilih File"), FILE_CHOOSER_REQ)
+                return true
+            } catch (_: Exception) { }
+        }
         return try {
-            val intent = params?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+            val fallback = Intent(Intent.ACTION_GET_CONTENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
                 type = "*/*"
+                if (multiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
             }
-            if (params?.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE) {
-                intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-            }
-            startActivityForResult(Intent.createChooser(intent, "Pilih File"), FILE_CHOOSER_REQ)
+            startActivityForResult(Intent.createChooser(fallback, "Pilih File"), FILE_CHOOSER_REQ)
             true
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             filePathCallback = null
             toast("Gagal membuka pemilih file di HP.", false)
             false
@@ -426,28 +439,56 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun showTextInputDialog(
+        title: String,
+        message: String? = null,
+        initialText: String = "",
+        hintText: String = "",
+        inputTypeFlags: Int = InputType.TYPE_CLASS_TEXT,
+        selectAllText: Boolean = false,
+        positiveLabel: String,
+        onSubmit: (String) -> Unit
+    ) {
+        val input = EditText(this).apply {
+            setSingleLine(true)
+            inputType = inputTypeFlags
+            if (hintText.isNotEmpty()) hint = hintText
+            setText(initialText)
+            if (selectAllText && initialText.isNotEmpty()) selectAll()
+        }
+        val box = FrameLayout(this).apply {
+            setPadding(dp(20), dp(8), dp(20), dp(4))
+            addView(input, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
+        val builder = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(box)
+            .setPositiveButton(positiveLabel) { _, _ -> onSubmit(input.text.toString()) }
+            .setNegativeButton("Batal", null)
+        if (!message.isNullOrEmpty()) builder.setMessage(message)
+        val dialog = builder.create()
+        dialog.show()
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+        input.requestFocus()
+    }
+
     private fun askNewAccount() {
         if (!multi && Hub.accounts.isNotEmpty()) {
             toast("Tidak bisa tambah akun: update Android System WebView dulu.", true)
             return
         }
-        val input = EditText(this).apply {
-            setText("Akun ${Hub.accounts.size + 1}")
-            inputType = InputType.TYPE_CLASS_TEXT
-            selectAll()
+        showTextInputDialog(
+            title = "Tambah akun",
+            message = "Beri nama akun ini",
+            initialText = "Akun ${Hub.accounts.size + 1}",
+            selectAllText = true,
+            positiveLabel = "Tambah"
+        ) { raw ->
+            val name = raw.trim().ifEmpty { "Akun ${Hub.accounts.size + 1}" }
+            val acc = Hub.createAccount(this, name)
+            buildStrip(acc.id)
+            open(acc.id)
         }
-        AlertDialog.Builder(this)
-            .setTitle("Tambah akun")
-            .setMessage("Beri nama akun ini")
-            .setView(input)
-            .setPositiveButton("Tambah") { _, _ ->
-                val name = input.text.toString().trim().ifEmpty { "Akun ${Hub.accounts.size + 1}" }
-                val acc = Hub.createAccount(this, name)
-                buildStrip(acc.id)
-                open(acc.id)
-            }
-            .setNegativeButton("Batal", null)
-            .show()
     }
 
     private fun showMenu(acc: Acc) {
@@ -490,39 +531,34 @@ class MainActivity : Activity() {
     }
 
     private fun configureBridgeUrl(acc: Acc) {
-        val input = EditText(this).apply {
-            hint = "https://relay-kamu.example.com (kosongkan jika tidak pakai)"
-            setText(acc.bridgeUrl)
-            inputType = InputType.TYPE_TEXT_VARIATION_URI
+        showTextInputDialog(
+            title = "Remote Browser Bridge (${acc.name})",
+            message = "Opsional: URL server/tunnel tempat VM Muse mengirim perintah browser ke HP ini.",
+            initialText = acc.bridgeUrl,
+            hintText = "https://relay-kamu.example.com (kosongkan jika tidak pakai)",
+            inputTypeFlags = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
+            positiveLabel = "Simpan"
+        ) { raw ->
+            acc.bridgeUrl = raw.trim()
+            Hub.save(this)
+            toast("Bridge URL disimpan", false)
         }
-        AlertDialog.Builder(this)
-            .setTitle("Remote Browser Bridge (${acc.name})")
-            .setMessage("Opsional: URL server/tunnel tempat VM Muse mengirim perintah browser ke HP ini.")
-            .setView(input)
-            .setPositiveButton("Simpan") { _, _ ->
-                acc.bridgeUrl = input.text.toString().trim()
-                Hub.save(this)
-                toast("Bridge URL disimpan", false)
-            }
-            .setNegativeButton("Batal", null)
-            .show()
     }
 
     private fun rename(acc: Acc) {
-        val input = EditText(this).apply { setText(acc.name); selectAll() }
-        AlertDialog.Builder(this)
-            .setTitle("Ganti nama")
-            .setView(input)
-            .setPositiveButton("Simpan") { _, _ ->
-                val n = input.text.toString().trim()
-                if (n.isNotEmpty()) {
-                    acc.name = n
-                    Hub.save(this)
-                    buildStrip()
-                }
+        showTextInputDialog(
+            title = "Ganti nama",
+            initialText = acc.name,
+            selectAllText = true,
+            positiveLabel = "Simpan"
+        ) { raw ->
+            val n = raw.trim()
+            if (n.isNotEmpty()) {
+                acc.name = n
+                Hub.save(this)
+                buildStrip()
             }
-            .setNegativeButton("Batal", null)
-            .show()
+        }
     }
 
     private fun confirmDelete(acc: Acc) {
@@ -555,6 +591,13 @@ class MainActivity : Activity() {
 
         if (allActive) Hub.accounts.forEach { attachView(it.id) } else attachView(id)
 
+        Hub.ids().forEach { otherId ->
+            if (otherId != id) {
+                Hub.chatView(otherId)?.visibility = View.GONE
+                Hub.browserView(otherId)?.visibility = View.GONE
+            }
+        }
+
         val cw = Hub.chatView(id)
         val bw = Hub.browserView(id)
         cw?.visibility = if (browserMode) View.GONE else View.VISIBLE
@@ -562,10 +605,11 @@ class MainActivity : Activity() {
         val target = if (browserMode) bw else cw
         if (target != null) {
             container.bringChildToFront(target)
-            target.alpha = 1f
+            if (browserMode || id in revealed) target.alpha = 1f
         }
         if (browserMode) {
             urlInput.setText(Hub.browserView(id)?.url ?: DEFAULT_BROWSER_URL)
+            if (!allActive) cleanupOthers()
         }
         progress.visibility = View.INVISIBLE
         if (!browserMode && id in revealed) fadeInCurrent()
@@ -575,7 +619,8 @@ class MainActivity : Activity() {
 
     @Suppress("DEPRECATION")
     private fun attachView(id: Int) {
-        Hub.touchActivity(id); Hub.touchActivity(id); val cw = Hub.ensure(this, id)
+        Hub.touchActivity(id)
+        val cw = Hub.ensure(this, id)
         val fresh = cw.parent !== container
         Hub.attach(this, id, container, browserMode = false)
         if (browserMode) {
@@ -798,6 +843,7 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        if (Hub.exitFullscreenIfActive()) return
         if (browserMode) {
             val bw = Hub.browserView(currentId)
             if (bw != null && bw.canGoBack()) {

@@ -1,5 +1,6 @@
 package com.example.musehub
 
+import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
@@ -9,28 +10,36 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.PermissionRequest
+import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.Toast
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 
 const val MUSE_URL = "https://muse.ai"
 const val DEFAULT_BROWSER_URL = "https://www.google.com"
 
 private val MUSE_HOSTS = listOf(
-    "muse.ai", "firebaseapp.com", "googleapis.com", "accounts.google.com"
+    "muse.ai", "firebaseapp.com", "googleapis.com", "accounts.google.com", "gstatic.com"
 )
 
 private val BRIDGE_JS = """
@@ -310,10 +319,11 @@ private val DOM_JS = """
 class Acc(val id: Int, var name: String, var bridgeUrl: String = "")
 
 object Hub {
-    private val lastActivityMap = java.util.concurrent.ConcurrentHashMap<Int, Long>()
-    private val browserBusyMap = java.util.concurrent.ConcurrentHashMap<Int, Boolean>()
-    private val sleepingSet = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
-    private val browserCleanupRunnables = java.util.concurrent.ConcurrentHashMap<Int, Runnable>()
+    private val lastActivityMap = ConcurrentHashMap<Int, Long>()
+    private val browserBusyMap = ConcurrentHashMap<Int, Boolean>()
+    private val sleepingSet = ConcurrentHashMap.newKeySet<Int>()
+    private val bridgePollingSet = ConcurrentHashMap.newKeySet<Int>()
+    private val browserCleanupRunnables = ConcurrentHashMap<Int, Runnable>()
     val accounts = mutableListOf<Acc>()
     var onProgress: ((Int, Int) -> Unit)? = null
     var onUnread: (() -> Unit)? = null
@@ -332,6 +342,10 @@ object Hub {
     private val chatViews = mutableMapOf<Int, WebView>()
     private val browserViews = mutableMapOf<Int, WebView>()
     private val wrappers = mutableMapOf<Int, MutableContextWrapper>()
+    private val activePopups = mutableMapOf<Int, MutableList<AlertDialog>>()
+    private var activeCustomView: View? = null
+    private var activeCustomViewCallback: WebChromeClient.CustomViewCallback? = null
+    private var activeCustomViewDecor: FrameLayout? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var loaded = false
 
@@ -424,23 +438,46 @@ object Hub {
             "\nJudul halaman terakhir: ${lastTitle[id] ?: "-"}"
     }
 
+    private fun cookieManagerFor(w: WebView?): CookieManager {
+        if (w != null && WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+            try {
+                return WebViewCompat.getProfile(w).cookieManager
+            } catch (_: Exception) { }
+        }
+        return CookieManager.getInstance()
+    }
+
     fun executeBrowserCommand(app: Context, id: Int, cmd: JSONObject, onResult: (JSONObject) -> Unit) {
         mainHandler.post {
-            browserBusyMap[id] = true; touchActivity(id); browserBusyMap[id] = true; touchActivity(id); val bw = ensureBrowser(app, id)
+            browserBusyMap[id] = true
+            touchActivity(id)
+            val bw = ensureBrowser(app, id)
+            var done = false
+            fun finish(res: JSONObject) {
+                if (done) return
+                done = true
+                browserBusyMap[id] = false
+                touchActivity(id)
+                onResult(res)
+            }
             val action = cmd.optString("action", "open").lowercase()
             when (action) {
                 "open" -> {
                     val rawUrl = cmd.optString("url").trim()
                     if (rawUrl.isEmpty()) {
-                        onResult(JSONObject().put("ok", false).put("error", "URL kosong"))
+                        finish(JSONObject().put("ok", false).put("error", "URL kosong"))
                         return@post
                     }
                     val target = if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) rawUrl else "https://$rawUrl"
                     bw.loadUrl(target)
                     onRequestOpenBrowser?.invoke(id, target)
                     mainHandler.postDelayed({
+                        if (browserViews[id] !== bw) {
+                            finish(JSONObject().put("ok", false).put("error", "Browser ditutup"))
+                            return@postDelayed
+                        }
                         bw.evaluateJavascript("(document.body && document.body.innerText || '').slice(0, 3500)") { txt ->
-                            onResult(
+                            finish(
                                 JSONObject()
                                     .put("ok", true)
                                     .put("url", bw.url ?: target)
@@ -452,7 +489,7 @@ object Hub {
                 }
                 "get_text" -> {
                     bw.evaluateJavascript("(document.body && document.body.innerText || '').slice(0, 6000)") { txt ->
-                        onResult(
+                        finish(
                             JSONObject()
                                 .put("ok", true)
                                 .put("url", bw.url ?: "")
@@ -463,7 +500,7 @@ object Hub {
                 }
                 "get_html" -> {
                     bw.evaluateJavascript("(document.documentElement && document.documentElement.outerHTML || '').slice(0, 12000)") { html ->
-                        onResult(
+                        finish(
                             JSONObject()
                                 .put("ok", true)
                                 .put("url", bw.url ?: "")
@@ -474,7 +511,7 @@ object Hub {
                 "eval_js" -> {
                     val script = cmd.optString("script")
                     bw.evaluateJavascript(script) { res ->
-                        onResult(
+                        finish(
                             JSONObject()
                                 .put("ok", true)
                                 .put("url", bw.url ?: "")
@@ -484,11 +521,11 @@ object Hub {
                 }
                 "get_cookies" -> {
                     val target = cmd.optString("url").ifEmpty { bw.url ?: "" }
-                    val cookies = CookieManager.getInstance().getCookie(target) ?: ""
-                    onResult(JSONObject().put("ok", true).put("url", target).put("cookies", cookies))
+                    val cookies = cookieManagerFor(bw).getCookie(target) ?: ""
+                    finish(JSONObject().put("ok", true).put("url", target).put("cookies", cookies))
                 }
                 else -> {
-                    onResult(JSONObject().put("ok", false).put("error", "Action tidak dikenal: $action"))
+                    finish(JSONObject().put("ok", false).put("error", "Action tidak dikenal: $action"))
                 }
             }
         }
@@ -515,7 +552,8 @@ object Hub {
               var box = document.querySelector('textarea, [contenteditable="true"]');
               if (!box) return;
               if (box.tagName === 'TEXTAREA' || box.tagName === 'INPUT') {
-                var setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+                var proto = box.tagName === 'INPUT' ? window.HTMLInputElement.prototype : window.HTMLTextAreaElement.prototype;
+                var setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
                 setter.call(box, $escaped);
                 box.dispatchEvent(new Event('input', {bubbles: true}));
               } else {
@@ -543,9 +581,11 @@ object Hub {
                 "browser_cmd" -> {
                     val reqId = o.optString("reqId")
                     executeBrowserCommand(app, id, o) { res ->
+                        scheduleBrowserCleanup(id)
                         val cw = chatViews[id] ?: return@executeBrowserCommand
+                        val quotedReqId = JSONObject.quote(reqId)
                         val quoted = JSONObject.quote(res.toString())
-                        cw.evaluateJavascript("window.__mhBrowserReply && window.__mhBrowserReply('$reqId', $quoted)", null)
+                        cw.evaluateJavascript("window.__mhBrowserReply && window.__mhBrowserReply($quotedReqId, $quoted)", null)
                     }
                 }
                 "browser_tag" -> {
@@ -652,8 +692,9 @@ object Hub {
         w.settings.setSupportZoom(allowZoom)
         w.settings.builtInZoomControls = allowZoom
         w.settings.displayZoomControls = false
-        CookieManager.getInstance().setAcceptCookie(true)
-        CookieManager.getInstance().setAcceptThirdPartyCookies(w, true)
+        val cm = cookieManagerFor(w)
+        cm.setAcceptCookie(true)
+        cm.setAcceptThirdPartyCookies(w, true)
     }
 
     private fun getOrCreateWrapper(app: Context, id: Int): MutableContextWrapper {
@@ -662,6 +703,7 @@ object Hub {
 
     fun ensure(ctx: Context, id: Int): WebView {
         chatViews[id]?.let { return it }
+        lastActivityMap.putIfAbsent(id, System.currentTimeMillis())
         val app = ctx.applicationContext
         val wrapper = getOrCreateWrapper(app, id)
         val w = WebView(wrapper)
@@ -686,7 +728,8 @@ object Hub {
                 val host = uri.host ?: return false
                 val isMuseHost = MUSE_HOSTS.any { host == it || host.endsWith(".$it") }
                 if (!isMuseHost && req.hasGesture() && !req.isRedirect) {
-                    browserBusyMap[id] = true; touchActivity(id); browserBusyMap[id] = true; touchActivity(id); val bw = ensureBrowser(app, id)
+                    touchActivity(id)
+                    val bw = ensureBrowser(app, id)
                     bw.loadUrl(uri.toString())
                     onRequestOpenBrowser?.invoke(id, uri.toString())
                     return true
@@ -751,6 +794,61 @@ object Hub {
         return w
     }
 
+    private fun attachCustomView(activity: Activity, view: View?, callback: WebChromeClient.CustomViewCallback?) {
+        if (view == null) {
+            callback?.onCustomViewHidden()
+            return
+        }
+        if (activeCustomView != null) {
+            callback?.onCustomViewHidden()
+            return
+        }
+        val decor = activity.window.decorView as? FrameLayout ?: run {
+            callback?.onCustomViewHidden()
+            return
+        }
+        activeCustomView = view
+        activeCustomViewCallback = callback
+        activeCustomViewDecor = decor
+        decor.addView(
+            view,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+    }
+
+    private fun detachCustomView() {
+        val view = activeCustomView
+        val decor = activeCustomViewDecor
+        val cb = activeCustomViewCallback
+        activeCustomView = null
+        activeCustomViewDecor = null
+        activeCustomViewCallback = null
+        if (view != null && decor != null) {
+            try { decor.removeView(view) } catch (_: Exception) { }
+        }
+        try { cb?.onCustomViewHidden() } catch (_: Exception) { }
+    }
+
+    fun exitFullscreenIfActive(): Boolean {
+        if (activeCustomView == null) return false
+        detachCustomView()
+        return true
+    }
+
+    private fun dismissPopupsFor(id: Int? = null) {
+        val list = if (id != null) {
+            activePopups.remove(id) ?: emptyList()
+        } else {
+            activePopups.values.flatten().also { activePopups.clear() }
+        }
+        list.forEach { dlg ->
+            try { if (dlg.isShowing) dlg.dismiss() } catch (_: Exception) { }
+        }
+    }
+
     private fun createChromeClient(id: Int, isBrowser: Boolean): WebChromeClient {
         return object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -775,34 +873,17 @@ object Hub {
                 return onFileChooser?.invoke(filePathCallback, fileChooserParams) ?: false
             }
 
-            private var customView: View? = null
-            private var customViewCallback: CustomViewCallback? = null
-
             override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
-                val rootActivity = (wrappers[id]?.baseContext as? android.app.Activity) ?: return
-                if (customView != null) {
+                val rootActivity = (wrappers[id]?.baseContext as? Activity)?.takeIf { !it.isFinishing && !it.isDestroyed }
+                if (rootActivity == null) {
                     callback?.onCustomViewHidden()
                     return
                 }
-                customView = view
-                customViewCallback = callback
-                val decor = rootActivity.window.decorView as FrameLayout
-                decor.addView(
-                    view,
-                    FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
-                    )
-                )
+                attachCustomView(rootActivity, view, callback)
             }
 
             override fun onHideCustomView() {
-                val rootActivity = (wrappers[id]?.baseContext as? android.app.Activity) ?: return
-                val decor = rootActivity.window.decorView as FrameLayout
-                customView?.let { decor.removeView(it) }
-                customView = null
-                customViewCallback?.onCustomViewHidden()
-                customViewCallback = null
+                detachCustomView()
             }
 
             override fun onCreateWindow(
@@ -811,21 +892,27 @@ object Hub {
                 isUserGesture: Boolean,
                 resultMsg: Message?
             ): Boolean {
-                val activityCtx = (wrappers[id]?.baseContext as? android.app.Activity) ?: view?.context ?: return false
-                CookieManager.getInstance().flush()
+                val activityCtx = (wrappers[id]?.baseContext as? Activity)
+                    ?.takeIf { !it.isFinishing && !it.isDestroyed }
+                    ?: (view?.context as? Activity)?.takeIf { !it.isFinishing && !it.isDestroyed }
+                    ?: return false
+                val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+
+                cookieManagerFor(view).flush()
 
                 val screenH = activityCtx.resources.displayMetrics.heightPixels
-                val wrapperLayout = android.widget.LinearLayout(activityCtx).apply {
-                    orientation = android.widget.LinearLayout.VERTICAL
+                val wrapperLayout = LinearLayout(activityCtx).apply {
+                    orientation = LinearLayout.VERTICAL
                     layoutParams = ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
-                        (screenH * 0.80).toInt()
+                        ViewGroup.LayoutParams.MATCH_PARENT
                     )
                 }
 
-                val popupBar = android.widget.ProgressBar(activityCtx, null, android.R.attr.progressBarStyleHorizontal).apply {
+                val popupBar = ProgressBar(activityCtx, null, android.R.attr.progressBarStyleHorizontal).apply {
                     max = 100
-                    layoutParams = android.widget.LinearLayout.LayoutParams(
+                    visibility = View.GONE
+                    layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         (3 * activityCtx.resources.displayMetrics.density).toInt()
                     )
@@ -840,15 +927,29 @@ object Hub {
                     settings.databaseEnabled = true
                     settings.allowFileAccess = true
                     settings.allowContentAccess = true
+                    settings.javaScriptCanOpenWindowsAutomatically = true
                     settings.mediaPlaybackRequiresUserGesture = false
                     settings.loadWithOverviewMode = true
                     settings.useWideViewPort = true
+                    settings.setSupportZoom(true)
+                    settings.builtInZoomControls = true
+                    settings.displayZoomControls = false
                     settings.userAgentString = (settings.userAgentString ?: "").replace("; wv", "").replace("Version/4.0 ", "")
-                    CookieManager.getInstance().setAcceptCookie(true)
-                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-                    layoutParams = android.widget.LinearLayout.LayoutParams(
+                    val cm = cookieManagerFor(this)
+                    cm.setAcceptCookie(true)
+                    cm.setAcceptThirdPartyCookies(this, true)
+                    isFocusable = true
+                    isFocusableInTouchMode = true
+                    setOnTouchListener { v, event ->
+                        if (event.action == MotionEvent.ACTION_DOWN && !v.hasFocus()) {
+                            v.requestFocus()
+                        }
+                        false
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
-                        (screenH * 0.78).toInt()
+                        0,
+                        1f
                     )
                 }
 
@@ -860,13 +961,40 @@ object Hub {
                     .setNegativeButton("TUTUP") { d, _ -> d.dismiss() }
                     .create()
 
+                activePopups.getOrPut(id) { mutableListOf() }.add(dialog)
+
+                dialog.setOnKeyListener { _, keyCode, event ->
+                    if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                        if (activeCustomView != null) {
+                            detachCustomView()
+                            true
+                        } else if (popupWeb.canGoBack()) {
+                            popupWeb.goBack()
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+
                 dialog.setOnDismissListener {
+                    activePopups[id]?.remove(dialog)
+                    detachCustomView()
+                    popupWeb.onPause()
                     popupWeb.stopLoading()
                     popupWeb.destroy()
                 }
 
                 popupWeb.webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(v: WebView?, request: WebResourceRequest?): Boolean {
+                        val uri = request?.url ?: return false
+                        val scheme = uri.scheme ?: return false
+                        if (scheme != "http" && scheme != "https") {
+                            openExternal(activityCtx.applicationContext, uri)
+                            return true
+                        }
                         return false
                     }
                 }
@@ -875,13 +1003,43 @@ object Hub {
                         popupBar.progress = newProgress
                         popupBar.visibility = if (newProgress in 1..99) View.VISIBLE else View.GONE
                     }
+
+                    override fun onCloseWindow(window: WebView?) {
+                        if (dialog.isShowing) dialog.dismiss()
+                    }
+
+                    override fun onPermissionRequest(request: PermissionRequest?) {
+                        if (request == null) return
+                        val handler = onPermissionRequest
+                        if (handler != null) {
+                            mainHandler.post { handler.invoke(request) }
+                        } else {
+                            request.deny()
+                        }
+                    }
+
+                    override fun onShowFileChooser(
+                        webView: WebView?,
+                        filePathCallback: ValueCallback<Array<Uri>>,
+                        fileChooserParams: FileChooserParams?
+                    ): Boolean {
+                        return onFileChooser?.invoke(filePathCallback, fileChooserParams) ?: false
+                    }
+
+                    override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                        attachCustomView(activityCtx, view, callback)
+                    }
+
+                    override fun onHideCustomView() {
+                        detachCustomView()
+                    }
                 }
                 popupWeb.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
                     try {
                         val req = android.app.DownloadManager.Request(Uri.parse(url))
-                        val fileName = android.webkit.URLUtil.guessFileName(url, contentDisposition, mimetype)
+                        val fileName = URLUtil.guessFileName(url, contentDisposition, mimetype)
                         req.setMimeType(mimetype)
-                        val cookies = CookieManager.getInstance().getCookie(url)
+                        val cookies = cookieManagerFor(popupWeb).getCookie(url)
                         if (!cookies.isNullOrEmpty()) req.addRequestHeader("Cookie", cookies)
                         req.addRequestHeader("User-Agent", userAgent)
                         req.setTitle(fileName)
@@ -889,19 +1047,28 @@ object Hub {
                         req.setDestinationInExternalPublicDir(android.os.Environment.DIRECTORY_DOWNLOADS, fileName)
                         val dm = activityCtx.getSystemService(Context.DOWNLOAD_SERVICE) as android.app.DownloadManager
                         dm.enqueue(req)
-                        android.widget.Toast.makeText(activityCtx, "Mengunduh: $fileName", android.widget.Toast.LENGTH_SHORT).show()
+                        Toast.makeText(activityCtx, "Mengunduh: $fileName", Toast.LENGTH_SHORT).show()
                     } catch (_: Exception) {
                         openExternal(activityCtx.applicationContext, Uri.parse(url))
                     }
                 }
 
                 dialog.show()
-                dialog.window?.setLayout(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    (screenH * 0.85).toInt()
-                )
+                // AlertDialog sets FLAG_ALT_FOCUSABLE_IM when its custom view has no EditText,
+                // which blocks soft keyboard input in WebView popups (e.g. Google login).
+                dialog.window?.let { win ->
+                    win.clearFlags(
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
+                    )
+                    win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+                    win.setLayout(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        (screenH * 0.85).toInt()
+                    )
+                }
+                popupWeb.requestFocus()
 
-                val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
                 transport.webView = popupWeb
                 resultMsg.sendToTarget()
                 return true
@@ -921,6 +1088,8 @@ object Hub {
     }
 
     fun detachAll(app: Context) {
+        detachCustomView()
+        dismissPopupsFor(null)
         chatViews.values.forEach { (it.parent as? ViewGroup)?.removeView(it) }
         browserViews.values.forEach { (it.parent as? ViewGroup)?.removeView(it) }
         wrappers.values.forEach { it.setBaseContext(app.applicationContext) }
@@ -981,6 +1150,8 @@ object Hub {
         }
     }
     fun destroy(id: Int) {
+        dismissPopupsFor(id)
+        if (id == visibleAccountId) detachCustomView()
         wrappers.remove(id)
         titleSeen.remove(id)
         lastActivityMap.remove(id)
@@ -998,8 +1169,10 @@ object Hub {
     }
 
     fun tickAll(app: Context) {
-        chatViews.values.forEach {
-            it.evaluateJavascript("window.__museTick && window.__museTick()", null)
+        chatViews.forEach { (id, wv) ->
+            if (id !in sleepingSet) {
+                wv.evaluateJavascript("window.__museTick && window.__museTick()", null)
+            }
         }
         accounts.filter { it.bridgeUrl.isNotBlank() }.forEach { acc ->
             pollRemoteBridge(app, acc)
@@ -1007,10 +1180,12 @@ object Hub {
     }
 
     private fun pollRemoteBridge(app: Context, acc: Acc) {
+        if (!bridgePollingSet.add(acc.id)) return
         Thread {
+            var conn: HttpURLConnection? = null
             try {
                 val base = acc.bridgeUrl.trimEnd('/')
-                val conn = (URL("$base/poll?account=${acc.id}").openConnection() as HttpURLConnection).apply {
+                conn = (URL("$base/poll?account=${acc.id}").openConnection() as HttpURLConnection).apply {
                     connectTimeout = 5000
                     readTimeout = 5000
                 }
@@ -1020,22 +1195,31 @@ object Hub {
                         val cmd = JSONObject(body)
                         if (cmd.has("action")) {
                             executeBrowserCommand(app, acc.id, cmd) { res ->
+                                scheduleBrowserCleanup(acc.id)
                                 Thread {
+                                    var post: HttpURLConnection? = null
                                     try {
-                                        val post = (URL("$base/result?account=${acc.id}").openConnection() as HttpURLConnection).apply {
+                                        post = (URL("$base/result?account=${acc.id}").openConnection() as HttpURLConnection).apply {
                                             requestMethod = "POST"
                                             doOutput = true
+                                            connectTimeout = 5000
+                                            readTimeout = 5000
                                             setRequestProperty("Content-Type", "application/json")
                                         }
                                         post.outputStream.use { it.write(res.toString().toByteArray()) }
                                         post.responseCode
-                                    } catch (_: Exception) { }
+                                    } catch (_: Exception) { } finally {
+                                        post?.disconnect()
+                                    }
                                 }.start()
                             }
                         }
                     }
                 }
-            } catch (_: Exception) { }
+            } catch (_: Exception) { } finally {
+                conn?.disconnect()
+                bridgePollingSet.remove(acc.id)
+            }
         }.start()
     }
 

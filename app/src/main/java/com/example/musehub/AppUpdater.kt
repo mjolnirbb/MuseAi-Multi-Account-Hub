@@ -15,24 +15,31 @@ import java.net.URL
 
 object AppUpdater {
     private const val REPO_API = "https://api.github.com/repos/mjolnirbb/MuseAi-Multi-Account-Hub/releases/latest"
-    private var checkedThisSession = false
+    private const val CHECK_COOLDOWN_MS = 30 * 60 * 1000L
+    private var lastCheckAt = 0L
 
     fun checkInBackground(activity: Activity) {
-        if (checkedThisSession) return
-        checkedThisSession = true
+        val now = System.currentTimeMillis()
+        if (now - lastCheckAt < CHECK_COOLDOWN_MS) return
+        lastCheckAt = now
 
         Thread {
+            var conn: HttpURLConnection? = null
+            var dlConn: HttpURLConnection? = null
             try {
                 val oldFile = File(activity.cacheDir, "musehub-update.apk")
                 if (oldFile.exists()) oldFile.delete()
 
-                val conn = (URL(REPO_API).openConnection() as HttpURLConnection).apply {
+                conn = (URL(REPO_API).openConnection() as HttpURLConnection).apply {
                     connectTimeout = 6000
                     readTimeout = 6000
                     setRequestProperty("Accept", "application/vnd.github+json")
                     setRequestProperty("User-Agent", "MuseHub-Android")
                 }
-                if (conn.responseCode != 200) return@Thread
+                if (conn.responseCode != 200) {
+                    lastCheckAt = 0L
+                    return@Thread
+                }
 
                 val json = JSONObject(conn.inputStream.bufferedReader().readText())
                 val remoteTag = json.optString("tag_name").removePrefix("v").trim()
@@ -52,23 +59,34 @@ object AppUpdater {
                 }
                 if (apkUrl.isEmpty()) return@Thread
 
-                val outFile = File(activity.cacheDir, "musehub-update.apk")
-                val dlConn = (URL(apkUrl).openConnection() as HttpURLConnection).apply {
+                val tmpFile = File(activity.cacheDir, "musehub-update.apk.tmp")
+                if (tmpFile.exists()) tmpFile.delete()
+                dlConn = (URL(apkUrl).openConnection() as HttpURLConnection).apply {
                     instanceFollowRedirects = true
                     connectTimeout = 15000
                     readTimeout = 45000
                 }
+                if (dlConn.responseCode != 200) return@Thread
                 dlConn.inputStream.use { input ->
-                    FileOutputStream(outFile).use { output ->
+                    FileOutputStream(tmpFile).use { output ->
                         input.copyTo(output)
                     }
+                }
+                if (tmpFile.length() < 100_000L || !tmpFile.renameTo(oldFile)) {
+                    tmpFile.delete()
+                    return@Thread
                 }
 
                 activity.runOnUiThread {
                     if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
-                    triggerSystemInstall(activity, outFile, remoteTag)
+                    triggerSystemInstall(activity, oldFile, remoteTag)
                 }
-            } catch (_: Exception) { }
+            } catch (_: Exception) {
+                lastCheckAt = 0L
+            } finally {
+                conn?.disconnect()
+                dlConn?.disconnect()
+            }
         }.start()
     }
 
