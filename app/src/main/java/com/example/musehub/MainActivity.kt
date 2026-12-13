@@ -214,8 +214,9 @@ class MainActivity : Activity() {
         Hub.onFileChooser = { callback, params -> launchFileChooser(callback, params) }
         Hub.onPermissionRequest = { req -> handleWebPermission(req) }
 
-        if (!multi) {
-            toast("WebView HP ini belum mendukung multi-akun. Update Android System WebView di Play Store.", true)
+        if (!multi && (!prefs.getBoolean("warned_no_multi", false) || Hub.accounts.size > 1)) {
+            prefs.edit().putBoolean("warned_no_multi", true).apply()
+            toast("WebView HP ini belum mendukung multi-akun. Update Android System WebView / Chrome di Play Store.", true)
         }
         buildStrip()
         val last = prefs.getInt("last", Hub.accounts.first().id)

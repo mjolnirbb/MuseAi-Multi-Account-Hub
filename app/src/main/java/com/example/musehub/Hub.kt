@@ -42,6 +42,34 @@ private val MUSE_HOSTS = listOf(
     "muse.ai", "firebaseapp.com", "googleapis.com", "accounts.google.com", "gstatic.com"
 )
 
+private val LAYOUT_FIX_JS = """
+(function(){
+  try {
+    var noCqw = !(window.CSS && CSS.supports && CSS.supports('width', '100cqw'));
+    var noDvh = !(window.CSS && CSS.supports && CSS.supports('height', '100dvh'));
+    if (!noCqw && !noDvh) return;
+    if (document.getElementById('__mh_compat_css')) return;
+    var s = document.createElement('style');
+    s.id = '__mh_compat_css';
+    var css = '';
+    if (noCqw) {
+      css += 'html, body, main { max-width: 100vw !important; overflow-x: hidden !important; }' +
+        'main > div, [class*="chat-feed"], [class*="chat-feed"] > * { max-width: 100% !important; min-width: 0 !important; box-sizing: border-box !important; }' +
+        '[class*="cqw"] { max-width: min(100%, calc(100vw - 32px)) !important; min-width: 0 !important; box-sizing: border-box !important; }' +
+        '[data-message-item="true"], [data-message-item="true"] > * { max-width: 100% !important; min-width: 0 !important; box-sizing: border-box !important; }' +
+        'main p, main li, [data-message-item="true"] p, [data-message-item="true"] li { overflow-wrap: anywhere; word-break: break-word; }' +
+        'main pre, main table, [data-message-item="true"] pre, [data-message-item="true"] table { max-width: 100% !important; overflow-x: auto !important; }' +
+        '[role="dialog"], [aria-modal="true"] { max-width: calc(100vw - 16px) !important; box-sizing: border-box !important; }';
+    }
+    if (noDvh) {
+      css += '[class*="100dvh"] { max-height: 100vh !important; }';
+    }
+    s.textContent = css;
+    (document.head || document.documentElement).appendChild(s);
+  } catch(e) {}
+})();
+""".trimIndent()
+
 private val BRIDGE_JS = """
 (function(){
   if (window.__museHub) return;
@@ -117,6 +145,11 @@ private val BRIDGE_JS = """
     }
   }
   setInterval(chk, 2000);
+
+  function injectLayoutFix(){ $LAYOUT_FIX_JS }
+  if (document.head || document.documentElement) injectLayoutFix();
+  document.addEventListener('DOMContentLoaded', injectLayoutFix);
+  window.addEventListener('load', injectLayoutFix);
 })();
 """.trimIndent()
 
@@ -739,7 +772,10 @@ object Hub {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                if (view != null) pushVisibility(view, id)
+                if (view != null) {
+                    pushVisibility(view, id)
+                    view.evaluateJavascript(LAYOUT_FIX_JS, null)
+                }
             }
         }
 
