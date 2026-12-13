@@ -687,10 +687,10 @@ object Hub {
         w.settings.setSupportMultipleWindows(true)
         w.settings.javaScriptCanOpenWindowsAutomatically = true
         w.settings.mediaPlaybackRequiresUserGesture = false
-        w.settings.useWideViewPort = allowZoom
-        w.settings.loadWithOverviewMode = allowZoom
-        w.settings.setSupportZoom(allowZoom)
-        w.settings.builtInZoomControls = allowZoom
+        w.settings.useWideViewPort = true
+        w.settings.loadWithOverviewMode = true
+        w.settings.setSupportZoom(true)
+        w.settings.builtInZoomControls = true
         w.settings.displayZoomControls = false
         val cm = cookieManagerFor(w)
         cm.setAcceptCookie(true)
@@ -707,11 +707,11 @@ object Hub {
         val app = ctx.applicationContext
         val wrapper = getOrCreateWrapper(app, id)
         val w = WebView(wrapper)
-        configureWebViewSettings(w, id, allowZoom = false)
+        configureWebViewSettings(w, id, allowZoom = true)
         w.setBackgroundColor(Color.TRANSPARENT)
         w.overScrollMode = View.OVER_SCROLL_NEVER
         w.isVerticalScrollBarEnabled = false
-        w.isHorizontalScrollBarEnabled = false
+        w.isHorizontalScrollBarEnabled = true
 
         w.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
