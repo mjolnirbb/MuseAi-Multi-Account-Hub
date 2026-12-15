@@ -1,19 +1,25 @@
 package com.example.musehub
 
 import android.app.Activity
-import android.app.AlertDialog
+import android.app.Dialog
 import android.content.Context
 import android.content.Intent
 import android.content.MutableContextWrapper
+import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.text.TextUtils
+import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.Window
 import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.PermissionRequest
@@ -26,6 +32,7 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.TextView
 import android.widget.Toast
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -328,7 +335,7 @@ object Hub {
 
     private val chatViews = mutableMapOf<Int, WebView>()
     private val wrappers = mutableMapOf<Int, MutableContextWrapper>()
-    private val activePopups = mutableMapOf<Int, MutableList<AlertDialog>>()
+    private val activePopups = mutableMapOf<Int, MutableList<Dialog>>()
     private var activeCustomView: View? = null
     private var activeCustomViewCallback: WebChromeClient.CustomViewCallback? = null
     private var activeCustomViewDecor: FrameLayout? = null
@@ -699,21 +706,51 @@ object Hub {
 
                 cookieManagerFor(view).flush()
 
-                val screenH = activityCtx.resources.displayMetrics.heightPixels
+                val dm = activityCtx.resources.displayMetrics
+                val screenH = dm.heightPixels
+                val dp = dm.density
+                val isDark = (activityCtx.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+                val barBg = if (isDark) Color.parseColor("#1B1E25") else Color.parseColor("#F3F4F7")
+                val barFg = if (isDark) Color.parseColor("#F1F2F4") else Color.parseColor("#14161A")
+
                 val wrapperLayout = LinearLayout(activityCtx).apply {
                     orientation = LinearLayout.VERTICAL
+                    setBackgroundColor(Color.WHITE)
                     layoutParams = ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT
                     )
                 }
 
+                val topBar = LinearLayout(activityCtx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setBackgroundColor(barBg)
+                    setPadding((12 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt())
+                }
+                val popupTitle = TextView(activityCtx).apply {
+                    text = "Memuat..."
+                    textSize = 13f
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setTextColor(barFg)
+                }
+                val closeBtn = TextView(activityCtx).apply {
+                    text = "TUTUP"
+                    textSize = 12f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.parseColor("#5B5BD6"))
+                    setPadding((12 * dp).toInt(), (6 * dp).toInt(), (12 * dp).toInt(), (6 * dp).toInt())
+                }
+                topBar.addView(popupTitle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                topBar.addView(closeBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
                 val popupBar = ProgressBar(activityCtx, null, android.R.attr.progressBarStyleHorizontal).apply {
                     max = 100
                     visibility = View.GONE
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
-                        (3 * activityCtx.resources.displayMetrics.density).toInt()
+                        (3 * dp).toInt()
                     )
                 }
 
@@ -721,6 +758,7 @@ object Hub {
                     if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
                         WebViewCompat.setProfile(this, "akun$id")
                     }
+                    setBackgroundColor(Color.WHITE)
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
                     settings.databaseEnabled = true
@@ -752,13 +790,16 @@ object Hub {
                     )
                 }
 
+                wrapperLayout.addView(topBar)
                 wrapperLayout.addView(popupBar)
                 wrapperLayout.addView(popupWeb)
 
-                val dialog = AlertDialog.Builder(activityCtx)
-                    .setView(wrapperLayout)
-                    .setNegativeButton("TUTUP") { d, _ -> d.dismiss() }
-                    .create()
+                val dialog = Dialog(activityCtx).apply {
+                    requestWindowFeature(Window.FEATURE_NO_TITLE)
+                    setContentView(wrapperLayout)
+                    setCanceledOnTouchOutside(true)
+                }
+                closeBtn.setOnClickListener { dialog.dismiss() }
 
                 activePopups.getOrPut(id) { mutableListOf() }.add(dialog)
 
@@ -789,18 +830,30 @@ object Hub {
                 popupWeb.webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(v: WebView?, request: WebResourceRequest?): Boolean {
                         val uri = request?.url ?: return false
-                        val scheme = uri.scheme ?: return false
-                        if (scheme != "http" && scheme != "https") {
+                        val scheme = uri.scheme?.lowercase() ?: return false
+                        if (scheme == "mailto" || scheme == "tel" || scheme == "sms" ||
+                            scheme == "intent" || scheme == "market"
+                        ) {
                             openExternal(activityCtx.applicationContext, uri)
                             return true
                         }
                         return false
+                    }
+
+                    override fun onPageFinished(v: WebView?, url: String?) {
+                        super.onPageFinished(v, url)
+                        val title = v?.title?.takeIf { it.isNotBlank() } ?: Uri.parse(url ?: "").host ?: ""
+                        if (title.isNotBlank()) popupTitle.text = title
                     }
                 }
                 popupWeb.webChromeClient = object : WebChromeClient() {
                     override fun onProgressChanged(v: WebView?, newProgress: Int) {
                         popupBar.progress = newProgress
                         popupBar.visibility = if (newProgress in 1..99) View.VISIBLE else View.GONE
+                    }
+
+                    override fun onReceivedTitle(v: WebView?, title: String?) {
+                        if (!title.isNullOrBlank()) popupTitle.text = title
                     }
 
                     override fun onCloseWindow(window: WebView?) {
@@ -853,9 +906,8 @@ object Hub {
                 }
 
                 dialog.show()
-                // AlertDialog sets FLAG_ALT_FOCUSABLE_IM when its custom view has no EditText,
-                // which blocks soft keyboard input in WebView popups (e.g. Google login).
                 dialog.window?.let { win ->
+                    win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
                     win.clearFlags(
                         WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                         WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
@@ -863,7 +915,7 @@ object Hub {
                     win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
                     win.setLayout(
                         ViewGroup.LayoutParams.MATCH_PARENT,
-                        (screenH * 0.85).toInt()
+                        (screenH * 0.88).toInt()
                     )
                 }
                 popupWeb.requestFocus()
