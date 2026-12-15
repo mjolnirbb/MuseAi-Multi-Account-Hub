@@ -31,12 +31,9 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 
 const val MUSE_URL = "https://muse.ai"
-const val DEFAULT_BROWSER_URL = "https://www.google.com"
 
 private val MUSE_HOSTS = listOf(
     "muse.ai", "firebaseapp.com", "googleapis.com", "accounts.google.com", "gstatic.com"
@@ -75,28 +72,6 @@ private val BRIDGE_JS = """
   if (window.__museHub) return;
   window.__museHub = true;
   function send(o){ try { MuseBridge.postMessage(JSON.stringify(o)); } catch(e){} }
-
-  var pendingReq = {};
-  var reqSeq = 1;
-  window.__mhBrowserReply = function(reqId, resJson) {
-    var cb = pendingReq[reqId];
-    if (cb) { delete pendingReq[reqId]; cb(resJson); }
-  };
-  window.MuseBrowser = {
-    exec: function(cmd) {
-      return new Promise(function(resolve) {
-        var id = 'req_' + (reqSeq++);
-        pendingReq[id] = function(raw) {
-          try { resolve(JSON.parse(raw)); } catch(e) { resolve({ok:false, error:String(raw)}); }
-        };
-        send(Object.assign({t:'browser_cmd', reqId: id}, cmd || {}));
-      });
-    },
-    open: function(url) { return this.exec({action:'open', url:url}); },
-    getText: function() { return this.exec({action:'get_text'}); },
-    getHtml: function() { return this.exec({action:'get_html'}); },
-    evalJs: function(code) { return this.exec({action:'eval_js', script:code}); }
-  };
 
   function N(title, opts){
     opts = opts || {};
@@ -176,7 +151,6 @@ private val DOM_JS = """
   var handledApproval = new WeakMap();
   var pending = new Map();
   var sent = new Set();
-  var executedCmds = new Set();
   var quietUntil = Date.now() + QUIET_INITIAL_MS;
   var lastHref = location.href;
 
@@ -195,18 +169,6 @@ private val DOM_JS = """
   }
   function messageText(el) {
     return clean(joinedText(el).replace(/^assistant message:\s*/i, ''));
-  }
-
-  function checkBrowserTag(rawText) {
-    var m = /\[MUSE_BROWSER\]\s*(\{[\s\S]*?\})(?:\s*\[\/MUSE_BROWSER\])?/.exec(rawText);
-    if (!m) return;
-    var payload = m[1].trim();
-    if (executedCmds.has(payload)) return;
-    executedCmds.add(payload);
-    try {
-      var cmd = JSON.parse(payload);
-      window.MuseBridge.postMessage(JSON.stringify(Object.assign({t:'browser_tag'}, cmd)));
-    } catch (e) {}
   }
 
   function track(el, kind, title, text, stableMs) {
@@ -300,10 +262,7 @@ private val DOM_JS = """
       pending.delete(el);
       if (!p.text) return;
       if (p.kind === 'approval') { handledApproval.set(el, p.text); seen.add(el); }
-      else {
-        seen.add(el);
-        checkBrowserTag(p.text);
-      }
+      else { seen.add(el); }
       var key = p.kind + '|' + p.text.slice(0, 120);
       if (sent.has(key)) return;
       sent.add(key);
@@ -349,19 +308,14 @@ private val DOM_JS = """
 })();
 """.trimIndent()
 
-class Acc(val id: Int, var name: String, var bridgeUrl: String = "")
+class Acc(val id: Int, var name: String)
 
 object Hub {
     private val lastActivityMap = ConcurrentHashMap<Int, Long>()
-    private val browserBusyMap = ConcurrentHashMap<Int, Boolean>()
     private val sleepingSet = ConcurrentHashMap.newKeySet<Int>()
-    private val bridgePollingSet = ConcurrentHashMap.newKeySet<Int>()
-    private val browserCleanupRunnables = ConcurrentHashMap<Int, Runnable>()
     val accounts = mutableListOf<Acc>()
     var onProgress: ((Int, Int) -> Unit)? = null
     var onUnread: (() -> Unit)? = null
-    var onBrowserUrlChanged: ((Int, String) -> Unit)? = null
-    var onRequestOpenBrowser: ((Int, String?) -> Unit)? = null
     var onFileChooser: ((ValueCallback<Array<Uri>>, WebChromeClient.FileChooserParams?) -> Boolean)? = null
     var onPermissionRequest: ((PermissionRequest) -> Unit)? = null
     var visibleAccountId: Int = -1
@@ -373,7 +327,6 @@ object Hub {
         }
 
     private val chatViews = mutableMapOf<Int, WebView>()
-    private val browserViews = mutableMapOf<Int, WebView>()
     private val wrappers = mutableMapOf<Int, MutableContextWrapper>()
     private val activePopups = mutableMapOf<Int, MutableList<AlertDialog>>()
     private var activeCustomView: View? = null
@@ -402,13 +355,7 @@ object Hub {
         val arr = JSONArray(prefs(ctx).getString("accounts", "[]"))
         for (i in 0 until arr.length()) {
             val o = arr.getJSONObject(i)
-            accounts.add(
-                Acc(
-                    o.getInt("id"),
-                    o.getString("name"),
-                    o.optString("bridgeUrl", "")
-                )
-            )
+            accounts.add(Acc(o.getInt("id"), o.getString("name")))
         }
         loaded = true
     }
@@ -416,12 +363,7 @@ object Hub {
     fun save(ctx: Context) {
         val arr = JSONArray()
         accounts.forEach {
-            arr.put(
-                JSONObject()
-                    .put("id", it.id)
-                    .put("name", it.name)
-                    .put("bridgeUrl", it.bridgeUrl)
-            )
+            arr.put(JSONObject().put("id", it.id).put("name", it.name))
         }
         prefs(ctx).edit().putString("accounts", arr.toString()).apply()
     }
@@ -463,11 +405,9 @@ object Hub {
         val supported = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) &&
             WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
         val state = if (!on) "nonaktif" else if (supported) "aktif" else "tidak didukung WebView HP ini"
-        val bUrl = browserViews[id]?.url ?: "Belum dibuka"
         return "Penangkap notifikasi: $state" +
             "\nNotifikasi API web: ${apiCount[id] ?: 0} kali" +
             "\nTerbaca dari chat/approval: ${domCount[id] ?: 0} kali" +
-            "\nURL Browser akun: $bUrl" +
             "\nJudul halaman terakhir: ${lastTitle[id] ?: "-"}"
     }
 
@@ -480,152 +420,11 @@ object Hub {
         return CookieManager.getInstance()
     }
 
-    fun executeBrowserCommand(app: Context, id: Int, cmd: JSONObject, onResult: (JSONObject) -> Unit) {
-        mainHandler.post {
-            browserBusyMap[id] = true
-            touchActivity(id)
-            val bw = ensureBrowser(app, id)
-            var done = false
-            fun finish(res: JSONObject) {
-                if (done) return
-                done = true
-                browserBusyMap[id] = false
-                touchActivity(id)
-                onResult(res)
-            }
-            val action = cmd.optString("action", "open").lowercase()
-            when (action) {
-                "open" -> {
-                    val rawUrl = cmd.optString("url").trim()
-                    if (rawUrl.isEmpty()) {
-                        finish(JSONObject().put("ok", false).put("error", "URL kosong"))
-                        return@post
-                    }
-                    val target = if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) rawUrl else "https://$rawUrl"
-                    bw.loadUrl(target)
-                    onRequestOpenBrowser?.invoke(id, target)
-                    mainHandler.postDelayed({
-                        if (browserViews[id] !== bw) {
-                            finish(JSONObject().put("ok", false).put("error", "Browser ditutup"))
-                            return@postDelayed
-                        }
-                        bw.evaluateJavascript("(document.body && document.body.innerText || '').slice(0, 3500)") { txt ->
-                            finish(
-                                JSONObject()
-                                    .put("ok", true)
-                                    .put("url", bw.url ?: target)
-                                    .put("title", bw.title ?: "")
-                                    .put("text", cleanJsString(txt))
-                            )
-                        }
-                    }, 2500L)
-                }
-                "get_text" -> {
-                    bw.evaluateJavascript("(document.body && document.body.innerText || '').slice(0, 6000)") { txt ->
-                        finish(
-                            JSONObject()
-                                .put("ok", true)
-                                .put("url", bw.url ?: "")
-                                .put("title", bw.title ?: "")
-                                .put("text", cleanJsString(txt))
-                        )
-                    }
-                }
-                "get_html" -> {
-                    bw.evaluateJavascript("(document.documentElement && document.documentElement.outerHTML || '').slice(0, 12000)") { html ->
-                        finish(
-                            JSONObject()
-                                .put("ok", true)
-                                .put("url", bw.url ?: "")
-                                .put("html", cleanJsString(html))
-                        )
-                    }
-                }
-                "eval_js" -> {
-                    val script = cmd.optString("script")
-                    bw.evaluateJavascript(script) { res ->
-                        finish(
-                            JSONObject()
-                                .put("ok", true)
-                                .put("url", bw.url ?: "")
-                                .put("result", cleanJsString(res))
-                        )
-                    }
-                }
-                "get_cookies" -> {
-                    val target = cmd.optString("url").ifEmpty { bw.url ?: "" }
-                    val cookies = cookieManagerFor(bw).getCookie(target) ?: ""
-                    finish(JSONObject().put("ok", true).put("url", target).put("cookies", cookies))
-                }
-                else -> {
-                    finish(JSONObject().put("ok", false).put("error", "Action tidak dikenal: $action"))
-                }
-            }
-        }
-    }
-
-    private fun cleanJsString(raw: String?): String {
-        if (raw == null || raw == "null") return ""
-        return try {
-            JSONObject("{\"v\":$raw}").optString("v", raw)
-        } catch (e: Exception) {
-            raw.trim('"')
-        }
-    }
-
-    private fun injectResultToMuseChat(id: Int, resultJson: JSONObject) {
-        browserBusyMap[id] = false
-        touchActivity(id)
-        scheduleBrowserCleanup(id)
-        val cw = chatViews[id] ?: return
-        val summary = "[HASIL_BROWSER_HP]\n" + resultJson.toString(2).take(3800)
-        val escaped = JSONObject.quote(summary)
-        val js = """
-            (function(){
-              var box = document.querySelector('textarea, [contenteditable="true"]');
-              if (!box) return;
-              if (box.tagName === 'TEXTAREA' || box.tagName === 'INPUT') {
-                var proto = box.tagName === 'INPUT' ? window.HTMLInputElement.prototype : window.HTMLTextAreaElement.prototype;
-                var setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
-                setter.call(box, $escaped);
-                box.dispatchEvent(new Event('input', {bubbles: true}));
-              } else {
-                box.innerText = $escaped;
-                box.dispatchEvent(new Event('input', {bubbles: true}));
-              }
-              setTimeout(function(){
-                var sendBtn = document.querySelector('button[type="submit"], button[aria-label*="send" i], button[aria-label*="kirim" i], [data-testid*="send" i]');
-                if (sendBtn && !sendBtn.disabled) {
-                  sendBtn.click();
-                } else {
-                  box.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true}));
-                }
-              }, 400);
-            })();
-        """.trimIndent()
-        cw.evaluateJavascript(js, null)
-    }
-
     private fun handleMessage(app: Context, id: Int, data: String?) {
         if (data == null) return
         try {
             val o = JSONObject(data)
             when (o.optString("t")) {
-                "browser_cmd" -> {
-                    val reqId = o.optString("reqId")
-                    executeBrowserCommand(app, id, o) { res ->
-                        scheduleBrowserCleanup(id)
-                        val cw = chatViews[id] ?: return@executeBrowserCommand
-                        val quotedReqId = JSONObject.quote(reqId)
-                        val quoted = JSONObject.quote(res.toString())
-                        cw.evaluateJavascript("window.__mhBrowserReply && window.__mhBrowserReply($quotedReqId, $quoted)", null)
-                    }
-                }
-                "browser_tag" -> {
-                    executeBrowserCommand(app, id, o) { res ->
-                        injectResultToMuseChat(id, res)
-                    }
-                }
                 "n" -> {
                     apiCount[id] = (apiCount[id] ?: 0) + 1
                     if ((domCount[id] ?: 0) == 0) {
@@ -702,11 +501,9 @@ object Hub {
 
     fun chatView(id: Int): WebView? = chatViews[id]
 
-    fun browserView(id: Int): WebView? = browserViews[id]
+    fun ids(): List<Int> = chatViews.keys.toList()
 
-    fun ids(): List<Int> = (chatViews.keys + browserViews.keys).distinct()
-
-    private fun configureWebViewSettings(w: WebView, id: Int, allowZoom: Boolean = false) {
+    private fun configureWebViewSettings(w: WebView, id: Int) {
         if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
             WebViewCompat.setProfile(w, "akun$id")
         }
@@ -740,7 +537,7 @@ object Hub {
         val app = ctx.applicationContext
         val wrapper = getOrCreateWrapper(app, id)
         val w = WebView(wrapper)
-        configureWebViewSettings(w, id, allowZoom = true)
+        configureWebViewSettings(w, id)
         w.setBackgroundColor(Color.TRANSPARENT)
         w.overScrollMode = View.OVER_SCROLL_NEVER
         w.isVerticalScrollBarEnabled = false
@@ -761,10 +558,7 @@ object Hub {
                 val host = uri.host ?: return false
                 val isMuseHost = MUSE_HOSTS.any { host == it || host.endsWith(".$it") }
                 if (!isMuseHost && req.hasGesture() && !req.isRedirect) {
-                    touchActivity(id)
-                    val bw = ensureBrowser(app, id)
-                    bw.loadUrl(uri.toString())
-                    onRequestOpenBrowser?.invoke(id, uri.toString())
+                    openExternal(app, uri)
                     return true
                 }
                 return false
@@ -779,7 +573,7 @@ object Hub {
             }
         }
 
-        w.webChromeClient = createChromeClient(id, isBrowser = false)
+        w.webChromeClient = createChromeClient(id)
 
         if (captureEnabled(app) &&
             WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) &&
@@ -796,37 +590,6 @@ object Hub {
         }
         chatViews[id] = w
         w.loadUrl(MUSE_URL)
-        return w
-    }
-
-    fun ensureBrowser(ctx: Context, id: Int): WebView {
-        browserViews[id]?.let { return it }
-        val app = ctx.applicationContext
-        val wrapper = getOrCreateWrapper(app, id)
-        val w = WebView(wrapper)
-        configureWebViewSettings(w, id, allowZoom = true)
-        w.setBackgroundColor(Color.WHITE)
-
-        w.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                val uri = request?.url ?: return false
-                val scheme = uri.scheme ?: return false
-                if (scheme != "http" && scheme != "https") {
-                    openExternal(app, uri)
-                    return true
-                }
-                return false
-            }
-
-            override fun onPageFinished(view: WebView?, url: String?) {
-                super.onPageFinished(view, url)
-                if (url != null) onBrowserUrlChanged?.invoke(id, url)
-            }
-        }
-
-        w.webChromeClient = createChromeClient(id, isBrowser = true)
-        browserViews[id] = w
-        w.loadUrl(DEFAULT_BROWSER_URL)
         return w
     }
 
@@ -885,7 +648,7 @@ object Hub {
         }
     }
 
-    private fun createChromeClient(id: Int, isBrowser: Boolean): WebChromeClient {
+    private fun createChromeClient(id: Int): WebChromeClient {
         return object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                 onProgress?.invoke(id, newProgress)
@@ -1111,9 +874,9 @@ object Hub {
             }
         }
     }
-    fun attach(activity: Context, id: Int, parent: ViewGroup, browserMode: Boolean) {
+    fun attach(activity: Context, id: Int, parent: ViewGroup) {
         wrappers[id]?.setBaseContext(activity)
-        val w = if (browserMode) browserViews[id] else chatViews[id]
+        val w = chatViews[id]
         if (w != null && w.parent !== parent) {
             (w.parent as? ViewGroup)?.removeView(w)
             parent.addView(
@@ -1127,7 +890,6 @@ object Hub {
         detachCustomView()
         dismissPopupsFor(null)
         chatViews.values.forEach { (it.parent as? ViewGroup)?.removeView(it) }
-        browserViews.values.forEach { (it.parent as? ViewGroup)?.removeView(it) }
         wrappers.values.forEach { it.setBaseContext(app.applicationContext) }
     }
 
@@ -1142,30 +904,13 @@ object Hub {
     }
 
     fun isAccountBusy(id: Int): Boolean {
-        if (browserBusyMap[id] == true) return true
         val last = lastActivityMap[id] ?: return false
         return (System.currentTimeMillis() - last) < 15 * 60 * 1000L
-    }
-
-    fun scheduleBrowserCleanup(id: Int, delayMs: Long = 90_000L) {
-        browserCleanupRunnables.remove(id)?.let { mainHandler.removeCallbacks(it) }
-        val task = Runnable {
-            if (browserBusyMap[id] != true) {
-                browserViews.remove(id)?.let { bw ->
-                    (bw.parent as? android.view.ViewGroup)?.removeView(bw)
-                    bw.stopLoading()
-                    bw.destroy()
-                }
-            }
-        }
-        browserCleanupRunnables[id] = task
-        mainHandler.postDelayed(task, delayMs)
     }
 
     fun trimMemoryNow() {
         mainHandler.post {
             chatViews.values.forEach { it.clearCache(false) }
-            browserViews.values.forEach { it.clearCache(false) }
             System.gc()
         }
     }
@@ -1174,7 +919,7 @@ object Hub {
         if (!keepAllActive) return
         val now = System.currentTimeMillis()
         chatViews.forEach { (id, wv) ->
-            if (id != activeId && browserBusyMap[id] != true) {
+            if (id != activeId) {
                 val last = lastActivityMap[id] ?: now
                 if (now - last >= 15 * 60 * 1000L && sleepingSet.add(id)) {
                     mainHandler.post {
@@ -1185,78 +930,26 @@ object Hub {
             }
         }
     }
+
     fun destroy(id: Int) {
         dismissPopupsFor(id)
         if (id == visibleAccountId) detachCustomView()
         wrappers.remove(id)
         titleSeen.remove(id)
         lastActivityMap.remove(id)
-        browserBusyMap.remove(id)
         sleepingSet.remove(id)
-        browserCleanupRunnables.remove(id)?.let { mainHandler.removeCallbacks(it) }
         chatViews.remove(id)?.let {
-            (it.parent as? ViewGroup)?.removeView(it)
-            it.destroy()
-        }
-        browserViews.remove(id)?.let {
             (it.parent as? ViewGroup)?.removeView(it)
             it.destroy()
         }
     }
 
-    fun tickAll(app: Context) {
+    fun tickAll() {
         chatViews.forEach { (id, wv) ->
             if (id !in sleepingSet) {
                 wv.evaluateJavascript("window.__museTick && window.__museTick()", null)
             }
         }
-        accounts.filter { it.bridgeUrl.isNotBlank() }.forEach { acc ->
-            pollRemoteBridge(app, acc)
-        }
-    }
-
-    private fun pollRemoteBridge(app: Context, acc: Acc) {
-        if (!bridgePollingSet.add(acc.id)) return
-        Thread {
-            var conn: HttpURLConnection? = null
-            try {
-                val base = acc.bridgeUrl.trimEnd('/')
-                conn = (URL("$base/poll?account=${acc.id}").openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 5000
-                    readTimeout = 5000
-                }
-                if (conn.responseCode == 200) {
-                    val body = conn.inputStream.bufferedReader().readText().trim()
-                    if (body.startsWith("{")) {
-                        val cmd = JSONObject(body)
-                        if (cmd.has("action")) {
-                            executeBrowserCommand(app, acc.id, cmd) { res ->
-                                scheduleBrowserCleanup(acc.id)
-                                Thread {
-                                    var post: HttpURLConnection? = null
-                                    try {
-                                        post = (URL("$base/result?account=${acc.id}").openConnection() as HttpURLConnection).apply {
-                                            requestMethod = "POST"
-                                            doOutput = true
-                                            connectTimeout = 5000
-                                            readTimeout = 5000
-                                            setRequestProperty("Content-Type", "application/json")
-                                        }
-                                        post.outputStream.use { it.write(res.toString().toByteArray()) }
-                                        post.responseCode
-                                    } catch (_: Exception) { } finally {
-                                        post?.disconnect()
-                                    }
-                                }.start()
-                            }
-                        }
-                    }
-                }
-            } catch (_: Exception) { } finally {
-                conn?.disconnect()
-                bridgePollingSet.remove(acc.id)
-            }
-        }.start()
     }
 
     fun destroyAll() {

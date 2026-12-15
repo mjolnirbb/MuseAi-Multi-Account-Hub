@@ -23,7 +23,6 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowManager
-import android.view.inputmethod.EditorInfo
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -49,7 +48,6 @@ class MainActivity : Activity() {
     private val slots = mutableMapOf<Int, Slot>()
     private val revealed = mutableSetOf<Int>()
     private var currentId = -1
-    private var browserMode = false
     private var allActive = false
     private var bgEnabled = false
     private var resumedFlag = false
@@ -59,9 +57,6 @@ class MainActivity : Activity() {
     private lateinit var container: FrameLayout
     private lateinit var strip: LinearLayout
     private lateinit var stripScroll: HorizontalScrollView
-    private lateinit var modeBtn: TextView
-    private lateinit var browserBar: LinearLayout
-    private lateinit var urlInput: EditText
     private lateinit var allSwitch: Switch
     private lateinit var progress: ProgressBar
 
@@ -109,20 +104,6 @@ class MainActivity : Activity() {
             addView(strip)
         }
 
-        modeBtn = TextView(this).apply {
-            text = "Web"
-            textSize = 11f
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(14).toFloat()
-                setColor(accent)
-            }
-            setOnClickListener { toggleBrowserMode(!browserMode) }
-        }
-
         val switchHolder = FrameLayout(this)
         allSwitch = Switch(this).apply {
             isChecked = allActive
@@ -132,56 +113,7 @@ class MainActivity : Activity() {
         switchHolder.addView(allSwitch, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
 
         header.addView(stripScroll, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        header.addView(modeBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
-            marginStart = dp(4)
-            marginEnd = dp(2)
-        })
         header.addView(switchHolder, LinearLayout.LayoutParams(dp(48), dp(36)))
-
-        browserBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(surface)
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-            visibility = View.GONE
-        }
-        val backBtn = TextView(this).apply {
-            text = "←"
-            textSize = 16f
-            setTextColor(textMain)
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-            setOnClickListener {
-                val bw = Hub.browserView(currentId)
-                if (bw != null && bw.canGoBack()) bw.goBack() else toggleBrowserMode(false)
-            }
-        }
-        urlInput = EditText(this).apply {
-            hint = "Masukkan URL untuk akun ini..."
-            textSize = 12f
-            setTextColor(textMain)
-            setHintTextColor(textSub)
-            setSingleLine(true)
-            imeOptions = EditorInfo.IME_ACTION_GO
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            setBackgroundColor(Color.TRANSPARENT)
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-            setOnEditorActionListener { _, actionId, _ ->
-                if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE) {
-                    navigateBrowser(text.toString())
-                    true
-                } else false
-            }
-        }
-        val reloadBtn = TextView(this).apply {
-            text = "↻"
-            textSize = 16f
-            setTextColor(textMain)
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-            setOnClickListener { Hub.browserView(currentId)?.reload() }
-        }
-        browserBar.addView(backBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
-        browserBar.addView(urlInput, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        browserBar.addView(reloadBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
 
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
@@ -191,7 +123,6 @@ class MainActivity : Activity() {
         container = FrameLayout(this).apply { setBackgroundColor(bg) }
 
         root.addView(header, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        root.addView(browserBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         root.addView(progress, LinearLayout.LayoutParams(MATCH_PARENT, dp(2)))
         root.addView(container, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         setContentView(root)
@@ -199,18 +130,6 @@ class MainActivity : Activity() {
         allSwitch.setOnCheckedChangeListener { _, checked -> setAllActive(checked) }
         Hub.onProgress = { id, p -> onProgress(id, p) }
         Hub.onUnread = { runOnUiThread { updateBadges() } }
-        Hub.onBrowserUrlChanged = { id, url ->
-            runOnUiThread {
-                if (id == currentId && !urlInput.hasFocus()) urlInput.setText(url)
-            }
-        }
-        Hub.onRequestOpenBrowser = { id, url ->
-            runOnUiThread {
-                // Jalankan browser di latar belakang tanpa memaksa layar berpindah ke tab Web
-                Hub.ensureBrowser(this, id)
-                if (id == currentId && !url.isNullOrBlank()) urlInput.setText(url)
-            }
-        }
         Hub.onFileChooser = { callback, params -> launchFileChooser(callback, params) }
         Hub.onPermissionRequest = { req -> handleWebPermission(req) }
 
@@ -230,26 +149,6 @@ class MainActivity : Activity() {
         }
         handleIntent(intent)
         AppUpdater.checkInBackground(this)
-    }
-
-    private fun toggleBrowserMode(enable: Boolean) {
-        browserMode = enable
-        browserBar.visibility = if (enable) View.VISIBLE else View.GONE
-        modeBtn.text = if (enable) "Muse" else "Web"
-        (modeBtn.background as GradientDrawable).setColor(
-            if (enable) Color.parseColor("#0EA5A4") else accent
-        )
-        open(currentId)
-    }
-
-    private fun navigateBrowser(raw: String) {
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty()) return
-        val url = if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) trimmed
-        else if (trimmed.contains(".") && !trimmed.contains(" ")) "https://$trimmed"
-        else "https://www.google.com/search?q=${Uri.encode(trimmed)}"
-        urlInput.clearFocus()
-        Hub.ensureBrowser(this, currentId).loadUrl(url)
     }
 
     private fun launchFileChooser(
@@ -500,8 +399,7 @@ class MainActivity : Activity() {
                 arrayOf(
                     "Muat ulang",
                     "Ganti nama",
-                    "Set Remote Bridge URL (VM)",
-                    "Info notifikasi & browser",
+                    "Info notifikasi",
                     if (capture) "Matikan tangkap notifikasi" else "Aktifkan tangkap notifikasi",
                     "Hapus akun"
                 )
@@ -509,16 +407,15 @@ class MainActivity : Activity() {
                 when (which) {
                     0 -> {
                         if (acc.id != currentId) open(acc.id)
-                        if (browserMode) Hub.browserView(acc.id)?.reload() else Hub.chatView(acc.id)?.reload()
+                        Hub.chatView(acc.id)?.reload()
                     }
                     1 -> rename(acc)
-                    2 -> configureBridgeUrl(acc)
-                    3 -> AlertDialog.Builder(this)
+                    2 -> AlertDialog.Builder(this)
                         .setTitle("Info: ${acc.name}")
                         .setMessage(Hub.info(this, acc.id))
                         .setPositiveButton("Tutup", null)
                         .show()
-                    4 -> {
+                    3 -> {
                         Hub.setCapture(this, !capture)
                         Hub.destroyAll()
                         revealed.clear()
@@ -529,21 +426,6 @@ class MainActivity : Activity() {
                 }
             }
             .show()
-    }
-
-    private fun configureBridgeUrl(acc: Acc) {
-        showTextInputDialog(
-            title = "Remote Browser Bridge (${acc.name})",
-            message = "Opsional: URL server/tunnel tempat VM Muse mengirim perintah browser ke HP ini.",
-            initialText = acc.bridgeUrl,
-            hintText = "https://relay-kamu.example.com (kosongkan jika tidak pakai)",
-            inputTypeFlags = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
-            positiveLabel = "Simpan"
-        ) { raw ->
-            acc.bridgeUrl = raw.trim()
-            Hub.save(this)
-            toast("Bridge URL disimpan", false)
-        }
     }
 
     private fun rename(acc: Acc) {
@@ -595,25 +477,17 @@ class MainActivity : Activity() {
         Hub.ids().forEach { otherId ->
             if (otherId != id) {
                 Hub.chatView(otherId)?.visibility = View.GONE
-                Hub.browserView(otherId)?.visibility = View.GONE
             }
         }
 
         val cw = Hub.chatView(id)
-        val bw = Hub.browserView(id)
-        cw?.visibility = if (browserMode) View.GONE else View.VISIBLE
-        bw?.visibility = if (browserMode) View.VISIBLE else View.GONE
-        val target = if (browserMode) bw else cw
-        if (target != null) {
-            container.bringChildToFront(target)
-            if (browserMode || id in revealed) target.alpha = 1f
-        }
-        if (browserMode) {
-            urlInput.setText(Hub.browserView(id)?.url ?: DEFAULT_BROWSER_URL)
-            if (!allActive) cleanupOthers()
+        cw?.visibility = View.VISIBLE
+        if (cw != null) {
+            container.bringChildToFront(cw)
+            if (id in revealed) cw.alpha = 1f
         }
         progress.visibility = View.INVISIBLE
-        if (!browserMode && id in revealed) fadeInCurrent()
+        if (id in revealed) fadeInCurrent()
         updateSelection(true)
         updateBadges()
     }
@@ -623,12 +497,7 @@ class MainActivity : Activity() {
         Hub.touchActivity(id)
         val cw = Hub.ensure(this, id)
         val fresh = cw.parent !== container
-        Hub.attach(this, id, container, browserMode = false)
-        if (browserMode) {
-            val bw = Hub.ensureBrowser(this, id)
-            Hub.attach(this, id, container, browserMode = true)
-            bw.alpha = 1f
-        }
+        Hub.attach(this, id, container)
         if (cw.progress >= 70) revealed.add(id)
         if (fresh) {
             cw.alpha = 0f
@@ -638,7 +507,7 @@ class MainActivity : Activity() {
 
     private fun reveal(id: Int) {
         if (!revealed.add(id)) return
-        if (id == currentId && !browserMode) fadeInCurrent()
+        if (id == currentId) fadeInCurrent()
     }
 
     private fun fadeInCurrent() {
@@ -650,7 +519,6 @@ class MainActivity : Activity() {
         if (allActive) {
             Hub.ids().filter { it != currentId && !Hub.isAccountBusy(it) }.forEach { other ->
                 Hub.chatView(other)?.animate()?.alpha(0f)?.setDuration(180)?.start()
-                Hub.browserView(other)?.animate()?.alpha(0f)?.setDuration(180)?.start()
             }
         }
     }
@@ -800,7 +668,6 @@ class MainActivity : Activity() {
         if (!bgEnabled) {
             Hub.ids().forEach {
                 Hub.chatView(it)?.onPause()
-                Hub.browserView(it)?.onPause()
             }
         }
         resumedFlag = false
@@ -816,7 +683,6 @@ class MainActivity : Activity() {
         if (currentId != -1) NotificationHelper.cancelForAccount(this, currentId)
         Hub.ids().forEach {
             Hub.chatView(it)?.onResume()
-            Hub.browserView(it)?.onResume()
         }
     }
 
@@ -830,8 +696,6 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         Hub.onProgress = null
         Hub.onUnread = null
-        Hub.onBrowserUrlChanged = null
-        Hub.onRequestOpenBrowser = null
         Hub.onFileChooser = null
         Hub.onPermissionRequest = null
         pendingWebPermission?.deny()
@@ -845,15 +709,6 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (Hub.exitFullscreenIfActive()) return
-        if (browserMode) {
-            val bw = Hub.browserView(currentId)
-            if (bw != null && bw.canGoBack()) {
-                bw.goBack()
-            } else {
-                toggleBrowserMode(false)
-            }
-            return
-        }
         val cw = Hub.chatView(currentId)
         if (cw != null && cw.canGoBack()) cw.goBack() else moveTaskToBack(true)
     }
