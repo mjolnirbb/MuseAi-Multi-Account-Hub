@@ -46,6 +46,88 @@ private val MUSE_HOSTS = listOf(
     "muse.ai", "firebaseapp.com", "googleapis.com", "accounts.google.com", "gstatic.com"
 )
 
+private val FOCUS_GUARD_JS = """
+(function(){
+  if (window.__mhFocusGuard) return;
+  window.__mhFocusGuard = true;
+  var allowFocusUntil = 0;
+  var EDITABLE_SEL = 'input, textarea, select, [contenteditable="true"], [contenteditable=""], [role="textbox"]';
+
+  function isEditableNode(el) {
+    if (!el || el.nodeType !== 1) return false;
+    var tag = el.tagName;
+    if (tag === 'INPUT') {
+      var t = (el.type || '').toLowerCase();
+      return t !== 'button' && t !== 'submit' && t !== 'reset' && t !== 'checkbox' && t !== 'radio' && t !== 'file';
+    }
+    return tag === 'TEXTAREA' || tag === 'SELECT' || !!el.isContentEditable || el.getAttribute('role') === 'textbox';
+  }
+
+  function isInputArea(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.closest && el.closest(EDITABLE_SEL + ', label')) return true;
+    try {
+      if (getComputedStyle(el).cursor === 'text') return true;
+      var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      if (r && r.height > 0 && r.height <= 180 && el.querySelector && el.querySelector(EDITABLE_SEL)) return true;
+    } catch (e) {}
+    return false;
+  }
+
+  function isControl(el) {
+    return !!(el && el.closest && el.closest('button, [role="button"], a'));
+  }
+
+  function blurIfEditable() {
+    var ae = document.activeElement;
+    if (isEditableNode(ae)) {
+      try { ae.blur(); } catch (e) {}
+    }
+  }
+
+  try {
+    var origFocus = HTMLElement.prototype.focus;
+    HTMLElement.prototype.focus = function() {
+      if (isEditableNode(this) && Date.now() > allowFocusUntil) {
+        return;
+      }
+      return origFocus.apply(this, arguments);
+    };
+  } catch (e) {}
+
+  document.addEventListener('focusin', function(e) {
+    var t = e.target;
+    if (isEditableNode(t) && Date.now() > allowFocusUntil) {
+      try { t.blur(); } catch (err) {}
+    }
+  }, true);
+
+  function onTapStart(e) {
+    var t = e.target;
+    if (isInputArea(t)) {
+      allowFocusUntil = Date.now() + 1200;
+    } else if (isControl(t)) {
+      allowFocusUntil = Date.now() + 800;
+      var ae = document.activeElement;
+      if (isEditableNode(ae) && (!t.contains || !t.contains(ae))) blurIfEditable();
+    } else {
+      allowFocusUntil = 0;
+      blurIfEditable();
+    }
+  }
+
+  document.addEventListener('touchstart', onTapStart, { capture: true, passive: true });
+  document.addEventListener('pointerdown', onTapStart, { capture: true, passive: true });
+  document.addEventListener('click', function(e) {
+    var t = e.target;
+    if (!isInputArea(t) && !isControl(t)) {
+      allowFocusUntil = 0;
+      blurIfEditable();
+    }
+  }, true);
+})();
+""".trimIndent()
+
 private val LAYOUT_FIX_JS = """
 (function(){
   try {
@@ -129,6 +211,8 @@ private val BRIDGE_JS = """
   setInterval(chk, 2000);
 
   function injectLayoutFix(){ $LAYOUT_FIX_JS }
+  function injectFocusGuard(){ $FOCUS_GUARD_JS }
+  injectFocusGuard();
   if (document.head || document.documentElement) injectLayoutFix();
   document.addEventListener('DOMContentLoaded', injectLayoutFix);
   window.addEventListener('load', injectLayoutFix);
@@ -576,6 +660,7 @@ object Hub {
                 if (view != null) {
                     pushVisibility(view, id)
                     view.evaluateJavascript(LAYOUT_FIX_JS, null)
+                    view.evaluateJavascript(FOCUS_GUARD_JS, null)
                 }
             }
         }
