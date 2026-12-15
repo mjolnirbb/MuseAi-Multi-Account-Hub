@@ -1,35 +1,49 @@
 package com.example.musehub
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.view.Gravity
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
 
 object AppUpdater {
     private const val REPO_API = "https://api.github.com/repos/mjolnirbb/MuseAi-Multi-Account-Hub/releases/latest"
-    private const val CHECK_COOLDOWN_MS = 30 * 60 * 1000L
+    private const val CHECK_COOLDOWN_MS = 15 * 60 * 1000L
     private var lastCheckAt = 0L
+    private var dismissedVersion: String? = null
+    private var isDownloading = false
+    private var activeDialog: AlertDialog? = null
+    private var activeActivityRef: WeakReference<Activity>? = null
+    private var pendingApkFile: File? = null
+    private var pendingApkVersion: String? = null
 
     fun checkInBackground(activity: Activity) {
+        if (isDownloading) return
         val now = System.currentTimeMillis()
         if (now - lastCheckAt < CHECK_COOLDOWN_MS) return
         lastCheckAt = now
 
+        val appCtx = activity.applicationContext
+        val ref = WeakReference(activity)
+
         Thread {
             var conn: HttpURLConnection? = null
-            var dlConn: HttpURLConnection? = null
             try {
-                val oldFile = File(activity.cacheDir, "musehub-update.apk")
-                if (oldFile.exists()) oldFile.delete()
-
                 conn = (URL(REPO_API).openConnection() as HttpURLConnection).apply {
                     connectTimeout = 6000
                     readTimeout = 6000
@@ -43,10 +57,11 @@ object AppUpdater {
 
                 val json = JSONObject(conn.inputStream.bufferedReader().readText())
                 val remoteTag = json.optString("tag_name").removePrefix("v").trim()
-                val currentVer = activity.packageManager
-                    .getPackageInfo(activity.packageName, 0).versionName ?: "0.0.0"
+                val currentVer = appCtx.packageManager
+                    .getPackageInfo(appCtx.packageName, 0).versionName ?: "0.0.0"
 
                 if (!isNewerVersion(remoteTag, currentVer)) return@Thread
+                if (dismissedVersion == remoteTag) return@Thread
 
                 val assets = json.optJSONArray("assets") ?: return@Thread
                 var apkUrl = ""
@@ -59,33 +74,136 @@ object AppUpdater {
                 }
                 if (apkUrl.isEmpty()) return@Thread
 
-                val tmpFile = File(activity.cacheDir, "musehub-update.apk.tmp")
-                if (tmpFile.exists()) tmpFile.delete()
-                dlConn = (URL(apkUrl).openConnection() as HttpURLConnection).apply {
-                    instanceFollowRedirects = true
-                    connectTimeout = 15000
-                    readTimeout = 45000
-                }
-                if (dlConn.responseCode != 200) return@Thread
-                dlConn.inputStream.use { input ->
-                    FileOutputStream(tmpFile).use { output ->
-                        input.copyTo(output)
-                    }
-                }
-                if (tmpFile.length() < 100_000L || !tmpFile.renameTo(oldFile)) {
-                    tmpFile.delete()
-                    return@Thread
-                }
-
-                activity.runOnUiThread {
-                    if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
-                    triggerSystemInstall(activity, oldFile, remoteTag)
+                val act = ref.get() ?: return@Thread
+                act.runOnUiThread {
+                    if (act.isFinishing || act.isDestroyed) return@runOnUiThread
+                    if (activeDialog?.isShowing == true || isDownloading) return@runOnUiThread
+                    showUpdateDialog(act, remoteTag, currentVer, apkUrl)
                 }
             } catch (_: Exception) {
                 lastCheckAt = 0L
             } finally {
                 conn?.disconnect()
+            }
+        }.start()
+    }
+
+    fun onHostResumed(activity: Activity) {
+        val apk = pendingApkFile
+        val ver = pendingApkVersion
+        if (apk != null && ver != null && apk.exists()) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || activity.packageManager.canRequestPackageInstalls()) {
+                pendingApkFile = null
+                pendingApkVersion = null
+                triggerSystemInstall(activity, apk, ver)
+                return
+            }
+        }
+        checkInBackground(activity)
+    }
+
+    fun detachActivity(activity: Activity) {
+        if (activeActivityRef?.get() === activity) {
+            try { activeDialog?.dismiss() } catch (_: Exception) { }
+            activeDialog = null
+            activeActivityRef = null
+        }
+    }
+
+    private fun showUpdateDialog(activity: Activity, remoteTag: String, currentVer: String, apkUrl: String) {
+        try { activeDialog?.dismiss() } catch (_: Exception) { }
+        activeActivityRef = WeakReference(activity)
+        val dlg = AlertDialog.Builder(activity)
+            .setTitle("Pembaruan tersedia (v$remoteTag)")
+            .setMessage("Versi baru v$remoteTag siap dipasang (versi saat ini v$currentVer).\n\nTekan Update untuk mengunduh dan memperbarui aplikasi tanpa menghapus data akun.")
+            .setPositiveButton("Update") { _, _ ->
+                downloadAndInstall(activity, remoteTag, apkUrl)
+            }
+            .setNegativeButton("Nanti") { _, _ ->
+                dismissedVersion = remoteTag
+            }
+            .create()
+        activeDialog = dlg
+        dlg.show()
+    }
+
+    private fun downloadAndInstall(activity: Activity, version: String, apkUrl: String) {
+        if (isDownloading) return
+        isDownloading = true
+
+        val dp = activity.resources.displayMetrics.density
+        val box = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((20 * dp).toInt(), (16 * dp).toInt(), (20 * dp).toInt(), (16 * dp).toInt())
+        }
+        val spinner = ProgressBar(activity).apply { isIndeterminate = true }
+        val label = TextView(activity).apply {
+            text = "Mengunduh pembaruan v$version..."
+            textSize = 14f
+            setPadding((16 * dp).toInt(), 0, 0, 0)
+        }
+        box.addView(spinner, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        box.addView(label, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        val progressDlg = AlertDialog.Builder(activity)
+            .setView(box)
+            .setCancelable(false)
+            .create()
+        activeActivityRef = WeakReference(activity)
+        activeDialog = progressDlg
+        progressDlg.show()
+
+        val cacheDir = activity.cacheDir
+        val ref = WeakReference(activity)
+        Thread {
+            var dlConn: HttpURLConnection? = null
+            var downloadedFile: File? = null
+            try {
+                val outFile = File(cacheDir, "musehub-update.apk")
+                if (outFile.exists()) outFile.delete()
+
+                val tmpFile = File(cacheDir, "musehub-update.apk.tmp")
+                if (tmpFile.exists()) tmpFile.delete()
+
+                dlConn = (URL(apkUrl).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = true
+                    connectTimeout = 15000
+                    readTimeout = 45000
+                }
+                if (dlConn.responseCode == 200) {
+                    dlConn.inputStream.use { input ->
+                        FileOutputStream(tmpFile).use { output ->
+                            input.copyTo(output)
+                        }
+                    }
+                    if (tmpFile.length() >= 100_000L && tmpFile.renameTo(outFile)) {
+                        downloadedFile = outFile
+                    } else {
+                        tmpFile.delete()
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
                 dlConn?.disconnect()
+            }
+
+            val act = ref.get()
+            if (act != null && !act.isFinishing && !act.isDestroyed) {
+                act.runOnUiThread {
+                    isDownloading = false
+                    try { if (progressDlg.isShowing) progressDlg.dismiss() } catch (_: Exception) { }
+                    if (activeDialog === progressDlg) activeDialog = null
+                    val file = downloadedFile
+                    if (file != null) {
+                        triggerSystemInstall(act, file, version)
+                    } else {
+                        lastCheckAt = 0L
+                        Toast.makeText(act, "Gagal mengunduh pembaruan. Coba lagi nanti.", Toast.LENGTH_LONG).show()
+                    }
+                }
+            } else {
+                isDownloading = false
             }
         }.start()
     }
@@ -107,7 +225,9 @@ object AppUpdater {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !activity.packageManager.canRequestPackageInstalls()
         ) {
-            Toast.makeText(activity, "Izinkan Muse Hub menginstal pembaruan otomatis.", Toast.LENGTH_LONG).show()
+            pendingApkFile = apkFile
+            pendingApkVersion = version
+            Toast.makeText(activity, "Izinkan Muse Hub menginstal pembaruan, lalu kembali.", Toast.LENGTH_LONG).show()
             val intent = Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 Uri.parse("package:${activity.packageName}")

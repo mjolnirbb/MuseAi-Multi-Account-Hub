@@ -684,6 +684,7 @@ class MainActivity : Activity() {
         Hub.ids().forEach {
             Hub.chatView(it)?.onResume()
         }
+        AppUpdater.onHostResumed(this)
     }
 
     override fun onTrimMemory(level: Int) {
@@ -694,6 +695,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        AppUpdater.detachActivity(this)
         Hub.onProgress = null
         Hub.onUnread = null
         Hub.onFileChooser = null
