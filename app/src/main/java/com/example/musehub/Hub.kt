@@ -170,12 +170,23 @@ private val LAYOUT_FIX_JS = """
 """.trimIndent()
 
 /**
- * Anti-jitter kotak chat muse.ai: saat teks memenuhi baris pertama dan
- * wrap ke baris ke-2, composer auto-grow menaikkan tingginya, area chat
- * menyusut, teks ter-wrap ulang jadi 1 baris, composer menyusut lagi —
- * loop naik-turun di huruf terakhir baris pertama. Kunci min-height
- * composer setara 2 baris supaya wrap 1->2 tidak mengubah tinggi sama
- * sekali, dan matikan scroll anchoring yang ikut menggeser halaman.
+ * Anti-jitter kotak chat muse.ai, composer TETAP 1 baris dari awal.
+ * Jitter asli: teks memenuhi baris pertama dan wrap ke baris ke-2,
+ * composer auto-grow menaikkan tingginya, area chat menyusut, teks
+ * ter-wrap ulang jadi 1 baris, composer menyusut lagi — loop naik-turun
+ * di huruf terakhir baris pertama.
+ *
+ * Solusi hysteresis, bukan min-height permanen:
+ * - Kosong/pendek: tidak ada min-height dari kita, composer 1 baris asli.
+ * - Begitu teks terbukti wrap ke baris ke-2 (diukur mirror tersembunyi
+ *   selebar composer, jadi tidak tergantung tinggi composer saat itu),
+ *   tahan min-height setara 2 baris. Composer tumbuh sekali lalu diam;
+ *   loop putus karena menyusut kembali tidak bisa.
+ * - Tahanan baru lepas bila teks kosong (termasuk habis terkirim), atau
+ *   panjang teks sudah turun >=12 karakter dari titik wrap pertama DAN
+ *   mirror membuktikan teks muat 1 baris lagi. Di sekitar ambang wrap
+ *   tidak ada bolak-balik, dan hapus teks sampai pendek kembali 1 baris.
+ * Scroll anchoring dimatikan supaya tidak ikut menggeser halaman.
  */
 private val COMPOSER_FIX_JS = """
 (function(){
@@ -186,15 +197,78 @@ private val COMPOSER_FIX_JS = """
     var st = document.createElement('style');
     st.textContent = 'html, body { overflow-anchor: none !important; }';
     (document.head || document.documentElement).appendChild(st);
-    function stabilize(el) {
+    var RELEASE_CHARS = 12;
+    var tracked = [];
+    var mirror = null;
+    function textOf(el) {
+      if (typeof el.value === 'string') return el.value;
+      return el.innerText || el.textContent || '';
+    }
+    function metrics(el) {
+      var cs = getComputedStyle(el);
+      var lh = parseFloat(cs.lineHeight);
+      if (!lh || isNaN(lh)) lh = (parseFloat(cs.fontSize) || 16) * 1.4;
+      var pad = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+      return { cs: cs, lh: lh, pad: pad, twoH: Math.ceil(lh * 2 + pad) };
+    }
+    function mirrorLines(el, m, text) {
       try {
-        var cs = getComputedStyle(el);
-        var lh = parseFloat(cs.lineHeight);
-        if (!lh || isNaN(lh)) lh = (parseFloat(cs.fontSize) || 16) * 1.4;
-        var pad = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
-        var minH = Math.ceil(lh * 2 + pad);
+        if (!mirror) {
+          mirror = document.createElement('div');
+          mirror.setAttribute('aria-hidden', 'true');
+          mirror.style.cssText = 'position:fixed;left:-9999px;top:0;visibility:hidden;pointer-events:none;white-space:pre-wrap;overflow-wrap:break-word;word-break:break-word;box-sizing:border-box;';
+          document.body.appendChild(mirror);
+        }
+        var cs = m.cs;
+        mirror.style.width = el.clientWidth + 'px';
+        mirror.style.fontFamily = cs.fontFamily;
+        mirror.style.fontSize = cs.fontSize;
+        mirror.style.fontWeight = cs.fontWeight;
+        mirror.style.letterSpacing = cs.letterSpacing;
+        mirror.style.lineHeight = cs.lineHeight;
+        mirror.style.paddingTop = cs.paddingTop;
+        mirror.style.paddingBottom = cs.paddingBottom;
+        mirror.style.paddingLeft = cs.paddingLeft;
+        mirror.style.paddingRight = cs.paddingRight;
+        mirror.textContent = text.length ? text : 'x';
+        var h = mirror.getBoundingClientRect().height;
+        return Math.max(1, Math.round((h - m.pad) / m.lh));
+      } catch (e) { return 1; }
+    }
+    function stateOf(el) {
+      for (var i = 0; i < tracked.length; i++) if (tracked[i].el === el) return tracked[i];
+      var s = { el: el, held: false, wrapLen: 0 };
+      tracked.push(s);
+      return s;
+    }
+    function release(el, s) {
+      s.held = false;
+      s.wrapLen = 0;
+      try { el.style.removeProperty('min-height'); } catch (e) {}
+    }
+    function evaluate(el) {
+      try {
+        var r = el.getBoundingClientRect();
+        if (r.width <= 120) return;
+        var s = stateOf(el);
+        var text = textOf(el);
+        var len = text.length;
+        if (len === 0) { if (s.held) release(el, s); return; }
+        var m = metrics(el);
+        var lines = mirrorLines(el, m, text);
+        if (!s.held) {
+          if (lines >= 2) {
+            s.held = true;
+            s.wrapLen = len;
+            el.style.setProperty('min-height', m.twoH + 'px', 'important');
+          }
+          return;
+        }
+        // Sedang ditahan 2 baris: jaga min-height tetap, lepas hanya
+        // bila teks sudah jauh di bawah titik wrap dan muat 1 baris.
         var cur = parseFloat(el.style.getPropertyValue('min-height')) || 0;
-        if (Math.abs(cur - minH) > 1) el.style.setProperty('min-height', minH + 'px', 'important');
+        if (Math.abs(cur - m.twoH) > 1) el.style.setProperty('min-height', m.twoH + 'px', 'important');
+        if (lines <= 1 && len <= s.wrapLen - RELEASE_CHARS) release(el, s);
       } catch (e) {}
     }
     function scan() {
@@ -202,7 +276,11 @@ private val COMPOSER_FIX_JS = """
         var els = document.querySelectorAll('textarea, [contenteditable="true"], [contenteditable=""], [role="textbox"]');
         for (var i = 0; i < els.length; i++) {
           var r = els[i].getBoundingClientRect();
-          if (r.width > 120 && r.height > 0 && r.height < 220) stabilize(els[i]);
+          if (r.width > 120 && r.height > 0 && r.height < 220) evaluate(els[i]);
+        }
+        for (var j = tracked.length - 1; j >= 0; j--) {
+          if (!document.contains(tracked[j].el)) tracked.splice(j, 1);
+          else evaluate(tracked[j].el);
         }
       } catch (e) {}
     }
@@ -211,8 +289,15 @@ private val COMPOSER_FIX_JS = """
     function schedule() {
       if (pending) return;
       pending = true;
-      setTimeout(function(){ pending = false; scan(); }, 250);
+      setTimeout(function(){ pending = false; scan(); }, 120);
     }
+    document.addEventListener('input', function(ev){
+      var t = ev.target;
+      if (t && (t.tagName === 'TEXTAREA' || t.isContentEditable || t.getAttribute && t.getAttribute('role') === 'textbox')) {
+        evaluate(t);
+        schedule();
+      }
+    }, true);
     scan();
     document.addEventListener('DOMContentLoaded', scan);
     window.addEventListener('load', scan);
