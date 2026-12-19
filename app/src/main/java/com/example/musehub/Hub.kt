@@ -1334,12 +1334,17 @@ object Hub {
 
     private fun openExternal(app: Context, uri: Uri): Boolean {
         val scheme = uri.scheme?.lowercase() ?: return false
+        var intent: Intent? = null
         try {
-            val intent = if (scheme == "intent") {
+            val built = if (scheme == "intent") {
                 Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME).apply {
                     // Never let a web page name an arbitrary component/selector.
                     component = null
                     selector = null
+                    // Links like intent:base64,...#Intent;scheme=rawbt;... carry
+                    // no action; a null action never matches an ACTION_VIEW
+                    // intent-filter (e.g. RawBT), so default to VIEW.
+                    if (action.isNullOrEmpty()) action = Intent.ACTION_VIEW
                     addCategory(Intent.CATEGORY_BROWSABLE)
                     if (data?.scheme == "rawbt" && `package`.isNullOrEmpty()) {
                         setPackage("ru.a402d.rawbtprinter")
@@ -1348,10 +1353,24 @@ object Hub {
             } else {
                 Intent(Intent.ACTION_VIEW, uri)
             }
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            app.startActivity(intent)
+            intent = built
+            built.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            app.startActivity(built)
             return true
         } catch (e: ActivityNotFoundException) {
+            // Some apps (e.g. RawBT) declare ACTION_VIEW + DEFAULT only, so an
+            // intent carrying CATEGORY_BROWSABLE does not match their filter.
+            // Retry once without it; component/selector stay null.
+            val retry = intent
+            if (retry != null && retry.hasCategory(Intent.CATEGORY_BROWSABLE)) {
+                try {
+                    retry.removeCategory(Intent.CATEGORY_BROWSABLE)
+                    app.startActivity(retry)
+                    return true
+                } catch (_: ActivityNotFoundException) {
+                    // fall through to fallback URL / toast below
+                }
+            }
             val fallback = try {
                 if (scheme == "intent") {
                     Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME)
