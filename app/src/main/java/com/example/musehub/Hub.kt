@@ -647,8 +647,12 @@ object Hub {
     var onGeolocationRequest: ((String, GeolocationPermissions.Callback) -> Unit)? = null
     /** URL slot berubah / popup buka-tutup: UI memperbarui tombol "← Chat". */
     var onUrlChanged: ((Int) -> Unit)? = null
-    /** User menyentuh halaman WebView slot ini (klik/scroll manual). */
+    /** User menyentuh halaman browser KERJA agent slot ini (klik/scroll manual). */
     var onUserPageInteraction: ((Int) -> Unit)? = null
+    /** Popup browser kerja tap "← Chat": UI kembali ke chat, halaman agent tetap hidup. */
+    var onWorkPopupBackToChat: ((Int) -> Unit)? = null
+    /** Akun yang browser kerjanya sedang dilihat user (-1 = sedang di chat). */
+    @Volatile var workBrowserVisibleAccountId: Int = -1
     var visibleAccountId: Int = -1
         set(value) {
             if (field != value) {
@@ -658,10 +662,18 @@ object Hub {
         }
 
     private val chatViews = mutableMapOf<Int, WebView>()
+    // Browser KERJA agent per akun: WebView TERPISAH dari chat, profil
+    // WebView yang sama ("akun<id>") supaya sesi/cookies login tetap sama.
+    // Halaman agent tetap hidup saat user balik ke chat; perintah agent
+    // tidak pernah menavigasi WebView chat pergi.
+    private val workViews = mutableMapOf<Int, WebView>()
     private val wrappers = mutableMapOf<Int, MutableContextWrapper>()
     private val activePopups = mutableMapOf<Int, MutableList<Dialog>>()
-    // WebView popup per akun, urutan sama dengan activePopups (untuk remote-control).
+    // WebView popup chat per akun, urutan sama dengan activePopups.
     private val popupViews = mutableMapOf<Int, MutableList<WebView>>()
+    // Popup yang lahir dari browser kerja agent (target popup remote-control).
+    private val workPopups = mutableMapOf<Int, MutableList<Dialog>>()
+    private val workPopupViews = mutableMapOf<Int, MutableList<WebView>>()
     private var activeCustomView: View? = null
     private var activeCustomViewCallback: WebChromeClient.CustomViewCallback? = null
     private var activeCustomViewDecor: FrameLayout? = null
@@ -842,12 +854,15 @@ object Hub {
 
     fun currentUrl(id: Int): String? = chatViews[id]?.url
 
-    fun hasPopup(id: Int): Boolean = activePopups[id]?.any { it.isShowing } == true
+    fun hasPopup(id: Int): Boolean =
+        activePopups[id]?.any { it.isShowing } == true ||
+            workPopups[id]?.any { it.isShowing } == true
 
     /**
-     * Kembali ke chat muse.ai di slot ini: tutup popup slot ini dan muat
-     * muse.ai bila halaman utama bukan chat. Sesi login tidak disentuh
-     * (cookie/profile tetap), dan pause agent tidak dilepas di sini.
+     * Kembali ke chat muse.ai di slot ini: tutup popup CHAT slot ini dan
+     * muat muse.ai bila WebView chat bukan chat. Browser kerja agent dan
+     * popup-nya TIDAK disentuh: halaman agent tetap hidup. Sesi login tidak
+     * disentuh (cookie/profile tetap), pause agent tidak dilepas di sini.
      */
     fun backToChat(id: Int) {
         dismissPopupsFor(id)
@@ -856,12 +871,12 @@ object Hub {
         onUrlChanged?.invoke(id)
     }
 
-    /** Salinan daftar WebView popup akun ini (index 0 = paling lama). */
-    fun popupWebViews(id: Int): List<WebView> = popupViews[id]?.toList() ?: emptyList()
+    /** Salinan daftar WebView popup browser kerja akun ini (index 0 = paling lama). */
+    fun popupWebViews(id: Int): List<WebView> = workPopupViews[id]?.toList() ?: emptyList()
 
-    /** Tutup popup ke-[index] akun ini. False bila index tidak ada. */
+    /** Tutup popup browser kerja ke-[index] akun ini. False bila index tidak ada. */
     fun closePopup(id: Int, index: Int): Boolean {
-        val dialog = activePopups[id]?.getOrNull(index) ?: return false
+        val dialog = workPopups[id]?.getOrNull(index) ?: return false
         return try {
             if (dialog.isShowing) dialog.dismiss()
             true
@@ -870,7 +885,12 @@ object Hub {
         }
     }
 
-    fun ids(): List<Int> = chatViews.keys.toList()
+    fun workView(id: Int): WebView? = workViews[id]
+    fun hasWorkView(id: Int): Boolean = workViews.containsKey(id)
+    fun workUrl(id: Int): String? = workViews[id]?.url
+    fun workTitle(id: Int): String? = workViews[id]?.title
+
+    fun ids(): List<Int> = (chatViews.keys + workViews.keys).distinct()
 
     private fun configureWebViewSettings(w: WebView, id: Int) {
         if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
@@ -954,18 +974,11 @@ object Hub {
             }
         }
 
-        w.webChromeClient = createChromeClient(id)
+        w.webChromeClient = createChromeClient(id, isWork = false)
         attachDownloadListener(w, app)
         w.setOnTouchListener { _, event ->
-            if (event.action == MotionEvent.ACTION_DOWN) {
-                noteUserGesture()
-                // Sentuhan user di halaman (bukan UI MuseHub): sinyal pause agent.
-                onUserPageInteraction?.invoke(id)
-            }
-            false
-        }
-        w.setOnKeyListener { _, _, event ->
-            if (event.action == KeyEvent.ACTION_DOWN) onUserPageInteraction?.invoke(id)
+            // Sentuhan di CHAT bukan ambil alih browser agent: tidak mem-pause.
+            if (event.action == MotionEvent.ACTION_DOWN) noteUserGesture()
             false
         }
         try {
@@ -996,6 +1009,103 @@ object Hub {
         }
         chatViews[id] = w
         w.loadUrl(MUSE_URL)
+        return w
+    }
+
+    /**
+     * Browser kerja agent untuk akun [id]: WebView terpisah dari chat,
+     * profil sama ("akun<id>") jadi sesi/cookies login slot ini berlaku.
+     * Dibuat malas saat agent memilih slot kerja; halaman terakhirnya
+     * tetap hidup saat user bolak-balik chat <-> browser.
+     */
+    fun ensureWork(ctx: Context, id: Int): WebView {
+        workViews[id]?.let { return it }
+        val app = ctx.applicationContext
+        val wrapper = getOrCreateWrapper(app, id)
+        val w = WebView(wrapper)
+        configureWebViewSettings(w, id)
+        w.setBackgroundColor(Color.WHITE)
+        w.overScrollMode = View.OVER_SCROLL_NEVER
+        w.isVerticalScrollBarEnabled = false
+        w.isHorizontalScrollBarEnabled = true
+        w.isFocusable = true
+        w.isFocusableInTouchMode = true
+        w.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val req = request ?: return false
+                val uri = req.url
+                val scheme = uri.scheme ?: return false
+                if (scheme !in INTERNAL_SCHEMES) {
+                    openExternal(app, uri, allowAnyIntent = req.hasGesture())
+                    return true
+                }
+                // http/https tetap di browser kerja, termasuk klik user saat
+                // menonton: halaman agent tidak kabur ke aplikasi luar.
+                return false
+            }
+
+            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                onUrlChanged?.invoke(id)
+            }
+
+            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                super.doUpdateVisitedHistory(view, url, isReload)
+                onUrlChanged?.invoke(id)
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                onUrlChanged?.invoke(id)
+            }
+        }
+        w.webChromeClient = createChromeClient(id, isWork = true)
+        attachDownloadListener(w, app)
+        w.setOnTouchListener { _, event ->
+            if (event.action == MotionEvent.ACTION_DOWN) {
+                noteUserGesture()
+                // Klik/scroll user di halaman agent = ambil alih = pause.
+                // Hanya saat browser kerja memang sedang dilihat user.
+                if (workBrowserVisibleAccountId == id) onUserPageInteraction?.invoke(id)
+            }
+            false
+        }
+        w.setOnKeyListener { _, _, event ->
+            if (event.action == KeyEvent.ACTION_DOWN && workBrowserVisibleAccountId == id) {
+                onUserPageInteraction?.invoke(id)
+            }
+            false
+        }
+        try {
+            w.addJavascriptInterface(ToolsNativeBridge(app, w), "MuseToolsNative")
+        } catch (e: Exception) { }
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) &&
+            WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
+        ) {
+            try {
+                WebViewCompat.addWebMessageListener(w, "MuseToolsBridge", setOf("*", "https://muse.ai", "https://*.muse.ai")) { view, message, sourceOrigin, _, _ ->
+                    handleToolsMessage(app, view, message.data, sourceOrigin)
+                }
+                WebViewCompat.addDocumentStartJavaScript(w, TOOLS_JS, setOf("*", "https://muse.ai", "https://*.muse.ai"))
+            } catch (e: Exception) { }
+        }
+        w.visibility = View.GONE
+        workViews[id] = w
+        w.loadUrl("about:blank")
+        return w
+    }
+
+    /** Tempel browser kerja akun [id] ke container UI (di atas chat). */
+    fun attachWork(activity: Context, id: Int, parent: ViewGroup): WebView {
+        wrappers[id]?.setBaseContext(activity)
+        val w = ensureWork(activity, id)
+        if (w.parent !== parent) {
+            (w.parent as? ViewGroup)?.removeView(w)
+            parent.addView(
+                w,
+                FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            )
+        }
         return w
     }
 
@@ -1043,20 +1153,27 @@ object Hub {
         return true
     }
 
-    private fun dismissPopupsFor(id: Int? = null) {
+    /** Tutup popup chat akun [id]; popup browser kerja hanya bila [includeWork]. */
+    private fun dismissPopupsFor(id: Int? = null, includeWork: Boolean = false) {
         val list = if (id != null) {
             popupViews.remove(id)
-            activePopups.remove(id) ?: emptyList()
+            val chat = activePopups.remove(id) ?: emptyList()
+            if (includeWork) {
+                workPopupViews.remove(id)
+                chat + (workPopups.remove(id) ?: emptyList())
+            } else chat
         } else {
-            popupViews.clear()
-            activePopups.values.flatten().also { activePopups.clear() }
+            popupViews.clear(); workPopupViews.clear()
+            val all = activePopups.values.flatten() + workPopups.values.flatten()
+            activePopups.clear(); workPopups.clear()
+            all
         }
         list.forEach { dlg ->
             try { if (dlg.isShowing) dlg.dismiss() } catch (_: Exception) { }
         }
     }
 
-    private fun createChromeClient(id: Int): WebChromeClient {
+    private fun createChromeClient(id: Int, isWork: Boolean): WebChromeClient {
         return object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                 onProgress?.invoke(id, newProgress)
@@ -1213,7 +1330,9 @@ object Hub {
                     setOnTouchListener { v, event ->
                         if (event.action == MotionEvent.ACTION_DOWN) {
                             if (!v.hasFocus()) v.requestFocus()
-                            onUserPageInteraction?.invoke(id)
+                            // Interaksi di popup browser KERJA = pause agent;
+                            // popup chat tidak.
+                            if (isWork) onUserPageInteraction?.invoke(id)
                         }
                         false
                     }
@@ -1234,10 +1353,20 @@ object Hub {
                     setCanceledOnTouchOutside(true)
                 }
                 closeBtn.contentDescription = "Kembali ke chat"
-                closeBtn.setOnClickListener { dialog.dismiss() }
+                closeBtn.setOnClickListener {
+                    dialog.dismiss()
+                    // Popup browser kerja: pulang ke chat, halaman agent
+                    // di browser kerja tetap hidup di belakang.
+                    if (isWork) onWorkPopupBackToChat?.invoke(id)
+                }
 
-                activePopups.getOrPut(id) { mutableListOf() }.add(dialog)
-                popupViews.getOrPut(id) { mutableListOf() }.add(popupWeb)
+                if (isWork) {
+                    workPopups.getOrPut(id) { mutableListOf() }.add(dialog)
+                    workPopupViews.getOrPut(id) { mutableListOf() }.add(popupWeb)
+                } else {
+                    activePopups.getOrPut(id) { mutableListOf() }.add(dialog)
+                    popupViews.getOrPut(id) { mutableListOf() }.add(popupWeb)
+                }
 
                 dialog.setOnKeyListener { _, keyCode, event ->
                     if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
@@ -1258,6 +1387,8 @@ object Hub {
                 dialog.setOnDismissListener {
                     activePopups[id]?.remove(dialog)
                     popupViews[id]?.remove(popupWeb)
+                    workPopups[id]?.remove(dialog)
+                    workPopupViews[id]?.remove(popupWeb)
                     detachCustomView()
                     popupWeb.onPause()
                     popupWeb.stopLoading()
@@ -1378,6 +1509,8 @@ object Hub {
         detachCustomView()
         dismissPopupsFor(null)
         chatViews.values.forEach { (it.parent as? ViewGroup)?.removeView(it) }
+        workViews.values.forEach { (it.parent as? ViewGroup)?.removeView(it) }
+        workBrowserVisibleAccountId = -1
         wrappers.values.forEach { it.setBaseContext(app.applicationContext) }
     }
 
@@ -1420,13 +1553,18 @@ object Hub {
     }
 
     fun destroy(id: Int) {
-        dismissPopupsFor(id)
+        dismissPopupsFor(id, includeWork = true)
         if (id == visibleAccountId) detachCustomView()
+        if (id == workBrowserVisibleAccountId) workBrowserVisibleAccountId = -1
         wrappers.remove(id)
         titleSeen.remove(id)
         lastActivityMap.remove(id)
         sleepingSet.remove(id)
         chatViews.remove(id)?.let {
+            (it.parent as? ViewGroup)?.removeView(it)
+            it.destroy()
+        }
+        workViews.remove(id)?.let {
             (it.parent as? ViewGroup)?.removeView(it)
             it.destroy()
         }

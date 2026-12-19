@@ -77,14 +77,18 @@ import javax.net.ssl.SSLSocketFactory
  *   ditolak dengan error "busy" (tanpa antre). Lock lepas saat switch OFF,
  *   agent dicabut/kedaluwarsa, atau idle >5 menit.
  * - Background: tiap agent punya slot kerja sendiri (dipilih lewat
- *   switch_account). Perintah agent TIDAK memindah slot yang sedang dilihat
- *   user. Saat agent aktif, UI menampilkan pill melayang; pill hilang
- *   sendiri setelah 60 detik tanpa perintah browser. User tap pill atau
- *   manual pindah ke slot agent = NONTON saja: agent TETAP JALAN.
- *   Agent baru PAUSE saat user benar-benar berinteraksi di halaman
- *   browser itu (klik/ketik/scroll manual di WebView agent, bukan tap
- *   pill/tombol UI MuseHub); perintah berikutnya ditolak
- *   "paused_by_user" sampai user melepasnya kembali lewat pill.
+ *   switch_account) dengan browser KERJA WebView terpisah dari WebView
+ *   chat slot itu (profil/cookies sama). Perintah agent TIDAK memindah
+ *   slot yang sedang dilihat user dan tidak menavigasi chat pergi.
+ *   Saat agent aktif, UI menampilkan pill melayang; pill hilang sendiri
+ *   setelah 60 detik tanpa perintah browser. User tap pill = MELIHAT
+ *   browser kerja agent (halaman terakhir utuh) dalam mode NONTON: agent
+ *   TETAP JALAN. Tombol "← Chat" kembali ke chat tanpa membunuh halaman
+ *   agent; tap pill lagi kembali melihat browser. Agent baru PAUSE saat
+ *   user benar-benar berinteraksi di halaman browser kerja itu
+ *   (klik/ketik/scroll manual, bukan tap pill/tombol UI MuseHub);
+ *   perintah berikutnya ditolak "paused_by_user" sampai user melepasnya
+ *   kembali lewat pill di browser kerja.
  * - Batas keras (password/OTP/kartu, CAPTCHA, tombol pembayaran, domain
  *   Shopee) ditegakkan di JS guard + cek domain native sebelum/sesudah.
  */
@@ -449,7 +453,7 @@ object RemoteControl {
             .filter { (agentId, at) ->
                 agents.containsKey(agentId) && workAccounts.containsKey(agentId) &&
                     (pausedAgents.containsKey(agentId) ||
-                        Hub.visibleAccountId == workAccounts[agentId] ||
+                        Hub.workBrowserVisibleAccountId == workAccounts[agentId] ||
                         now - at < ACTIVITY_PILL_MS)
             }
             .maxByOrNull { it.value }
@@ -458,7 +462,7 @@ object RemoteControl {
                     agentId, agents[agentId]?.name ?: "Agent",
                     workAccounts[agentId] ?: -1,
                     pausedAgents.containsKey(agentId),
-                    Hub.visibleAccountId == (workAccounts[agentId] ?: -1),
+                    Hub.workBrowserVisibleAccountId == (workAccounts[agentId] ?: -1),
                     at
                 )
             }
@@ -1134,7 +1138,7 @@ object RemoteControl {
         if (Hub.accounts.none { it.id == accountId }) fail("not_found: akun $accountId tidak ada")
         val target = args.optString("target", "main").lowercase()
         when (target) {
-            "main" -> Target(accountId, target, -1, Hub.ensure(appCtx!!, accountId))
+            "main" -> Target(accountId, target, -1, Hub.ensureWork(appCtx!!, accountId))
             "popup" -> {
                 val popups = Hub.popupWebViews(accountId)
                 if (popups.isEmpty()) fail("no_popup: tidak ada popup untuk akun $accountId")
@@ -1311,6 +1315,8 @@ object RemoteControl {
                     .put("url", displayUrl(view?.url))
                     .put("title", view?.title ?: "")
                     .put("popups", Hub.popupWebViews(acc.id).size)
+                    .put("workUrl", displayUrl(Hub.workUrl(acc.id)))
+                    .put("workTitle", Hub.workTitle(acc.id) ?: "")
             )
         }
         arr
@@ -1327,8 +1333,8 @@ object RemoteControl {
             .put("workAccountId", workId ?: JSONObject.NULL)
             .put("visibleAccountId", Hub.visibleAccountId)
             .put("currentAccountId", currentAccountProvider?.invoke() ?: Hub.visibleAccountId)
-            .put("userViewingWorkAccount", workId != null && workId == Hub.visibleAccountId)
-            .put("watching", workId != null && workId == Hub.visibleAccountId &&
+            .put("userViewingWorkAccount", workId != null && workId == Hub.workBrowserVisibleAccountId)
+            .put("watching", workId != null && workId == Hub.workBrowserVisibleAccountId &&
                 !pausedAgents.containsKey(agent.agentId))
             .put("agent", JSONObject().put("agentId", agent.agentId).put("name", agent.name))
             .put("accounts", accountsSnapshot(deadline))
@@ -1339,7 +1345,7 @@ object RemoteControl {
         .put("background", true)
         .put("paused", pausedAgents.containsKey(agent.agentId))
         .put("watching", workAccounts[agent.agentId] != null &&
-            workAccounts[agent.agentId] == Hub.visibleAccountId &&
+            workAccounts[agent.agentId] == Hub.workBrowserVisibleAccountId &&
             !pausedAgents.containsKey(agent.agentId))
         .put("workAccountId", workAccounts[agent.agentId] ?: JSONObject.NULL)
         .put("visibleAccountId", Hub.visibleAccountId)
@@ -1355,7 +1361,7 @@ object RemoteControl {
         Log.i(TAG, "switch_account (slot kerja background) oleh agent ${agent.agentId} (${agent.name}) ke akun $accountId")
         onMain(deadline) {
             if (Hub.accounts.none { it.id == accountId }) fail("not_found: akun $accountId tidak ada")
-            Hub.ensure(appCtx!!, accountId)
+            Hub.ensureWork(appCtx!!, accountId)
         }
         // Pindah slot kerja: lock lama di slot lain dilepas.
         locks.entries.removeAll { it.value.agentId == agent.agentId }

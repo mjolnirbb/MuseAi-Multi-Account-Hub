@@ -22,19 +22,23 @@ Prinsip yang disetujui user:
 - User **tidak mengurus token**. Agent yang minta akses memicu popup izin di
   HP (sekali / selalu); izin bisa dicabut per agent.
 - Multi-agent didukung, tapi **satu WebView dikunci satu agent per sesi**.
-- **Agent bekerja di background di slot kerjanya sendiri.** Perintah agent
-  tidak memindah slot yang sedang dilihat user; user tetap bisa memakai
-  MuseHub seperti biasa sementara agent bekerja di slotnya.
-- Saat agent aktif, pill melayang **"● \<nama\> lagi pakai browser"**
-  muncul di MuseHub (hilang sendiri setelah ~60 detik tanpa perintah
-  browser). User tap pill atau manual pindah ke slot agent = **nonton
-  saja, agent tetap jalan**; agent baru **pause** saat user benar-benar
-  klik/ketik/scroll di halaman browser itu. Pill lalu berubah jadi
-  tombol balikin yang melepas pause. Di halaman bukan muse.ai juga
-  muncul tombol melayang **"← Chat"** untuk kembali ke chat slot itu
-  (popup browser punya tombol "← Chat" di bar atasnya); kembali ke chat
-  dari mode nonton tidak mem-pause agent, dan pause yang sudah aktif
-  tidak dilepas diam-diam oleh tombol Chat.
+- **Agent bekerja di background di slot kerjanya sendiri**, di browser
+  KERJA WebView terpisah dari WebView chat slot itu (profil/cookies sama,
+  jadi sesi login slot berlaku). Perintah agent tidak memindah slot yang
+  sedang dilihat user dan tidak menavigasi chat pergi; user tetap bisa
+  memakai MuseHub seperti biasa sementara agent bekerja.
+- Saat agent aktif, pill melayang **"● \<nama\> lagi pakai browser —
+  tap buat lihat"** muncul di MuseHub (hilang sendiri setelah ~60 detik
+  tanpa perintah browser). User tap pill = **melihat browser kerja agent
+  dengan halaman terakhirnya utuh, mode nonton, agent tetap jalan**;
+  agent baru **pause** saat user benar-benar klik/ketik/scroll di halaman
+  browser kerja itu. Di browser kerja, pill pause berubah jadi tombol
+  balikin yang melepas pause. Tombol melayang **"← Chat"** kembali ke
+  chat (popup browser kerja punya tombol "← Chat" di bar atasnya) tanpa
+  membunuh halaman agent; tap pill lagi kembali melihat browser.
+  Bolak-balik chat <-> browser berkali-kali tanpa kehilangan halaman dan
+  tanpa auto-pause; pause yang sudah aktif tidak dilepas diam-diam oleh
+  tombol Chat.
 - Kemampuan agent: buka URL, baca teks/DOM, screenshot, klik, ketik teks
   biasa, scroll, back/forward/reload, menangani popup, memilih slot kerja
   background-nya sendiri (`switch_account`), dan melepas sesi (`release`).
@@ -166,23 +170,32 @@ Mode background tidak mengubah protokol/relay (1.3) maupun keamanan
   "● \<nama\> lagi pakai browser" muncul di MuseHub dan hilang sendiri
   setelah ~60 detik tanpa perintah browser. Pill adalah penanda
   transparansi: user tahu ada agent bekerja walau layarnya tidak diganggu.
-- **Nonton vs pause.** User tap pill atau manual pindah ke slot agent =
-  nonton saja, agent **tetap jalan** (pill: "● \<nama\> jalan — klik
-  halaman buat pause"). Agent baru **pause** saat user benar-benar
-  berinteraksi di halaman WebView agent: klik elemen, ketik, atau scroll
-  manual. Tap pill/tombol UI MuseHub (termasuk "← Chat") tidak mem-pause.
-  Setelah pause, pill berubah jadi "⏸ \<nama\> pause — tap buat
-  balikin"; user tap itu → pause lepas dan agent lanjut.
-- **Tombol "← Chat".** Muncul melayang di kiri bawah saat slot yang
-  dilihat menampilkan halaman bukan muse.ai (termasuk saat nonton/
-  ambil alih browser agent) dan hilang sendiri di chat muse.ai. Tap →
-  popup slot itu ditutup dan halaman utama dimuat ke muse.ai (sesi login
-  tetap). Popup browser juga punya tombol "← Chat" di bar atas. Tombol
-  Chat tidak melepas pause diam-diam: pill pause tetap tampil. Setelah
-  balik ke chat, pill agent tetap tampil selama sesi aktif dan tap pill
-  membawa user kembali melihat browser (mode nonton); bolak-balik
-  chat <-> browser bisa berkali-kali. Pill hanya hilang saat idle
-  60 detik tanpa perintah/interaksi, `release`, atau Kendali off.
+- **Browser kerja terpisah.** Perintah agent (`navigate`/`read_text`/
+  `dom`/`click`/`type`/`scroll`/`screenshot`/`back`/`forward`/`reload`,
+  target `main`) menarget browser kerja WebView slot itu, bukan WebView
+  chat; target `popup` adalah popup yang lahir dari browser kerja.
+  Profil WebView sama ("akun<id>") sehingga cookies/sesi login slot
+  berlaku di browser kerja. Halaman agent tetap hidup saat user di chat.
+- **Nonton vs pause.** Tap pill selalu berarti **melihat browser kerja
+  agent** (halaman terakhir utuh) dalam mode nonton, agent **tetap
+  jalan** (pill: "● \<nama\> jalan — klik halaman buat pause"). Agent
+  baru **pause** saat user benar-benar berinteraksi di halaman browser
+  kerja: klik elemen, ketik, atau scroll manual (termasuk popup browser
+  kerja). Sentuhan di chat, tap pill, dan tombol UI MuseHub (termasuk
+  "← Chat") tidak mem-pause. Setelah pause: di chat pill berbunyi
+  "⏸ \<nama\> pause — tap buat lihat browser" (tap → lihat browser,
+  pause belum lepas); di browser kerja pill berbunyi "⏸ \<nama\> pause
+  — tap buat balikin" (tap → pause lepas, agent lanjut).
+- **Tombol "← Chat".** Muncul melayang di kiri bawah saat browser kerja
+  agent terbuka (atau chat di luar muse.ai / popup terbuka) dan hilang
+  sendiri di chat. Tap → browser kerja disembunyikan, kembali ke chat di
+  bawahnya; halaman agent tetap tersimpan. Popup browser kerja juga
+  punya tombol "← Chat" di bar atas: popup ditutup dan user pulang ke
+  chat tanpa membunuh halaman agent. Tombol Chat tidak melepas pause
+  diam-diam: pill pause tetap tampil di chat. Tap pill lagi membawa user
+  kembali melihat browser; bolak-balik chat <-> browser bisa berkali-kali
+  tanpa kehilangan halaman. Pill hanya hilang saat idle 60 detik tanpa
+  perintah/interaksi, `release`, atau Kendali off.
 - **Selama pause:** perintah browser dan `switch_account` ditolak dengan
   error **`paused_by_user: ...`**; `status`, `list_accounts`, dan
   `release` tetap boleh. Agent yang kena `paused_by_user` harus berhenti
@@ -311,10 +324,12 @@ kalau relay di-deploy ulang ke nama/subdomain yang berbeda.
    agent sedang aktif. Agent lain yang approved bisa bekerja bersamaan di
    WebView/slot lain, tapi tidak bisa merebut WebView yang sedang dikunci
    agent lain dalam sesi berjalan.
-6. Mau mengintip? **Tap pill** — user dibawa melihat slot agent dan agent
-   **tetap jalan** (mode nonton). Mau ambil alih? Klik/ketik/scroll di
-   halamannya — agent pause; tap pill "pause — tap buat balikin" untuk
-   melepas pause. Mau pulang ke chat? Tap tombol melayang **"← Chat"**.
+6. Mau mengintip? **Tap pill** — user dibawa melihat browser kerja agent
+   (halaman terakhir utuh) dan agent **tetap jalan** (mode nonton). Mau
+   ambil alih? Klik/ketik/scroll di halamannya — agent pause; di browser
+   kerja tap pill "pause — tap buat balikin" untuk melepas pause. Mau
+   pulang ke chat? Tap tombol melayang **"← Chat"**; halaman agent tetap
+   hidup dan tap pill lagi kembali melihatnya.
 7. Selesai? Agent mengirim `release` untuk melepas lock/slot/pill-nya.
    Atau **matikan switch** untuk memutus semua sesi sekaligus, atau cabut
    izin agent tertentu saja (4.3) kalau agent lain masih boleh lanjut.

@@ -59,6 +59,8 @@ class MainActivity : Activity() {
     private val slots = mutableMapOf<Int, Slot>()
     private val revealed = mutableSetOf<Int>()
     private var currentId = -1
+    /** Akun yang browser KERJA agent-nya sedang ditampilkan di atas chat (-1 = chat). */
+    private var viewingWorkId = -1
     private var allActive = false
     private var bgEnabled = false
     private var resumedFlag = false
@@ -196,7 +198,8 @@ class MainActivity : Activity() {
         container = FrameLayout(this).apply { setBackgroundColor(bg) }
         // Pill melayang aktivitas agent background: muncul saat agent aktif
         // memakai browser di slotnya, hilang sendiri setelah 60 detik idle.
-        // Tap = lihat + ambil alih (agent pause); tap lagi = balikin ke agent.
+        // Tap = lihat browser kerja agent (nonton, agent tetap jalan);
+        // pause hanya bila user klik halaman; di browser + pause, tap = balikin.
         agentPill = TextView(this).apply {
             visibility = View.GONE
             textSize = 13f
@@ -257,9 +260,20 @@ class MainActivity : Activity() {
         Hub.onGeolocationRequest = { origin, callback -> handleGeolocation(origin, callback) }
         Hub.onUrlChanged = { id -> if (id == currentId) runOnUiThread { updateBackToChatButton() } }
         Hub.onUserPageInteraction = { id ->
-            // Klik/ketik/scroll user di halaman agent = pause. Masuk slot saja tidak.
+            // Klik/ketik/scroll user di halaman browser kerja agent = pause.
+            // Nonton saja / sentuhan di chat tidak.
             RemoteControl.onUserInteractedWithPage(id)
             runOnUiThread { updateAgentPill() }
+        }
+        Hub.onWorkPopupBackToChat = { id ->
+            // Popup browser kerja tap "← Chat": pulang ke chat, halaman
+            // agent di browser kerja tetap hidup di belakang.
+            runOnUiThread {
+                if (viewingWorkId == id) hideWorkBrowser()
+                RemoteControl.onUserReturnedToChat(id)
+                updateAgentPill()
+                updateBackToChatButton()
+            }
         }
 
         remoteSwitch.setOnCheckedChangeListener { _, checked -> onRemoteSwitchChanged(checked) }
@@ -698,6 +712,9 @@ class MainActivity : Activity() {
     }
 
     private fun open(id: Int) {
+        // Pindah slot manual = kembali ke chat slot itu; browser kerja
+        // agent disembunyikan (halamannya tetap hidup, pill tetap tampil).
+        if (viewingWorkId != -1) hideWorkBrowser()
         prefs.edit().putInt("last", id).apply()
         currentId = id
         if (resumedFlag) {
@@ -762,7 +779,9 @@ class MainActivity : Activity() {
     }
 
     private fun cleanupOthers() {
-        Hub.ids().filter { it != currentId && !Hub.isAccountBusy(it) }.forEach {
+        // Akun dengan browser kerja agent jangan dihancurkan: halaman
+        // agent harus tetap hidup untuk bolak-balik chat <-> browser.
+        Hub.ids().filter { it != currentId && !Hub.isAccountBusy(it) && !Hub.hasWorkView(it) }.forEach {
             revealed.remove(it)
             Hub.destroy(it)
         }
@@ -836,9 +855,13 @@ class MainActivity : Activity() {
             return
         }
         agentPill.text = when {
-            info.paused -> "⏸ ${info.agentName} pause — tap buat balikin"
+            // Pause + sedang di browser kerja: tap pill = balikin ke agent.
+            info.paused && viewingWorkId == info.accountId ->
+                "⏸ ${info.agentName} pause — tap buat balikin"
+            // Pause + sedang di chat: tap pill = lihat browser agent dulu.
+            info.paused -> "⏸ ${info.agentName} pause — tap buat lihat browser"
             info.watching -> "● ${info.agentName} jalan — klik halaman buat pause"
-            else -> "● ${info.agentName} lagi pakai browser"
+            else -> "● ${info.agentName} lagi pakai browser — tap buat lihat"
         }
         agentPill.contentDescription = agentPill.text
         agentPill.visibility = View.VISIBLE
@@ -856,35 +879,66 @@ class MainActivity : Activity() {
         pillHandler.postDelayed(pillTicker, 5_000L)
     }
 
+    /**
+     * Tap pill selalu berarti MELIHAT browser kerja agent (halaman terakhir
+     * utuh, mode nonton, agent tetap jalan). Satu pengecualian: user sudah
+     * di browser kerja dan agent pause -> tap pill = balikin ke agent.
+     */
     private fun onAgentPillClicked() {
         val info = RemoteControl.activitySnapshot() ?: run {
             updateAgentPill()
             return
         }
-        if (info.paused) {
-            // Balikin ke agent: pause dilepas, agent lanjut di background.
+        if (info.paused && viewingWorkId == info.accountId) {
             RemoteControl.resumeAgent(info.agentId)
-            toast("Browser dibalikin ke ${info.agentName}", false)
-        } else {
-            // Lihat saja (mode nonton): pindah ke slot agent, agent TETAP
-            // jalan. Pause baru bila user klik/ketik/scroll di halamannya.
-            if (Hub.accounts.any { it.id == info.accountId }) {
-                open(info.accountId)
-                toast("Nonton browser ${info.agentName}, agent tetap jalan. Klik halamannya buat pause.", false)
-            }
+            toast("Browser dibalikin ke ${info.agentName}, agent lanjut jalan", false)
+        } else if (Hub.accounts.any { it.id == info.accountId }) {
+            showWorkBrowser(info.accountId)
+            toast(
+                if (info.paused)
+                    "Browser ${info.agentName} lagi pause. Tap pill buat balikin ke agent."
+                else
+                    "Nonton browser ${info.agentName}, agent tetap jalan. Klik halamannya buat pause.",
+                false
+            )
         }
+        updateAgentPill()
+        updateBackToChatButton()
+    }
+
+    /** Tampilkan browser kerja agent di atas chat slotnya (chat tetap hidup di bawah). */
+    private fun showWorkBrowser(accountId: Int) {
+        if (currentId != accountId) open(accountId)
+        val w = Hub.attachWork(this, accountId, container)
+        viewingWorkId = accountId
+        Hub.workBrowserVisibleAccountId = accountId
+        w.visibility = View.VISIBLE
+        w.alpha = 1f
+        container.bringChildToFront(w)
+        RemoteControl.onUserOpenedAccount(accountId)
+        updateBackToChatButton()
         updateAgentPill()
     }
 
-    /** Tombol "← Chat" tampil hanya di luar chat muse.ai / saat popup terbuka. */
+    /** Sembunyikan browser kerja, kembali ke chat. Halaman agent tetap hidup. */
+    private fun hideWorkBrowser() {
+        val id = viewingWorkId
+        if (id == -1) return
+        viewingWorkId = -1
+        Hub.workBrowserVisibleAccountId = -1
+        Hub.workView(id)?.visibility = View.GONE
+        updateBackToChatButton()
+        updateAgentPill()
+    }
+
+    /** Tombol "← Chat" tampil saat browser kerja agent terbuka / di luar chat / popup terbuka. */
     private fun updateBackToChatButton() {
         if (!::backToChatButton.isInitialized) return
-        val show = currentId != -1 &&
-            (Hub.hasPopup(currentId) || !Hub.isMuseChatUrl(Hub.currentUrl(currentId)))
-        // URL kosong saat WebView baru dibuat: belum tentu di luar chat.
-        val url = Hub.currentUrl(currentId)
-        backToChatButton.visibility =
-            if (show && (Hub.hasPopup(currentId) || !url.isNullOrBlank())) View.VISIBLE else View.GONE
+        val url = if (currentId == -1) null else Hub.currentUrl(currentId)
+        val show = viewingWorkId != -1 || (currentId != -1 &&
+            (Hub.hasPopup(currentId) ||
+                (!url.isNullOrBlank() && !Hub.isMuseChatUrl(url))))
+        backToChatButton.visibility = if (show) View.VISIBLE else View.GONE
         if (backToChatButton.visibility == View.VISIBLE) container.bringChildToFront(backToChatButton)
         // Posisi pill menyesuaikan ada/tidaknya tombol Chat.
         if (::agentPill.isInitialized && agentPill.visibility == View.VISIBLE) updateAgentPill()
@@ -893,13 +947,23 @@ class MainActivity : Activity() {
     private fun onBackToChatClicked() {
         if (currentId == -1) return
         val info = RemoteControl.activitySnapshot()
-        RemoteControl.onUserReturnedToChat(currentId)
-        Hub.backToChat(currentId)
-        backToChatButton.visibility = View.GONE
-        // Pause agent TIDAK dilepas diam-diam: pill pause tetap tampil.
-        if (info != null && info.paused && info.accountId == currentId) {
-            toast("Kembali ke chat. ${info.agentName} tetap pause \u2014 tap pill buat balikin", false)
+        if (viewingWorkId != -1) {
+            // Pulang ke chat: browser kerja disembunyikan, halamannya tetap
+            // hidup. Chat di bawah tidak pernah ternavigasi pergi.
+            val workId = viewingWorkId
+            hideWorkBrowser()
+            RemoteControl.onUserReturnedToChat(workId)
+            if (info != null && info.paused && info.accountId == workId) {
+                toast("Kembali ke chat. ${info.agentName} tetap pause \u2014 tap pill buat lihat browser", false)
+            }
+        } else {
+            RemoteControl.onUserReturnedToChat(currentId)
+            Hub.backToChat(currentId)
+            if (info != null && info.paused && info.accountId == currentId) {
+                toast("Kembali ke chat. ${info.agentName} tetap pause \u2014 tap pill buat lihat browser", false)
+            }
         }
+        updateBackToChatButton()
         updateAgentPill()
     }
 
@@ -1228,10 +1292,12 @@ class MainActivity : Activity() {
         if (!bgEnabled) {
             Hub.ids().forEach {
                 Hub.chatView(it)?.onPause()
+                Hub.workView(it)?.onPause()
             }
         }
         resumedFlag = false
         Hub.visibleAccountId = -1
+        Hub.workBrowserVisibleAccountId = -1
         RemoteControl.setForeground(false)
         super.onPause()
     }
@@ -1240,10 +1306,12 @@ class MainActivity : Activity() {
         super.onResume()
         resumedFlag = true
         Hub.visibleAccountId = currentId
+        Hub.workBrowserVisibleAccountId = viewingWorkId
         Hub.clearUnread(currentId)
         if (currentId != -1) NotificationHelper.cancelForAccount(this, currentId)
         Hub.ids().forEach {
             Hub.chatView(it)?.onResume()
+            Hub.workView(it)?.onResume()
         }
         AppUpdater.onHostResumed(this)
         // Tampilkan popup pairing yang masuk saat activity tidak di depan.
@@ -1269,6 +1337,7 @@ class MainActivity : Activity() {
         Hub.onGeolocationRequest = null
         Hub.onUrlChanged = null
         Hub.onUserPageInteraction = null
+        Hub.onWorkPopupBackToChat = null
         RemoteControl.setForeground(false)
         RemoteControl.onStateChanged = null
         RemoteControl.onPairRequest = null
@@ -1288,6 +1357,14 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (Hub.exitFullscreenIfActive()) return
+        if (viewingWorkId != -1) {
+            // Back dari browser kerja = pulang ke chat, halaman agent tetap hidup.
+            val workId = viewingWorkId
+            hideWorkBrowser()
+            RemoteControl.onUserReturnedToChat(workId)
+            updateAgentPill()
+            return
+        }
         val cw = Hub.chatView(currentId)
         if (cw != null && cw.canGoBack()) cw.goBack() else moveTaskToBack(true)
     }
