@@ -196,7 +196,7 @@ class MainActivity : Activity() {
 
         remoteSwitch.setOnCheckedChangeListener { _, checked -> onRemoteSwitchChanged(checked) }
         RemoteControl.onStateChanged = { connected, agentName -> updateRemoteUi(connected, agentName) }
-        RemoteControl.onPairRequest = { agentId, name -> showPairDialog(agentId, name) }
+        RemoteControl.onPairRequest = { agentId, name, fingerprint -> showPairDialog(agentId, name, fingerprint) }
         RemoteControl.onSwitchAccount = { accountId ->
             open(accountId)
             true
@@ -751,7 +751,7 @@ class MainActivity : Activity() {
         remoteLabel.text = if (connected && !agentName.isNullOrBlank()) agentName else "Kendali"
     }
 
-    private fun showPairDialog(agentId: String, name: String) {
+    private fun showPairDialog(agentId: String, name: String, fingerprint: String) {
         if (isFinishing || isDestroyed) return
         if (!pairDialogsShowing.add(agentId)) return
         var decided = false
@@ -762,7 +762,7 @@ class MainActivity : Activity() {
         }
         AlertDialog.Builder(this)
             .setTitle("Kendali Browser")
-            .setMessage("$name mau kendalikan browser?\n\nAgent: ${agentId.take(24)}")
+            .setMessage("$name mau kendalikan browser?\n\nSidik jari agent: $fingerprint\n\nNama bisa dipalsukan agent lain. Cocokkan sidik jari ini dengan yang ditampilkan agent yang memang kamu minta, sebelum mengizinkan.")
             .setNegativeButton("Tolak") { _, _ -> decide(false, false) }
             .setNeutralButton("Izinkan sekali") { _, _ -> decide(true, false) }
             .setPositiveButton("Selalu izinkan") { _, _ -> decide(true, true) }
@@ -801,7 +801,8 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         val codeText = TextView(this).apply {
-            text = RemoteControl.deviceId()
+            val full = RemoteControl.deviceId()
+            text = if (full.length > 10) full.take(4) + "\u2026" + full.takeLast(4) else full
             textSize = 12f
             typeface = Typeface.MONOSPACE
             setTextIsSelectable(true)
@@ -906,7 +907,40 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun isTrustedWebOrigin(origin: Uri?): Boolean {
+        val host = origin?.host?.lowercase() ?: return false
+        return origin.scheme == "https" && (host == "muse.ai" || host.endsWith(".muse.ai"))
+    }
+
     private fun handleWebPermission(req: PermissionRequest) {
+        if (isTrustedWebOrigin(req.origin)) {
+            grantWebPermissionOrAskAndroid(req)
+            return
+        }
+        // Origin lain: jangan grant diam-diam walau izin Android sudah ada.
+        val host = req.origin?.host ?: "situs tidak dikenal"
+        val what = mutableListOf<String>()
+        if (PermissionRequest.RESOURCE_VIDEO_CAPTURE in req.resources) what.add("kamera")
+        if (PermissionRequest.RESOURCE_AUDIO_CAPTURE in req.resources) what.add("mikrofon")
+        if (what.isEmpty()) {
+            req.deny()
+            return
+        }
+        var decided = false
+        AlertDialog.Builder(this)
+            .setTitle("Izin ${what.joinToString(" & ")}")
+            .setMessage("$host meminta akses ${what.joinToString(" dan ")}. Izinkan sekali?")
+            .setPositiveButton("Izinkan sekali") { _, _ ->
+                if (!decided) { decided = true; grantWebPermissionOrAskAndroid(req) }
+            }
+            .setNegativeButton("Tolak") { _, _ ->
+                if (!decided) { decided = true; req.deny() }
+            }
+            .setOnCancelListener { if (!decided) { decided = true; req.deny() } }
+            .show()
+    }
+
+    private fun grantWebPermissionOrAskAndroid(req: PermissionRequest) {
         val needed = mutableListOf<String>()
         if (PermissionRequest.RESOURCE_AUDIO_CAPTURE in req.resources &&
             checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
@@ -927,8 +961,30 @@ class MainActivity : Activity() {
         }
     }
 
-
     private fun handleGeolocation(origin: String, callback: GeolocationPermissions.Callback) {
+        val uri = try { Uri.parse(origin) } catch (e: Exception) { null }
+        if (isTrustedWebOrigin(uri)) {
+            grantGeolocationOrAskAndroid(origin, callback)
+            return
+        }
+        val host = uri?.host ?: "situs tidak dikenal"
+        var decided = false
+        AlertDialog.Builder(this)
+            .setTitle("Izin lokasi")
+            .setMessage("$host meminta lokasi kamu. Izinkan sekali?")
+            .setPositiveButton("Izinkan sekali") { _, _ ->
+                if (!decided) { decided = true; grantGeolocationOrAskAndroid(origin, callback) }
+            }
+            .setNegativeButton("Tolak") { _, _ ->
+                if (!decided) { decided = true; callback.invoke(origin, false, false) }
+            }
+            .setOnCancelListener {
+                if (!decided) { decided = true; callback.invoke(origin, false, false) }
+            }
+            .show()
+    }
+
+    private fun grantGeolocationOrAskAndroid(origin: String, callback: GeolocationPermissions.Callback) {
         val granted = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
             checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
         if (granted) {

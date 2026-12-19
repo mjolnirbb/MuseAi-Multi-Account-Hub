@@ -25,6 +25,10 @@
 
 const MAX_FRAME_BYTES = 2 * 1024 * 1024; // 2 MB cap per frame
 const RATE_LIMIT_PER_MINUTE = 120; // msg frames per connection
+const MAX_UNAUTH_SOCKETS_PER_ROOM = 10; // unauthenticated/pending sockets
+const PAIR_NOTIFY_MAX_PER_WINDOW = 5; // pair_request notifications to device
+const PAIR_NOTIFY_WINDOW_MS = 10 * 60 * 1000;
+const PAIR_NOTIFY_MIN_INTERVAL_MS = 30 * 1000; // per agent re-notify
 const PAIRING_TTL_MS = 60 * 60 * 1000; // non-"always" approvals last 1 hour
 const ROOM_RE = /^[A-Za-z0-9_-]{8,128}$/;
 const B64URL_RE = /^[A-Za-z0-9_-]+={0,2}$/;
@@ -176,6 +180,15 @@ export class Room {
     const room = url.searchParams.get("room") || "";
     if (request.headers.get("Upgrade") !== "websocket") {
       return json({ ok: false, error: "websocket_upgrade_required" }, 426);
+    }
+    // Batasi socket belum terautentikasi per room (anti banjir koneksi).
+    let unauth = 0;
+    for (const ws of this.sockets()) {
+      const st = this.getState(ws);
+      if (!st.authed) unauth += 1;
+    }
+    if (unauth >= MAX_UNAUTH_SOCKETS_PER_ROOM) {
+      return json({ ok: false, error: "too_many_connections" }, 429);
     }
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
@@ -545,6 +558,27 @@ export class Room {
       return;
     }
 
+    // Rate-limit notifikasi pairing ke device per room + per agent, supaya
+    // yang tahu deviceId tidak bisa spam popup. Agent yang sudah approved
+    // tidak lewat sini (jalur auth_ok di atas).
+    const nowMs = Date.now();
+    const pairRate = (await this.ctx.storage.get("pairRate")) || {
+      winStart: nowMs, count: 0, agents: {},
+    };
+    if (nowMs - pairRate.winStart >= PAIR_NOTIFY_WINDOW_MS) {
+      pairRate.winStart = nowMs;
+      pairRate.count = 0;
+      pairRate.agents = {};
+    }
+    const lastNotify = pairRate.agents[agentId] || 0;
+    const alreadyPendingSocket = this.pendingAgentSocket(agentId, ws);
+    const renotifyTooSoon = alreadyPendingSocket &&
+      nowMs - lastNotify < PAIR_NOTIFY_MIN_INTERVAL_MS;
+    if (!renotifyTooSoon && pairRate.count >= PAIR_NOTIFY_MAX_PER_WINDOW) {
+      this.failAndClose(ws, "pair_rate_limited");
+      return;
+    }
+
     // If the same agent already has a pairing request outstanding, replace
     // its socket but do not re-notify the device (avoids popup spam; the
     // eventual decision is matched by agentId and reaches the new socket).
@@ -562,11 +596,17 @@ export class Room {
     if (alreadyPending) this.closeSocket(alreadyPending, 1000, "replaced");
 
     this.send(ws, { t: "pair_pending" });
-    // Selalu beri tahu device, walau ada socket pending lama: socket lama bisa
-    // saja sudah mati di sisi agent tapi belum terdeteksi relay (hibernation),
-    // dan tanpa notifikasi ulang popup tidak akan pernah muncul lagi.
-    // Device men-dedupe berdasarkan agentId / auto-approve agent yang dikenal.
-    this.send(deviceWs, { t: "pair_request", agentId, name, signPub, encPub });
+    if (!renotifyTooSoon) {
+      // Beri tahu device, walau ada socket pending lama: socket lama bisa
+      // saja sudah mati di sisi agent tapi belum terdeteksi relay
+      // (hibernation), dan tanpa notifikasi ulang popup tidak akan pernah
+      // muncul lagi. Device men-dedupe berdasarkan agentId / auto-approve
+      // agent yang dikenal. Re-notify agent sama dibatasi interval minimum.
+      pairRate.count += 1;
+      pairRate.agents[agentId] = nowMs;
+      await this.ctx.storage.put("pairRate", pairRate);
+      this.send(deviceWs, { t: "pair_request", agentId, name, signPub, encPub });
+    }
   }
 
   async handlePairDecision(ws, state, msg) {

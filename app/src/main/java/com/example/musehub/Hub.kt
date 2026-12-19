@@ -377,7 +377,25 @@ private val TOOLS_JS = """
 (function(){
   if (window.__museHubTools) return;
   window.__museHubTools = true;
-  function send(o){ try { MuseToolsBridge.postMessage(JSON.stringify(o)); } catch(e){} }
+  var lastGestureAt = 0;
+  ['pointerdown','touchstart','keydown'].forEach(function(ev){
+    document.addEventListener(ev, function(e){ if (e.isTrusted) lastGestureAt = Date.now(); }, true);
+  });
+  var hasBridge = typeof MuseToolsBridge !== 'undefined' &&
+    typeof MuseToolsBridge.postMessage === 'function';
+  var hasNative = typeof MuseToolsNative !== 'undefined' &&
+    typeof MuseToolsNative.postMessage === 'function';
+  function send(o, gesture){
+    o.g = gesture === true || (Date.now() - lastGestureAt < 10000);
+    // WebMessageListener bisa tidak terdeliver ke iframe sandbox blob:
+    // (origin opaque); JavascriptInterface terdeliver ke semua frame.
+    // Native tetap memvalidasi origin/gesture sentuhan asli/allowlist.
+    if (hasNative) {
+      try { MuseToolsNative.postMessage(JSON.stringify(o)); return true; } catch(e){}
+    }
+    if (!hasBridge) return false;
+    try { MuseToolsBridge.postMessage(JSON.stringify(o)); return true; } catch(e){ return false; }
+  }
   function b64(buf){
     var bytes = new Uint8Array(buf), out = '', chunk = 0x8000;
     for (var i = 0; i < bytes.length; i += chunk) {
@@ -385,18 +403,25 @@ private val TOOLS_JS = """
     }
     return btoa(out);
   }
-  function sendFile(kind, file, title, text){
+  function sendFile(kind, file, title, text, gesture){
+    var g = gesture === true || (Date.now() - lastGestureAt < 10000);
     return file.arrayBuffer().then(function(buf){
       send({t:kind, name:file.name || 'file', mime:file.type || 'application/octet-stream',
-            data:b64(buf), title:title || '', text:text || ''});
+            data:b64(buf), title:title || '', text:text || ''}, g);
     });
   }
   window.MuseHubTools = {
-    openExternal: function(url){ send({t:'openExternal', url:String(url || '')}); },
+    openExternal: function(url){
+      if (!send({t:'openExternal', url:String(url || '')})) {
+        try { window.top.location.href = String(url || ''); }
+        catch(e){ location.href = String(url || ''); }
+      }
+    },
     shareText: function(title, text, url){ send({t:'shareText', title:title || '', text:text || '', url:url || ''}); },
     print: function(){ send({t:'print'}); }
   };
   try {
+    if (!hasBridge && !hasNative) throw new Error('no bridge');
     navigator.canShare = function(){ return true; };
     navigator.share = function(data){
       data = data || {};
@@ -405,23 +430,25 @@ private val TOOLS_JS = """
       return Promise.resolve();
     };
   } catch(e) {}
-  try { window.print = function(){ send({t:'print'}); }; } catch(e) {}
+  try { if (hasBridge || hasNative) window.print = function(){ send({t:'print'}); }; } catch(e) {}
   document.addEventListener('click', function(e){
     var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
     if (!a) return;
     var href = a.href || '';
     var scheme = (href.split(':')[0] || '').toLowerCase();
     if (a.hasAttribute('download') && (scheme === 'blob' || scheme === 'data')) {
+      if (!hasBridge && !hasNative) return; // biarkan download listener native menangani
       e.preventDefault();
       fetch(href).then(function(r){ return r.blob(); }).then(function(blob){
         var name = a.getAttribute('download') || 'download';
-        return sendFile('saveFile', new File([blob], name, {type:blob.type || 'application/octet-stream'}));
+        return sendFile('saveFile', new File([blob], name, {type:blob.type || 'application/octet-stream'}), '', '', e.isTrusted);
       }).catch(function(){ send({t:'toast', text:'Gagal membaca file untuk diunduh.'}); });
       return;
     }
     if (scheme && ['http','https','blob','data','about','javascript','file','content'].indexOf(scheme) === -1) {
+      if (!hasBridge && !hasNative) return; // anchor target=_top -> shouldOverrideUrlLoading
       e.preventDefault();
-      send({t:'openExternal', url:href});
+      send({t:'openExternal', url:href}, e.isTrusted);
     }
   }, true);
 })();
@@ -828,8 +855,8 @@ object Hub {
         w.settings.javaScriptEnabled = true
         w.settings.domStorageEnabled = true
         w.settings.databaseEnabled = true
-        w.settings.allowFileAccess = true
-        w.settings.allowContentAccess = true
+        w.settings.allowFileAccess = false
+        w.settings.allowContentAccess = false
         w.settings.setSupportMultipleWindows(true)
         w.settings.javaScriptCanOpenWindowsAutomatically = true
         w.settings.mediaPlaybackRequiresUserGesture = false
@@ -866,14 +893,14 @@ object Hub {
                 val uri = req.url
                 val scheme = uri.scheme ?: return false
                 if (scheme !in INTERNAL_SCHEMES) {
-                    openExternal(app, uri)
+                    openExternal(app, uri, allowAnyIntent = req.hasGesture())
                     return true
                 }
                 if (scheme != "http" && scheme != "https") return false
                 val host = uri.host ?: return false
                 val isMuseHost = MUSE_HOSTS.any { host == it || host.endsWith(".$it") }
                 if (!isMuseHost && req.hasGesture() && !req.isRedirect) {
-                    openExternal(app, uri)
+                    openExternal(app, uri, allowAnyIntent = true)
                     return true
                 }
                 return false
@@ -892,6 +919,13 @@ object Hub {
 
         w.webChromeClient = createChromeClient(id)
         attachDownloadListener(w, app)
+        w.setOnTouchListener { _, event ->
+            if (event.action == MotionEvent.ACTION_DOWN) noteUserGesture()
+            false
+        }
+        try {
+            w.addJavascriptInterface(ToolsNativeBridge(app, w), "MuseToolsNative")
+        } catch (e: Exception) { }
 
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) &&
             WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
@@ -899,10 +933,10 @@ object Hub {
             try {
                 // Tools bridge runs in every frame (including artifact iframes) so
                 // external-app links, share, print and blob downloads work anywhere.
-                WebViewCompat.addWebMessageListener(w, "MuseToolsBridge", setOf("*")) { view, message, sourceOrigin, _, _ ->
+                WebViewCompat.addWebMessageListener(w, "MuseToolsBridge", setOf("*", "https://muse.ai", "https://*.muse.ai")) { view, message, sourceOrigin, _, _ ->
                     handleToolsMessage(app, view, message.data, sourceOrigin)
                 }
-                WebViewCompat.addDocumentStartJavaScript(w, TOOLS_JS, setOf("*"))
+                WebViewCompat.addDocumentStartJavaScript(w, TOOLS_JS, setOf("*", "https://muse.ai", "https://*.muse.ai"))
             } catch (e: Exception) { }
             if (captureEnabled(app)) {
                 try {
@@ -1064,6 +1098,25 @@ object Hub {
                     ellipsize = TextUtils.TruncateAt.END
                     setTextColor(barFg)
                 }
+                // Host selalu ditampilkan (anti-phishing): judul halaman bisa
+                // dipalsukan situs, domain tidak.
+                val popupHost = TextView(activityCtx).apply {
+                    text = ""
+                    textSize = 11f
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setTextColor(barFg)
+                    alpha = 0.75f
+                }
+                fun updatePopupHost(url: String?) {
+                    val u = try { Uri.parse(url ?: "") } catch (e: Exception) { null }
+                    val host = u?.host
+                    popupHost.text = when {
+                        host.isNullOrEmpty() -> ""
+                        u.scheme == "https" -> "\uD83D\uDD12 $host"
+                        else -> "\u26A0 $host"
+                    }
+                }
                 val closeBtn = TextView(activityCtx).apply {
                     text = "TUTUP"
                     textSize = 12f
@@ -1071,7 +1124,12 @@ object Hub {
                     setTextColor(Color.parseColor("#5B5BD6"))
                     setPadding((12 * dp).toInt(), (6 * dp).toInt(), (12 * dp).toInt(), (6 * dp).toInt())
                 }
-                topBar.addView(popupTitle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                val titleCol = LinearLayout(activityCtx).apply {
+                    orientation = LinearLayout.VERTICAL
+                }
+                titleCol.addView(popupTitle)
+                titleCol.addView(popupHost)
+                topBar.addView(titleCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                 topBar.addView(closeBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
                 val popupBar = ProgressBar(activityCtx, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -1091,8 +1149,8 @@ object Hub {
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
                     settings.databaseEnabled = true
-                    settings.allowFileAccess = true
-                    settings.allowContentAccess = true
+                    settings.allowFileAccess = false
+                    settings.allowContentAccess = false
                     settings.javaScriptCanOpenWindowsAutomatically = true
                     settings.mediaPlaybackRequiresUserGesture = false
                     settings.setGeolocationEnabled(true)
@@ -1164,14 +1222,21 @@ object Hub {
                         val uri = request?.url ?: return false
                         val scheme = uri.scheme?.lowercase() ?: return false
                         if (scheme !in INTERNAL_SCHEMES) {
-                            openExternal(activityCtx.applicationContext, uri)
+                            openExternal(activityCtx.applicationContext, uri,
+                                allowAnyIntent = request.hasGesture())
                             return true
                         }
                         return false
                     }
 
+                    override fun onPageStarted(v: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                        super.onPageStarted(v, url, favicon)
+                        updatePopupHost(url)
+                    }
+
                     override fun onPageFinished(v: WebView?, url: String?) {
                         super.onPageFinished(v, url)
+                        updatePopupHost(url ?: v?.url)
                         val title = v?.title?.takeIf { it.isNotBlank() } ?: Uri.parse(url ?: "").host ?: ""
                         if (title.isNotBlank()) popupTitle.text = title
                     }
@@ -1332,8 +1397,14 @@ object Hub {
         mainHandler.post { Toast.makeText(app, text, Toast.LENGTH_LONG).show() }
     }
 
-    private fun openExternal(app: Context, uri: Uri): Boolean {
+    private val EXTERNAL_SCHEME_ALLOWLIST = setOf("rawbt", "tel", "sms", "smsto", "mailto", "market", "geo")
+
+    private fun openExternal(app: Context, uri: Uri, allowAnyIntent: Boolean = false): Boolean {
         val scheme = uri.scheme?.lowercase() ?: return false
+        if (!allowAnyIntent && scheme != "intent" && scheme !in EXTERNAL_SCHEME_ALLOWLIST) {
+            toast(app, "Tautan aplikasi ini diblokir demi keamanan ($scheme).")
+            return false
+        }
         var intent: Intent? = null
         try {
             val built = if (scheme == "intent") {
@@ -1348,6 +1419,9 @@ object Hub {
                     addCategory(Intent.CATEGORY_BROWSABLE)
                     if (data?.scheme == "rawbt" && `package`.isNullOrEmpty()) {
                         setPackage("ru.a402d.rawbtprinter")
+                    }
+                    if (!allowAnyIntent && `package` != "ru.a402d.rawbtprinter") {
+                        throw SecurityException("intent package tidak diizinkan")
                     }
                 }
             } else {
@@ -1378,7 +1452,7 @@ object Hub {
                 } else null
             } catch (_: Exception) { null }
             if (!fallback.isNullOrEmpty()) {
-                return openExternal(app, Uri.parse(fallback))
+                return openExternal(app, Uri.parse(fallback), allowAnyIntent)
             }
             toast(app, "Tidak ada aplikasi di HP untuk membuka tautan ini ($scheme).")
         } catch (e: Exception) {
@@ -1419,6 +1493,25 @@ object Hub {
                             Uri.decode(url.substring(comma + 1)).toByteArray()
                         }
                         saveBytes(app, "download", mime, bytes)
+                    }
+                    "blob" -> {
+                        // Blob dibuat di frame artifact; coba ambil dari frame
+                        // utama lalu simpan lewat jalur saveFile yang sama.
+                        val fileName = safeFileName(
+                            URLUtil.guessFileName(url, contentDisposition, mimetype)
+                        )
+                        val js = "(function(){fetch(" + JSONObject.quote(url) +
+                            ").then(function(r){return r.blob();}).then(function(b){" +
+                            "return b.arrayBuffer().then(function(buf){" +
+                            "var bytes=new Uint8Array(buf),out='',chunk=0x8000;" +
+                            "for(var i=0;i<bytes.length;i+=chunk){" +
+                            "out+=String.fromCharCode.apply(null,bytes.subarray(i,i+chunk));}" +
+                            "MuseToolsNative.postMessage(JSON.stringify({t:'saveFile',g:true," +
+                            "name:" + JSONObject.quote(fileName) + ",mime:b.type||'application/octet-stream'," +
+                            "data:btoa(out)}));});}).catch(function(){" +
+                            "MuseToolsNative.postMessage(JSON.stringify({t:'toast',g:true," +
+                            "text:'Gagal mengambil file label untuk disimpan.'}));});})();"
+                        mainHandler.post { webView.evaluateJavascript(js, null) }
                     }
                     else -> openExternal(app, uri)
                 }
@@ -1479,17 +1572,84 @@ object Hub {
         }
     }
 
+    @Volatile private var lastUserGestureAt: Long = 0L
+
+    fun noteUserGesture() {
+        lastUserGestureAt = System.currentTimeMillis()
+    }
+
+    /**
+     * Jalur cadangan bridge: JavascriptInterface terdeliver ke semua frame,
+     * termasuk iframe artifact sandbox blob: berorigin opaque yang mungkin
+     * tidak menerima WebMessageListener/document-start script. Karena situs
+     * mana pun bisa memanggilnya, handleToolsMessage memperlakukannya
+     * sebagai origin tak tepercaya (allowlist + rate-limit + mime/ukuran)
+     * dan gesture diverifikasi dari sentuhan asli di WebView, bukan flag JS.
+     */
+    class ToolsNativeBridge(private val app: Context, private val webView: WebView) {
+        @android.webkit.JavascriptInterface
+        fun postMessage(data: String?) {
+            // Origin tidak diketahui dari jalur ini: perlakukan opaque.
+            handleToolsMessage(app, webView, data, Uri.EMPTY)
+        }
+    }
+
+    // Rate-limit aksi bridge per origin+aksi (jendela 60 detik).
+    private val toolsRate = ConcurrentHashMap<String, ArrayDeque<Long>>()
+
+    private fun toolsRateOk(key: String, maxPerMinute: Int): Boolean {
+        val now = System.currentTimeMillis()
+        val q = toolsRate.getOrPut(key) { ArrayDeque() }
+        synchronized(q) {
+            while (q.isNotEmpty() && now - q.first() > 60_000L) q.removeFirst()
+            if (q.size >= maxPerMinute) return false
+            q.addLast(now)
+            return true
+        }
+    }
+
+    private fun isTrustedToolsOrigin(origin: Uri): Boolean {
+        val host = origin.host?.lowercase() ?: return false
+        return origin.scheme == "https" && (host == "muse.ai" || host.endsWith(".muse.ai"))
+    }
+
     private fun handleToolsMessage(app: Context, webView: WebView, data: String?, sourceOrigin: Uri) {
         if (data.isNullOrEmpty() || data.length > 40_000_000) return
-        if (sourceOrigin.scheme != "https" && sourceOrigin.host != "muse.ai") return
+        // Origin tepercaya: muse.ai + subdomain. Artifact/space Muse jalan
+        // di iframe sandbox blob: dengan origin opaque ("null"/kosong), jadi
+        // CETAK (RawBT) + SIMPAN dari artifact tidak bisa dibedakan dari
+        // iframe sandbox situs lain hanya dari origin. Karena itu aksi untuk
+        // origin tak tepercaya dibatasi keras: wajib gesture user asli,
+        // openExternal hanya scheme/package allowlist (RawBT dll), saveFile
+        // hanya mime dokumen/gambar dengan cap lebih kecil, semua rate-limit.
+        // share/print hanya origin tepercaya.
+        val trusted = isTrustedToolsOrigin(sourceOrigin)
+        val originKey = if (trusted) "muse" else (sourceOrigin.host ?: "opaque")
         try {
             val o = JSONObject(data)
-            when (o.optString("t")) {
+            val action = o.optString("t")
+            val gesture = o.optBoolean("g", false) &&
+                System.currentTimeMillis() - lastUserGestureAt < 20_000L
+            when (action) {
                 "openExternal" -> {
+                    if (!gesture) {
+                        if (toolsRateOk("$originKey|blocked", 3)) {
+                            toast(app, "Aksi membuka aplikasi diblokir (tanpa sentuhan user).")
+                        }
+                        return
+                    }
+                    if (!toolsRateOk("$originKey|openExternal", 10)) return
                     val url = o.optString("url")
-                    if (url.isNotEmpty()) openExternal(app, Uri.parse(url))
+                    if (url.isNotEmpty()) {
+                        if (url.contains("rawbt", ignoreCase = true)) {
+                            toast(app, "Mengirim label ke RawBT\u2026")
+                        }
+                        openExternal(app, Uri.parse(url), allowAnyIntent = trusted)
+                    }
                 }
                 "shareText" -> {
+                    if (!trusted || !gesture) return
+                    if (!toolsRateOk("$originKey|shareText", 6)) return
                     val text = listOf(o.optString("text"), o.optString("url"))
                         .filter { it.isNotEmpty() }.joinToString("\n")
                     val intent = Intent(Intent.ACTION_SEND).apply {
@@ -1501,30 +1661,53 @@ object Hub {
                     app.startActivity(Intent.createChooser(intent, "Bagikan").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 }
                 "shareFile", "saveFile" -> {
-                    val bytes = Base64.decode(o.optString("data"), Base64.DEFAULT)
-                    if (bytes.size > 25_000_000) {
-                        toast(app, "File terlalu besar (maksimal 25 MB).")
+                    if (!gesture) {
+                        if (toolsRateOk("$originKey|blocked", 3)) {
+                            toast(app, "Aksi simpan/bagikan diblokir (tanpa sentuhan user).")
+                        }
                         return
                     }
-                    if (o.optString("t") == "shareFile") {
+                    if (action == "shareFile" && !trusted) return
+                    if (!toolsRateOk("$originKey|$action", 6)) return
+                    val mime = o.optString("mime").lowercase()
+                    if (!trusted && !(mime.startsWith("image/") || mime == "application/pdf" ||
+                            mime == "text/plain")
+                    ) return
+                    val bytes = Base64.decode(o.optString("data"), Base64.DEFAULT)
+                    val cap = if (trusted) 25_000_000 else 10_000_000
+                    if (bytes.size > cap) {
+                        toast(app, "File terlalu besar (maksimal ${cap / 1_000_000} MB).")
+                        return
+                    }
+                    if (action == "shareFile") {
                         shareBytes(app, o.optString("name", "file"), o.optString("mime"), bytes,
                             o.optString("title"), o.optString("text"))
                     } else {
                         saveBytes(app, o.optString("name", "download"), o.optString("mime"), bytes)
                     }
                 }
-                "print" -> mainHandler.post {
-                    try {
-                        val pm = app.getSystemService(Context.PRINT_SERVICE) as PrintManager
-                        pm.print("MuseHub", webView.createPrintDocumentAdapter("MuseHub"), null)
-                    } catch (e: Exception) {
-                        toast(app, "Gagal membuka menu cetak: ${e.message ?: ""}")
+                "print" -> {
+                    if (!trusted || !gesture) return
+                    if (!toolsRateOk("$originKey|print", 4)) return
+                    mainHandler.post {
+                        try {
+                            val pm = app.getSystemService(Context.PRINT_SERVICE) as PrintManager
+                            pm.print("MuseHub", webView.createPrintDocumentAdapter("MuseHub"), null)
+                        } catch (e: Exception) {
+                            toast(app, "Gagal membuka menu cetak: ${e.message ?: ""}")
+                        }
                     }
                 }
-                "toast" -> toast(app, o.optString("text"))
+                "toast" -> {
+                    if (!toolsRateOk("$originKey|toast", 6)) return
+                    toast(app, o.optString("text").take(200))
+                }
             }
         } catch (e: Exception) {
-            toast(app, "Perintah tools gagal: ${e.message ?: ""}")
+            if (toolsRateOk("$originKey|error", 3)) {
+                toast(app, "Perintah tools gagal: ${e.message ?: ""}")
+            }
         }
     }
+
 }

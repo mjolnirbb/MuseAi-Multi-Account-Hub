@@ -108,14 +108,15 @@ object RemoteControl {
 
     private class PendingPair(
         val agentId: String, val name: String,
-        val signPub: String, val encPub: String, val atMs: Long
+        val signPub: String, val encPub: String, val atMs: Long,
+        val fingerprint: String
     )
 
     private class LockEntry(val agentId: String, val view: WeakReference<WebView>, var lastUsedMs: Long)
 
     // Callback ke MainActivity. onSwitchAccount dipanggil di main thread.
     var onStateChanged: ((connected: Boolean, activeAgentName: String?) -> Unit)? = null
-    var onPairRequest: ((agentId: String, name: String) -> Unit)? = null
+    var onPairRequest: ((agentId: String, name: String, fingerprint: String) -> Unit)? = null
     var onSwitchAccount: ((accountId: Int) -> Boolean)? = null
     var currentAccountProvider: (() -> Int)? = null
 
@@ -143,6 +144,9 @@ object RemoteControl {
     private val agents = ConcurrentHashMap<String, AgentRecord>()
     private val sessionKeys = ConcurrentHashMap<String, ByteArray>()
     private val pendingPairs = LinkedHashMap<String, PendingPair>()
+    // Cooldown setelah user menolak pairing: agent yang sama tidak bisa
+    // memicu popup lagi selama 5 menit (anti spam / spoof nama).
+    private val pairCooldownUntil = ConcurrentHashMap<String, Long>()
     private val locks = ConcurrentHashMap<String, LockEntry>()
     private val pendingRevokes = LinkedHashMap<String, Boolean>()
 
@@ -197,7 +201,7 @@ object RemoteControl {
             pendingPairs.entries.removeAll { now - it.value.atMs > 10 * 60_000L }
             ready = pendingPairs.values.toList()
         }
-        ready.forEach { cb(it.agentId, it.name) }
+        ready.forEach { cb(it.agentId, it.name, it.fingerprint) }
     }
 
     // ------------------------------------------------------------- on / off
@@ -315,12 +319,27 @@ object RemoteControl {
         prefs().edit().putString("remote_pending_revokes", arr.toString()).commit()
     }
 
+    /** Sidik jari pendek dari kedua public key agent, untuk dicocokkan user. */
+    private fun agentFingerprint(signPub: String, encPub: String): String {
+        return try {
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest((signPub + "|" + encPub).toByteArray(Charsets.UTF_8))
+            digest.take(8).joinToString("") { "%02x".format(it) }
+                .uppercase().chunked(4).joinToString("-")
+        } catch (e: Exception) {
+            "????-????-????-????"
+        }
+    }
+
     /** Keputusan user dari popup pairing. */
     fun decidePair(agentId: String, approve: Boolean, always: Boolean) {
         val pending = synchronized(pendingPairs) { pendingPairs.remove(agentId) }
         // Pending sudah tidak ada (mis. switch dimatikan saat dialog terbuka):
         // jangan kirim keputusan; agent akan meminta pairing lagi.
         if (pending == null) return
+        if (!approve) {
+            pairCooldownUntil[agentId] = System.currentTimeMillis() + 5 * 60_000L
+        }
         if (approve) {
             val old = agents[agentId]
             val keysChanged = old != null && (old.signPub != pending.signPub || old.encPub != pending.encPub)
@@ -763,6 +782,17 @@ object RemoteControl {
             return
         }
         pruneExpired()
+        val cooldown = pairCooldownUntil[agentId] ?: 0L
+        if (cooldown > System.currentTimeMillis() && agents[agentId] == null) {
+            // Baru ditolak user: jangan tampilkan popup lagi, jawab tolak
+            // supaya agent tidak menunggu.
+            sendSigned(
+                JSONObject().put("t", "pair_decision").put("agentId", agentId)
+                    .put("approve", false).put("always", false),
+                "pair_decision|$deviceIdValue|$agentId|false|false"
+            )
+            return
+        }
         val existing = agents[agentId]
         if (existing != null && existing.signPub == signPub && existing.encPub == encPub) {
             // Sudah disetujui (selalu / sekali masih berlaku) dengan kunci sama:
@@ -776,12 +806,14 @@ object RemoteControl {
             )
             return
         }
+        val fingerprint = agentFingerprint(signPub, encPub)
         synchronized(pendingPairs) {
-            pendingPairs[agentId] = PendingPair(agentId, name, signPub, encPub, System.currentTimeMillis())
+            pendingPairs[agentId] =
+                PendingPair(agentId, name, signPub, encPub, System.currentTimeMillis(), fingerprint)
         }
         val cb = onPairRequest
         if (foreground && cb != null) {
-            mainHandler.post { cb(agentId, name) }
+            mainHandler.post { cb(agentId, name, fingerprint) }
         } else {
             // Activity tidak di depan: simpan pending (ditampilkan saat
             // onResume) + notifikasi sederhana supaya user tahu.
