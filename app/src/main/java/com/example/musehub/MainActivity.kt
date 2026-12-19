@@ -345,13 +345,24 @@ class MainActivity : Activity() {
         }
         window.setDecorFitsSystemWindows(false)
         var lastL = -1; var lastT = -1; var lastR = -1; var lastB = -1
+        // Ratchet tinggi keyboard: selama IME terbuka, padding bawah hanya
+        // boleh naik (dan itu pun hanya bila naiknya berarti, >12dp, mis.
+        // panel emoji). Inset IME yang berfluktuasi kecil saat mengetik
+        // (strip saran Gboard, animasi, scroll-into-view WebView) tidak lagi
+        // me-resize WebView bolak-balik yang bikin kotak chat naik-turun.
+        var imeStable = 0
         root.setOnApplyWindowInsetsListener { v, insets ->
             val bars = insets.getInsets(
                 android.view.WindowInsets.Type.systemBars() or
                     android.view.WindowInsets.Type.displayCutout()
             )
             val ime = insets.getInsets(android.view.WindowInsets.Type.ime())
-            val bottom = maxOf(bars.bottom, ime.bottom)
+            if (ime.bottom <= 0) {
+                imeStable = 0
+            } else if (imeStable == 0 || ime.bottom > imeStable + dp(12)) {
+                imeStable = ime.bottom
+            }
+            val bottom = maxOf(bars.bottom, imeStable)
             if (bars.left != lastL || bars.top != lastT || bars.right != lastR || bottom != lastB) {
                 lastL = bars.left; lastT = bars.top; lastR = bars.right; lastB = bottom
                 v.setPadding(bars.left, bars.top, bars.right, bottom)

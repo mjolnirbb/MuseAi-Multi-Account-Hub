@@ -169,6 +169,61 @@ private val LAYOUT_FIX_JS = """
 })();
 """.trimIndent()
 
+/**
+ * Anti-jitter kotak chat muse.ai: saat teks memenuhi baris pertama dan
+ * wrap ke baris ke-2, composer auto-grow menaikkan tingginya, area chat
+ * menyusut, teks ter-wrap ulang jadi 1 baris, composer menyusut lagi —
+ * loop naik-turun di huruf terakhir baris pertama. Kunci min-height
+ * composer setara 2 baris supaya wrap 1->2 tidak mengubah tinggi sama
+ * sekali, dan matikan scroll anchoring yang ikut menggeser halaman.
+ */
+private val COMPOSER_FIX_JS = """
+(function(){
+  try {
+    if (!/(^|\.)muse\.ai$/.test(location.hostname)) return;
+    if (window.__mhComposerFix) { if (window.__mhComposerScan) window.__mhComposerScan(); return; }
+    window.__mhComposerFix = true;
+    var st = document.createElement('style');
+    st.textContent = 'html, body { overflow-anchor: none !important; }';
+    (document.head || document.documentElement).appendChild(st);
+    function stabilize(el) {
+      try {
+        var cs = getComputedStyle(el);
+        var lh = parseFloat(cs.lineHeight);
+        if (!lh || isNaN(lh)) lh = (parseFloat(cs.fontSize) || 16) * 1.4;
+        var pad = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+        var minH = Math.ceil(lh * 2 + pad);
+        var cur = parseFloat(el.style.getPropertyValue('min-height')) || 0;
+        if (Math.abs(cur - minH) > 1) el.style.setProperty('min-height', minH + 'px', 'important');
+      } catch (e) {}
+    }
+    function scan() {
+      try {
+        var els = document.querySelectorAll('textarea, [contenteditable="true"], [contenteditable=""], [role="textbox"]');
+        for (var i = 0; i < els.length; i++) {
+          var r = els[i].getBoundingClientRect();
+          if (r.width > 120 && r.height > 0 && r.height < 220) stabilize(els[i]);
+        }
+      } catch (e) {}
+    }
+    window.__mhComposerScan = scan;
+    var pending = false;
+    function schedule() {
+      if (pending) return;
+      pending = true;
+      setTimeout(function(){ pending = false; scan(); }, 250);
+    }
+    scan();
+    document.addEventListener('DOMContentLoaded', scan);
+    window.addEventListener('load', scan);
+    try {
+      new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true });
+    } catch (e) {}
+    setInterval(scan, 2000);
+  } catch (e) {}
+})();
+""".trimIndent()
+
 private val BRIDGE_JS = """
 (function(){
   if (window.__museHub) return;
@@ -745,6 +800,7 @@ object Hub {
                     pushVisibility(view, id)
                     view.evaluateJavascript(LAYOUT_FIX_JS, null)
                     view.evaluateJavascript(FOCUS_GUARD_JS, null)
+                    view.evaluateJavascript(COMPOSER_FIX_JS, null)
                 }
             }
         }
