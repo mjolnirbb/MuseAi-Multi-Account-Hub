@@ -1063,7 +1063,6 @@ object Hub {
                     }
                 }
                 attachDownloadListener(popupWeb, activityCtx.applicationContext)
-                }
 
                 dialog.show()
                 dialog.window?.let { win ->
