@@ -29,7 +29,7 @@
 //       salt = "musehub-remote-v1" (UTF-8),
 //       info = "<deviceId>|<agentId>" (UTF-8)) -> AES-256-GCM key.
 //   - AAD = "musehub-remote-v1|<deviceId>|<agentId>|<from>" (UTF-8),
-//       from = "device" or agentId. iv = 12 random bytes, base64url.
+//       from = deviceId or agentId. iv = 12 random bytes, base64url.
 //       ct = ciphertext || 16-byte GCM tag, base64url.
 //   - Plaintext JSON: {seq, ts, kind:"command"|"result"|"event", id,
 //       cmd?, args?, ok?, data?, error?}. seq is a per-sender counter
@@ -356,7 +356,11 @@ export class MuseHubAgent extends EventEmitter {
       };
 
       ws.addEventListener("error", () => {
-        if (!settled) fail(new Error(`Gagal connect ke relay ${this.relayUrl} (jaringan / URL salah?)`));
+        // Jangan gagal hanya karena event error: di beberapa jaringan/proxy
+        // event ini muncul sesaat padahal socket tetap terbuka dan pairing
+        // berlanjut di device. Kegagalan nyata selalu diikuti event close,
+        // yang ditangani di bawah.
+        if (!settled) this.onLog("Peringatan: event error WebSocket (menunggu close/challenge)…");
       });
       ws.addEventListener("close", (ev) => {
         this.handleSocketClose(ev.code, ev.reason);
@@ -523,13 +527,15 @@ export class MuseHubAgent extends EventEmitter {
 
   handleEncrypted(msg) {
     if (!this.sharedKey) return;
-    if (msg.from !== "device") return; // agents only accept frames from the device
+    // Relay menandai frame device dengan from="device", tetapi AAD yang
+    // dipakai Android adalah deviceId-nya sendiri.
+    if (msg.from !== "device") return;
     let plain;
     try {
       plain = decryptMessage(this.sharedKey, msg.iv, msg.ct, {
         deviceId: this.deviceId,
         agentId: this.agentId,
-        from: "device",
+        from: this.deviceId,
       });
     } catch {
       this.onLog("Frame dari device gagal didekripsi (diabaikan).");

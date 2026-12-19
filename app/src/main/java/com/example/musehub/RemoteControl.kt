@@ -823,7 +823,7 @@ object RemoteControl {
     private fun onEncryptedMessage(obj: JSONObject) {
         val from = obj.optString("from")
         val to = obj.optString("to")
-        if (from.isEmpty() || (to.isNotEmpty() && to != deviceIdValue)) return
+        if (from.isEmpty() || (to.isNotEmpty() && to != deviceIdValue && to != "device")) return
         val agent = agents[from] ?: run {
             Log.w(TAG, "msg dari agent tidak disetujui: $from")
             return

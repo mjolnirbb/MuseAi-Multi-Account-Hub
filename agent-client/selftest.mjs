@@ -221,14 +221,14 @@ try {
     ok: true,
     data: { url: "https://example.com", title: "Example" },
   };
-  const encRes = deviceEncrypt(deviceKey, result, deviceId, keys.agentId, "device");
+  const encRes = deviceEncrypt(deviceKey, result, deviceId, keys.agentId, deviceId);
   const decRes = decryptMessage(agentKey, encRes.iv, encRes.ct, {
     deviceId,
     agentId: keys.agentId,
-    from: "device",
+    from: deviceId,
   });
   assert.deepEqual(decRes, result);
-  ok("dekripsi result device->agent (AES-256-GCM, AAD from=device)");
+  ok("dekripsi result device->agent (AES-256-GCM, AAD from=deviceId)");
 
   // AAD mismatch and tampering must fail.
   assert.throws(() =>
@@ -244,7 +244,7 @@ try {
     decryptMessage(agentKey, encRes.iv, tampered.toString("base64url"), {
       deviceId,
       agentId: keys.agentId,
-      from: "device",
+      from: deviceId,
     }),
   );
   ok("AAD salah arah & ciphertext diubah -> dekripsi gagal");

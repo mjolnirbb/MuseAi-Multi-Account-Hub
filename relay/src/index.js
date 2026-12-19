@@ -562,9 +562,11 @@ export class Room {
     if (alreadyPending) this.closeSocket(alreadyPending, 1000, "replaced");
 
     this.send(ws, { t: "pair_pending" });
-    if (!alreadyPending) {
-      this.send(deviceWs, { t: "pair_request", agentId, name, signPub, encPub });
-    }
+    // Selalu beri tahu device, walau ada socket pending lama: socket lama bisa
+    // saja sudah mati di sisi agent tapi belum terdeteksi relay (hibernation),
+    // dan tanpa notifikasi ulang popup tidak akan pernah muncul lagi.
+    // Device men-dedupe berdasarkan agentId / auto-approve agent yang dikenal.
+    this.send(deviceWs, { t: "pair_request", agentId, name, signPub, encPub });
   }
 
   async handlePairDecision(ws, state, msg) {
@@ -729,7 +731,8 @@ export class Room {
         this.sendError(ws, "device_offline", { to });
         return;
       }
-      this.send(deviceWs, { t: "msg", from: state.agentId, to, iv, ct });
+      // Device memeriksa to === deviceId-nya; "device" hanya alias di sisi agent.
+      this.send(deviceWs, { t: "msg", from: state.agentId, to: state.room, iv, ct });
       return;
     }
 
