@@ -1,0 +1,812 @@
+#!/usr/bin/env node
+// MuseHub agent client — protocol v1.
+//
+// Connects to the MuseHub relay, pairs with the phone (approval popup on the
+// device), then sends end-to-end encrypted browser commands to the MuseHub
+// app and returns their results. Node >= 22, no external dependencies
+// (global WebSocket + node:crypto).
+//
+// Library:
+//   import { MuseHubAgent } from "./musehub-agent.mjs";
+//   const agent = new MuseHubAgent({ relayUrl, deviceId, name });
+//   await agent.connect();               // auth / pairing (popup on phone)
+//   const res = await agent.command("status");
+//   agent.close();
+//
+// CLI:
+//   node musehub-agent.mjs <cmd> [jsonArgs] [--relay URL] [--device ID]
+//        [--name NAME] [--out FILE] [--timeout SEC] [--pair-timeout SEC]
+//   Prints the JSON result to stdout; progress goes to stderr.
+//
+// Keys are generated automatically on first run and stored in
+// ~/.musehub-agent/keys.json (mode 0600). No manual tokens.
+//
+// Crypto (must match the Android side exactly):
+//   - P-256 sign keypair + P-256 enc keypair; public keys SPKI DER base64url.
+//   - Signatures ECDSA P-256 SHA-256, raw r||s (64 bytes), base64url.
+//   - agentId = base64url(sha256(signPubBytes)).slice(0, 16)
+//   - Shared key: HKDF-SHA256(ikm = ECDH shared secret (32 bytes),
+//       salt = "musehub-remote-v1" (UTF-8),
+//       info = "<deviceId>|<agentId>" (UTF-8)) -> AES-256-GCM key.
+//   - AAD = "musehub-remote-v1|<deviceId>|<agentId>|<from>" (UTF-8),
+//       from = "device" or agentId. iv = 12 random bytes, base64url.
+//       ct = ciphertext || 16-byte GCM tag, base64url.
+//   - Plaintext JSON: {seq, ts, kind:"command"|"result"|"event", id,
+//       cmd?, args?, ok?, data?, error?}. seq is a per-sender counter
+//       starting at 1 and strictly increasing; ts is epoch milliseconds.
+
+import { EventEmitter } from "node:events";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const COMMANDS = [
+  "status",
+  "list_accounts",
+  "switch_account",
+  "navigate",
+  "back",
+  "forward",
+  "reload",
+  "read_text",
+  "dom",
+  "click",
+  "type",
+  "scroll",
+  "screenshot",
+  "popup_list",
+  "popup_close",
+];
+
+const PROTOCOL_SALT = "musehub-remote-v1";
+const MAX_TS_SKEW_MS = 5 * 60 * 1000;
+const DEFAULT_PAIR_TIMEOUT_MS = 120_000;
+const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
+
+// ---------------------------------------------------------------------------
+// Encoding / key helpers (exported for tests and reuse)
+// ---------------------------------------------------------------------------
+
+export function b64url(buf) {
+  return Buffer.from(buf).toString("base64url");
+}
+
+export function unb64url(str) {
+  return Buffer.from(str, "base64url");
+}
+
+export function fingerprint(signPubB64url) {
+  return crypto
+    .createHash("sha256")
+    .update(unb64url(signPubB64url))
+    .digest("base64url")
+    .slice(0, 16);
+}
+
+function generateKeypair() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("ec", {
+    namedCurve: "P-256",
+  });
+  return {
+    publicKey: b64url(publicKey.export({ type: "spki", format: "der" })),
+    privateKey: b64url(privateKey.export({ type: "pkcs8", format: "der" })),
+  };
+}
+
+export function defaultKeyDir() {
+  return path.join(os.homedir(), ".musehub-agent");
+}
+
+// Load agent keys from <keyDir>/keys.json, creating them on first run.
+// File is written mode 0600 inside a 0700 directory.
+export function loadOrCreateKeys(keyDir = defaultKeyDir()) {
+  const file = path.join(keyDir, "keys.json");
+  if (fs.existsSync(file)) {
+    const keys = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (!keys.sign?.privateKey || !keys.sign?.publicKey || !keys.enc?.privateKey || !keys.enc?.publicKey) {
+      throw new Error(`File kunci rusak: ${file} — hapus file itu untuk membuat kunci baru (perlu pairing ulang).`);
+    }
+    keys.agentId = fingerprint(keys.sign.publicKey);
+    try {
+      fs.chmodSync(file, 0o600);
+    } catch {
+      /* best effort */
+    }
+    return keys;
+  }
+  fs.mkdirSync(keyDir, { recursive: true, mode: 0o700 });
+  const keys = {
+    version: 1,
+    sign: generateKeypair(),
+    enc: generateKeypair(),
+    createdAt: new Date().toISOString(),
+  };
+  keys.agentId = fingerprint(keys.sign.publicKey);
+  fs.writeFileSync(file, JSON.stringify(keys, null, 2) + "\n", { mode: 0o600 });
+  fs.chmodSync(file, 0o600);
+  return keys;
+}
+
+function privateKeyObject(pkcs8B64url) {
+  return crypto.createPrivateKey({
+    key: unb64url(pkcs8B64url),
+    format: "der",
+    type: "pkcs8",
+  });
+}
+
+function publicKeyObject(spkiB64url) {
+  return crypto.createPublicKey({
+    key: unb64url(spkiB64url),
+    format: "der",
+    type: "spki",
+  });
+}
+
+// Sign a UTF-8 string, return raw r||s signature base64url.
+export function signString(privatePkcs8B64url, message) {
+  const sig = crypto.sign("sha256", Buffer.from(message, "utf8"), {
+    key: privateKeyObject(privatePkcs8B64url),
+    dsaEncoding: "ieee-p1363",
+  });
+  return b64url(sig);
+}
+
+// Verify a raw r||s signature base64url over a UTF-8 string.
+export function verifyString(signPubB64url, sigB64url, message) {
+  try {
+    return crypto.verify(
+      "sha256",
+      Buffer.from(message, "utf8"),
+      { key: publicKeyObject(signPubB64url), dsaEncoding: "ieee-p1363" },
+      unb64url(sigB64url),
+    );
+  } catch {
+    return false;
+  }
+}
+
+// Derive the AES-256-GCM key shared with the device:
+// HKDF-SHA256(ECDH(encPriv, deviceEncPub), salt, info="<deviceId>|<agentId>").
+export function deriveSharedKey(encPrivatePkcs8B64url, deviceEncPubB64url, deviceId, agentId) {
+  const shared = crypto.diffieHellman({
+    privateKey: privateKeyObject(encPrivatePkcs8B64url),
+    publicKey: publicKeyObject(deviceEncPubB64url),
+  });
+  const key = crypto.hkdfSync(
+    "sha256",
+    shared,
+    Buffer.from(PROTOCOL_SALT, "utf8"),
+    Buffer.from(`${deviceId}|${agentId}`, "utf8"),
+    32,
+  );
+  return Buffer.from(key);
+}
+
+function aad(deviceId, agentId, from) {
+  return Buffer.from(`${PROTOCOL_SALT}|${deviceId}|${agentId}|${from}`, "utf8");
+}
+
+// Encrypt a plaintext object -> {iv, ct} base64url (ct = ciphertext||tag).
+export function encryptMessage(key, plaintextObj, { deviceId, agentId, from }) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  cipher.setAAD(aad(deviceId, agentId, from));
+  const body = Buffer.concat([
+    cipher.update(Buffer.from(JSON.stringify(plaintextObj), "utf8")),
+    cipher.final(),
+  ]);
+  const ct = Buffer.concat([body, cipher.getAuthTag()]);
+  return { iv: b64url(iv), ct: b64url(ct) };
+}
+
+// Decrypt {iv, ct} base64url -> plaintext object. Throws on tamper/AAD mismatch.
+export function decryptMessage(key, ivB64url, ctB64url, { deviceId, agentId, from }) {
+  const iv = unb64url(ivB64url);
+  const ct = unb64url(ctB64url);
+  if (iv.length !== 12) throw new Error("iv tidak valid (harus 12 byte)");
+  if (ct.length < 17) throw new Error("ciphertext terlalu pendek");
+  const body = ct.subarray(0, ct.length - 16);
+  const tag = ct.subarray(ct.length - 16);
+  const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+  decipher.setAAD(aad(deviceId, agentId, from));
+  decipher.setAuthTag(tag);
+  const plain = Buffer.concat([decipher.update(body), decipher.final()]);
+  return JSON.parse(plain.toString("utf8"));
+}
+
+// Validate an incoming plaintext's seq/ts. Returns an error string or null.
+// seq must strictly increase within a session; ts must be fresh (±5 min).
+export function checkSeqTs(lastSeq, msg, now = Date.now()) {
+  if (!Number.isInteger(msg.seq) || msg.seq < 1) return "seq tidak valid";
+  if (msg.seq <= lastSeq) return `seq tidak naik (${msg.seq} <= ${lastSeq})`;
+  if (typeof msg.ts !== "number" || Math.abs(now - msg.ts) > MAX_TS_SKEW_MS) {
+    return "ts basi / jam tidak sinkron";
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Config: flags > env > ~/.musehub-agent/config.json (last used)
+// ---------------------------------------------------------------------------
+
+export function loadSavedConfig(keyDir = defaultKeyDir()) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(keyDir, "config.json"), "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+export function saveConfig(keyDir, config) {
+  fs.mkdirSync(keyDir, { recursive: true, mode: 0o700 });
+  const file = path.join(keyDir, "config.json");
+  fs.writeFileSync(file, JSON.stringify(config, null, 2) + "\n", { mode: 0o600 });
+  try {
+    fs.chmodSync(file, 0o600);
+  } catch {
+    /* best effort */
+  }
+}
+
+export function resolveConfig({ relayUrl, deviceId, name, keyDir = defaultKeyDir() } = {}) {
+  const saved = loadSavedConfig(keyDir);
+  return {
+    relayUrl: relayUrl || process.env.MUSEHUB_RELAY_URL || saved.relayUrl || null,
+    deviceId: deviceId || process.env.MUSEHUB_DEVICE_ID || saved.deviceId || null,
+    name: name || process.env.MUSEHUB_AGENT_NAME || saved.name || os.hostname() || "musehub-agent",
+    keyDir,
+  };
+}
+
+// Accept https://host, wss://host, or a full .../ws URL; return the WS URL.
+export function relayWsUrl(relayUrl, deviceId) {
+  if (!relayUrl) throw new Error("Relay URL belum diset (flag --relay / env MUSEHUB_RELAY_URL).");
+  if (!deviceId) throw new Error("Device ID belum diset (flag --device / env MUSEHUB_DEVICE_ID). Ambil dari app MuseHub di HP.");
+  let url;
+  try {
+    url = new URL(relayUrl);
+  } catch {
+    throw new Error(`Relay URL tidak valid: ${relayUrl}`);
+  }
+  if (url.protocol === "https:") url.protocol = "wss:";
+  else if (url.protocol === "http:") url.protocol = "ws:";
+  else if (url.protocol !== "wss:" && url.protocol !== "ws:") {
+    throw new Error(`Relay URL harus https:// atau wss:// (dapat ${url.protocol}//)`);
+  }
+  if (!url.pathname.endsWith("/ws")) {
+    url.pathname = url.pathname.replace(/\/$/, "") + "/ws";
+  }
+  url.searchParams.set("room", deviceId);
+  return url.toString();
+}
+
+// ---------------------------------------------------------------------------
+// MuseHubAgent
+// Events: "event" (unsolicited device event plaintext),
+//         "device_status" ({online}), "close" ({code, reason})
+// ---------------------------------------------------------------------------
+
+export class MuseHubAgent extends EventEmitter {
+  constructor(options = {}) {
+    super();
+    const config = resolveConfig(options);
+    this.relayUrl = config.relayUrl;
+    this.deviceId = config.deviceId;
+    this.name = config.name;
+    this.keyDir = config.keyDir;
+    this.pairTimeoutMs = options.pairTimeoutMs ?? DEFAULT_PAIR_TIMEOUT_MS;
+    this.commandTimeoutMs = options.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
+    this.onLog = options.onLog || (() => {});
+
+    this.keys = options.keys || loadOrCreateKeys(this.keyDir);
+    this.agentId = this.keys.agentId || fingerprint(this.keys.sign.publicKey);
+
+    this.ws = null;
+    this.connected = false;
+    this.deviceOnline = null; // null = unknown yet
+    this.deviceSignPub = null;
+    this.deviceEncPub = null;
+    this.sharedKey = null;
+    // Device tracks seq persistently per agent (anti-replay), so the
+    // counter must survive client restarts: stored in keys.json.
+    this.seqOut = Number.isInteger(this.keys.seqOut) ? this.keys.seqOut : 0;
+    this.lastSeqIn = 0;
+    this.pending = new Map(); // id -> {resolve, reject, timer}
+    this.bufferedMsgs = []; // msg frames that arrived before auth finished
+  }
+
+  // Connect + authenticate. If this agent is not approved yet, the phone
+  // shows a pairing popup; connect() waits for the decision (pairTimeoutMs).
+  async connect() {
+    if (this.ws) throw new Error("Sudah connect (atau sedang connect).");
+    const url = relayWsUrl(this.relayUrl, this.deviceId);
+    saveConfig(this.keyDir, {
+      relayUrl: this.relayUrl,
+      deviceId: this.deviceId,
+      name: this.name,
+      savedAt: new Date().toISOString(),
+    });
+
+    const ws = new WebSocket(url);
+    this.ws = ws;
+
+    await new Promise((resolve, reject) => {
+      let settled = false;
+      let pairTimer = null;
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(pairTimer);
+        try {
+          ws.close();
+        } catch {
+          /* ignore */
+        }
+        if (this.ws === ws) this.ws = null;
+        reject(err);
+      };
+      const succeed = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(pairTimer);
+        resolve();
+      };
+
+      ws.addEventListener("error", () => {
+        if (!settled) fail(new Error(`Gagal connect ke relay ${this.relayUrl} (jaringan / URL salah?)`));
+      });
+      ws.addEventListener("close", (ev) => {
+        this.handleSocketClose(ev.code, ev.reason);
+        if (!settled) {
+          fail(new Error(`Koneksi relay tertutup sebelum auth selesai (code ${ev.code}${ev.reason ? `: ${ev.reason}` : ""}).`));
+        }
+      });
+      ws.addEventListener("message", (ev) => {
+        let msg;
+        try {
+          msg = JSON.parse(ev.data);
+        } catch {
+          return;
+        }
+        if (settled) {
+          this.handleFrame(msg);
+          return;
+        }
+        switch (msg.t) {
+          case "challenge": {
+            const sig = signString(
+              this.keys.sign.privateKey,
+              `auth|agent|${this.deviceId}|${this.agentId}|${msg.nonce}`,
+            );
+            ws.send(
+              JSON.stringify({
+                t: "auth",
+                role: "agent",
+                deviceId: this.deviceId,
+                agentId: this.agentId,
+                signPub: this.keys.sign.publicKey,
+                encPub: this.keys.enc.publicKey,
+                name: this.name,
+                sig,
+              }),
+            );
+            break;
+          }
+          case "pair_pending": {
+            this.onLog(
+              `Menunggu persetujuan pairing di HP (agent "${this.name}", id ${this.agentId})… ` +
+                `setujui popup di app MuseHub dalam ${Math.round(this.pairTimeoutMs / 1000)} detik.`,
+            );
+            pairTimer = setTimeout(() => {
+              fail(
+                new Error(
+                  `Pairing timeout (${Math.round(this.pairTimeoutMs / 1000)}s): popup izin di HP belum disetujui. ` +
+                    "Buka app MuseHub di HP lalu coba lagi.",
+                ),
+              );
+            }, this.pairTimeoutMs);
+            break;
+          }
+          case "pair_result": {
+            if (!msg.approved) {
+              fail(new Error("Pairing ditolak di HP."));
+              break;
+            }
+            try {
+              this.finishAuth(msg.deviceSignPub, msg.deviceEncPub, true);
+            } catch (err) {
+              fail(err);
+              break;
+            }
+            succeed();
+            break;
+          }
+          case "auth_ok": {
+            try {
+              this.finishAuth(msg.deviceSignPub, msg.deviceEncPub, msg.deviceOnline !== false);
+            } catch (err) {
+              fail(err);
+              break;
+            }
+            succeed();
+            break;
+          }
+          case "msg": {
+            // Should not normally arrive before auth_ok, but buffer just in case.
+            this.bufferedMsgs.push(msg);
+            break;
+          }
+          case "error": {
+            fail(new Error(describeRelayError(msg.error)));
+            break;
+          }
+          default:
+            break;
+        }
+      });
+    });
+
+    // Drain anything buffered during auth.
+    const buffered = this.bufferedMsgs;
+    this.bufferedMsgs = [];
+    for (const msg of buffered) this.handleFrame(msg);
+    return this;
+  }
+
+  finishAuth(deviceSignPub, deviceEncPub, deviceOnline) {
+    if (!deviceSignPub || !deviceEncPub) {
+      throw new Error("Relay tidak mengirim kunci device (deviceSignPub/deviceEncPub kosong).");
+    }
+    this.deviceSignPub = deviceSignPub;
+    this.deviceEncPub = deviceEncPub;
+    this.deviceOnline = deviceOnline;
+    this.sharedKey = deriveSharedKey(
+      this.keys.enc.privateKey,
+      deviceEncPub,
+      this.deviceId,
+      this.agentId,
+    );
+    this.connected = true;
+    this.lastSeqIn = 0;
+  }
+
+  handleSocketClose(code, reason) {
+    const wasConnected = this.connected;
+    this.connected = false;
+    this.ws = null;
+    for (const [, p] of this.pending) {
+      clearTimeout(p.timer);
+      p.reject(new Error(`Koneksi relay tertutup (code ${code}${reason ? `: ${reason}` : ""}).`));
+    }
+    this.pending.clear();
+    if (wasConnected) this.emit("close", { code, reason });
+  }
+
+  handleFrame(msg) {
+    switch (msg.t) {
+      case "msg":
+        this.handleEncrypted(msg);
+        break;
+      case "device_status": {
+        const wasOnline = this.deviceOnline;
+        this.deviceOnline = !!msg.online;
+        if (msg.online && wasOnline === false) {
+          // Device restarted/reconnected: its seq counter may restart at 1.
+          this.lastSeqIn = 0;
+        }
+        this.emit("device_status", { online: this.deviceOnline });
+        break;
+      }
+      case "error": {
+        // Routing errors carry no command id (payload is encrypted), so fail
+        // the oldest pending command: it is the one that was not delivered.
+        if (msg.error === "device_offline" || msg.error === "rate_limited" || msg.error === "not_approved") {
+          const first = this.pending.entries().next();
+          if (!first.done) {
+            const [id, p] = first.value;
+            this.pending.delete(id);
+            clearTimeout(p.timer);
+            p.reject(new Error(describeRelayError(msg.error)));
+          }
+        } else {
+          this.onLog(`Relay error: ${msg.error}`);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  handleEncrypted(msg) {
+    if (!this.sharedKey) return;
+    if (msg.from !== "device") return; // agents only accept frames from the device
+    let plain;
+    try {
+      plain = decryptMessage(this.sharedKey, msg.iv, msg.ct, {
+        deviceId: this.deviceId,
+        agentId: this.agentId,
+        from: "device",
+      });
+    } catch {
+      this.onLog("Frame dari device gagal didekripsi (diabaikan).");
+      return;
+    }
+    const seqErr = checkSeqTs(this.lastSeqIn, plain);
+    if (seqErr) {
+      this.onLog(`Frame dari device ditolak: ${seqErr} (diabaikan).`);
+      return;
+    }
+    this.lastSeqIn = plain.seq;
+
+    if (plain.kind === "result" && plain.id && this.pending.has(plain.id)) {
+      const p = this.pending.get(plain.id);
+      this.pending.delete(plain.id);
+      clearTimeout(p.timer);
+      if (plain.ok) {
+        p.resolve(plain);
+      } else {
+        const err = new Error(plain.error || "Perintah gagal di device.");
+        err.result = plain;
+        p.reject(err);
+      }
+    } else if (plain.kind === "event") {
+      this.emit("event", plain);
+    }
+    // Results with unknown ids (e.g. after timeout) are dropped.
+  }
+
+  // Send a browser command to the device. Resolves with the full result
+  // plaintext {seq, ts, kind:"result", id, ok:true, data}. Rejects with an
+  // Error (err.result holds the plaintext) when the device reports ok:false,
+  // on timeout, or when not connected / device offline.
+  async command(cmd, args = {}, options = {}) {
+    if (!COMMANDS.includes(cmd)) {
+      throw new Error(`Perintah tidak didukung: ${cmd}. Yang didukung: ${COMMANDS.join(", ")}`);
+    }
+    if (args === null || typeof args !== "object" || Array.isArray(args)) {
+      throw new Error("args harus berupa object JSON.");
+    }
+    if (!this.connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      throw new Error("Belum connect. Panggil connect() dulu.");
+    }
+    if (this.deviceOnline === false) {
+      throw new Error("Device offline. Buka app MuseHub di HP (dan pastikan HP online), lalu coba lagi.");
+    }
+
+    const id = crypto.randomBytes(8).toString("hex");
+    this.seqOut += 1;
+    this.keys.seqOut = this.seqOut;
+    try {
+      const file = path.join(this.keyDir, "keys.json");
+      fs.writeFileSync(file, JSON.stringify(this.keys, null, 2) + "\n", { mode: 0o600 });
+      fs.chmodSync(file, 0o600);
+    } catch { /* best effort: seq tetap naik selama proses ini hidup */ }
+    const plain = {
+      seq: this.seqOut,
+      ts: Date.now(),
+      kind: "command",
+      id,
+      cmd,
+      args,
+    };
+    const { iv, ct } = encryptMessage(this.sharedKey, plain, {
+      deviceId: this.deviceId,
+      agentId: this.agentId,
+      from: this.agentId,
+    });
+
+    const timeoutMs = options.timeoutMs ?? this.commandTimeoutMs;
+    const result = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`Timeout ${Math.round(timeoutMs / 1000)}s menunggu hasil perintah "${cmd}" dari HP.`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+    });
+
+    this.ws.send(JSON.stringify({ t: "msg", to: "device", iv, ct }));
+    return result;
+  }
+
+  close() {
+    if (this.ws) {
+      try {
+        this.ws.close(1000, "done");
+      } catch {
+        /* ignore */
+      }
+      this.ws = null;
+    }
+    this.connected = false;
+    for (const [, p] of this.pending) {
+      clearTimeout(p.timer);
+      p.reject(new Error("Agent ditutup."));
+    }
+    this.pending.clear();
+  }
+}
+
+function describeRelayError(error) {
+  switch (error) {
+    case "device_offline":
+      return "Device offline: app MuseHub di HP tidak terhubung ke relay. Buka app-nya lalu coba lagi.";
+    case "device_key_mismatch":
+      return "Kunci device tidak cocok dengan yang terdaftar di relay (device_key_mismatch).";
+    case "agent_id_mismatch":
+      return "agentId tidak cocok dengan fingerprint kunci (agent_id_mismatch).";
+    case "bad_signature":
+      return "Signature ditolak relay (bad_signature).";
+    case "not_approved":
+      return "Agent belum / tidak lagi disetujui device (mungkin dicabut atau pairing kedaluwarsa). Connect ulang untuk pairing lagi.";
+    case "revoked":
+      return "Akses agent dicabut dari HP (revoked).";
+    case "rate_limited":
+      return "Terlalu banyak pesan (rate_limited, maks 120/menit). Tunggu sebentar.";
+    case "frame_too_large":
+      return "Frame melebihi batas 2MB (frame_too_large).";
+    default:
+      return `Relay error: ${error}`;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+const USAGE = `Pemakaian:
+  node musehub-agent.mjs <cmd> [jsonArgs] [flags]
+
+Perintah: ${COMMANDS.join(", ")}
+
+Flags:
+  --relay URL        URL relay, mis. https://musehub-relay.<akun>.workers.dev
+                     (atau env MUSEHUB_RELAY_URL; tersimpan untuk run berikutnya)
+  --device ID        deviceId dari app MuseHub di HP
+                     (atau env MUSEHUB_DEVICE_ID; tersimpan untuk run berikutnya)
+  --name NAME        nama agent yang tampil di popup pairing HP
+                     (atau env MUSEHUB_AGENT_NAME)
+  --out FILE         untuk screenshot: simpan gambar ke FILE
+  --timeout SEC      timeout hasil perintah (default 30)
+  --pair-timeout SEC timeout menunggu persetujuan pairing di HP (default 120)
+
+Contoh:
+  node musehub-agent.mjs status
+  node musehub-agent.mjs navigate '{"url":"https://example.com"}'
+  node musehub-agent.mjs read_text
+  node musehub-agent.mjs screenshot --out /tmp/shot.png
+
+Hasil JSON dicetak ke stdout; progres/pairing ke stderr.`;
+
+function parseCli(argv) {
+  const positional = [];
+  const flags = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--help" || a === "-h") flags.help = true;
+    else if (a.startsWith("--")) {
+      const key = a.slice(2);
+      const value = argv[i + 1];
+      if (value === undefined || value.startsWith("--")) {
+        throw new Error(`Flag --${key} butuh nilai.`);
+      }
+      flags[key] = value;
+      i++;
+    } else {
+      positional.push(a);
+    }
+  }
+  return { positional, flags };
+}
+
+// Pull a base64 image out of a screenshot result, tolerating the plausible
+// field names. Preferred device format: data = {format:"png", base64:"..."}.
+function extractScreenshot(data) {
+  if (!data || typeof data !== "object") return null;
+  const candidates = [
+    ["base64", data.format],
+    ["imageBase64", data.format],
+    ["pngBase64", "png"],
+    ["jpegBase64", "jpeg"],
+    ["jpgBase64", "jpeg"],
+  ];
+  for (const [field, format] of candidates) {
+    if (typeof data[field] === "string" && data[field].length > 0) {
+      return { base64: data[field], format: format || "png" };
+    }
+  }
+  for (const field of ["dataUrl", "image", "screenshot"]) {
+    const v = data[field];
+    if (typeof v === "string" && v.startsWith("data:")) {
+      const m = v.match(/^data:image\/([a-z0-9.+-]+);base64,(.*)$/i);
+      if (m) return { base64: m[2], format: m[1] === "jpg" ? "jpeg" : m[1] };
+    }
+  }
+  return null;
+}
+
+async function cliMain(argv) {
+  const { positional, flags } = parseCli(argv);
+  if (flags.help || positional.length === 0) {
+    console.error(USAGE);
+    return flags.help ? 0 : 2;
+  }
+  const [cmd, jsonArgs] = positional;
+  if (!COMMANDS.includes(cmd)) {
+    console.error(`Perintah tidak didukung: ${cmd}\n\n${USAGE}`);
+    return 2;
+  }
+  let args = {};
+  if (jsonArgs !== undefined) {
+    try {
+      args = JSON.parse(jsonArgs);
+    } catch {
+      console.error(`jsonArgs bukan JSON valid: ${jsonArgs}`);
+      return 2;
+    }
+  }
+
+  const agent = new MuseHubAgent({
+    relayUrl: flags.relay,
+    deviceId: flags.device,
+    name: flags.name,
+    pairTimeoutMs: flags["pair-timeout"] ? Number(flags["pair-timeout"]) * 1000 : undefined,
+    commandTimeoutMs: flags.timeout ? Number(flags.timeout) * 1000 : undefined,
+    onLog: (m) => console.error(m),
+  });
+  agent.on("device_status", ({ online }) =>
+    console.error(`Device ${online ? "online" : "offline"}.`),
+  );
+
+  try {
+    await agent.connect();
+    const result = await agent.command(cmd, args);
+
+    if (cmd === "screenshot" && flags.out) {
+      const shot = extractScreenshot(result.data);
+      if (!shot) {
+        console.error("Hasil screenshot tidak berisi gambar base64; JSON mentah dicetak apa adanya.");
+        console.log(JSON.stringify(result, null, 2));
+        return 1;
+      }
+      const bytes = Buffer.from(shot.base64, "base64");
+      fs.writeFileSync(flags.out, bytes);
+      const { base64, imageBase64, pngBase64, jpegBase64, jpgBase64, dataUrl, ...restData } =
+        result.data;
+      console.log(
+        JSON.stringify(
+          { ...result, data: { ...restData, format: shot.format, savedTo: flags.out, bytes: bytes.length } },
+          null,
+          2,
+        ),
+      );
+      return 0;
+    }
+
+    console.log(JSON.stringify(result, null, 2));
+    return 0;
+  } catch (err) {
+    if (err.result) {
+      console.log(JSON.stringify(err.result, null, 2));
+    }
+    console.error(`Error: ${err.message}`);
+    return 1;
+  } finally {
+    agent.close();
+  }
+}
+
+const isMain =
+  process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1]);
+if (isMain) {
+  cliMain(process.argv.slice(2)).then(
+    (code) => process.exit(code),
+    (err) => {
+      console.error(`Error: ${err.message}`);
+      process.exit(1);
+    },
+  );
+}

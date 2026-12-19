@@ -1,0 +1,1 @@
+{"description":"MuseHub remote-control relay: Cloudflare Worker + Durable Object routing end-to-end encrypted frames between device and agent.","devDependencies":{"wrangler":"^4.0.0"},"name":"musehub-relay","private":true,"scripts":{"deploy":"wrangler deploy","dev":"wrangler dev","tail":"wrangler tail"},"type":"module","version":"1.0.0"}

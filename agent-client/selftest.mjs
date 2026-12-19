@@ -1,0 +1,290 @@
+#!/usr/bin/env node
+// Self-test for the MuseHub agent client crypto/protocol helpers.
+//
+// Simulates the device (phone) side in plain Node with an independent
+// implementation (raw node:crypto, not the library helpers) so format
+// mistakes — signature encoding, HKDF salt/info, AAD, tag placement —
+// are caught. No relay needed.
+//
+//   node selftest.mjs
+
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import {
+  MuseHubAgent,
+  checkSeqTs,
+  decryptMessage,
+  deriveSharedKey,
+  encryptMessage,
+  fingerprint,
+  loadOrCreateKeys,
+  relayWsUrl,
+  signString,
+  verifyString,
+} from "./musehub-agent.mjs";
+
+let passed = 0;
+function ok(name) {
+  passed++;
+  console.log(`  ok - ${name}`);
+}
+
+// --- independent device-side primitives (as the Android app would do) ------
+
+function deviceKeypair() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("ec", {
+    namedCurve: "P-256",
+  });
+  return {
+    pub: publicKey.export({ type: "spki", format: "der" }).toString("base64url"),
+    privObj: privateKey,
+    pubObj: publicKey,
+  };
+}
+
+function deviceSign(privObj, message) {
+  return crypto
+    .sign("sha256", Buffer.from(message, "utf8"), {
+      key: privObj,
+      dsaEncoding: "ieee-p1363",
+    })
+    .toString("base64url");
+}
+
+function deviceVerify(pubB64url, sigB64url, message) {
+  return crypto.verify(
+    "sha256",
+    Buffer.from(message, "utf8"),
+    {
+      key: crypto.createPublicKey({
+        key: Buffer.from(pubB64url, "base64url"),
+        format: "der",
+        type: "spki",
+      }),
+      dsaEncoding: "ieee-p1363",
+    },
+    Buffer.from(sigB64url, "base64url"),
+  );
+}
+
+function deviceDeriveKey(deviceEncPrivObj, agentEncPubB64url, deviceId, agentId) {
+  const shared = crypto.diffieHellman({
+    privateKey: deviceEncPrivObj,
+    publicKey: crypto.createPublicKey({
+      key: Buffer.from(agentEncPubB64url, "base64url"),
+      format: "der",
+      type: "spki",
+    }),
+  });
+  assert.equal(shared.length, 32, "ECDH shared secret harus 32 byte");
+  return Buffer.from(
+    crypto.hkdfSync(
+      "sha256",
+      shared,
+      Buffer.from("musehub-remote-v1", "utf8"),
+      Buffer.from(`${deviceId}|${agentId}`, "utf8"),
+      32,
+    ),
+  );
+}
+
+function deviceDecrypt(key, ivB64url, ctB64url, deviceId, agentId, from) {
+  const iv = Buffer.from(ivB64url, "base64url");
+  const ct = Buffer.from(ctB64url, "base64url");
+  const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+  decipher.setAAD(Buffer.from(`musehub-remote-v1|${deviceId}|${agentId}|${from}`, "utf8"));
+  decipher.setAuthTag(ct.subarray(ct.length - 16));
+  const plain = Buffer.concat([
+    decipher.update(ct.subarray(0, ct.length - 16)),
+    decipher.final(),
+  ]);
+  return JSON.parse(plain.toString("utf8"));
+}
+
+function deviceEncrypt(key, obj, deviceId, agentId, from) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  cipher.setAAD(Buffer.from(`musehub-remote-v1|${deviceId}|${agentId}|${from}`, "utf8"));
+  const body = Buffer.concat([
+    cipher.update(Buffer.from(JSON.stringify(obj), "utf8")),
+    cipher.final(),
+  ]);
+  return {
+    iv: iv.toString("base64url"),
+    ct: Buffer.concat([body, cipher.getAuthTag()]).toString("base64url"),
+  };
+}
+
+// --- test -------------------------------------------------------------------
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "musehub-agent-test-"));
+try {
+  const deviceId = crypto.randomBytes(16).toString("hex"); // 32 hex
+  const deviceSignKeys = deviceKeypair();
+  const deviceEncKeys = deviceKeypair();
+
+  // Keys: auto-created, persisted, mode 0600, stable across loads.
+  const keys = loadOrCreateKeys(tmp);
+  const mode = fs.statSync(path.join(tmp, "keys.json")).mode & 0o777;
+  assert.equal(mode, 0o600, `keys.json mode harus 0600, dapat ${mode.toString(8)}`);
+  const keys2 = loadOrCreateKeys(tmp);
+  assert.equal(keys2.agentId, keys.agentId);
+  assert.equal(keys2.sign.publicKey, keys.sign.publicKey);
+  ok("kunci agent dibuat otomatis, persisten, mode 0600");
+
+  // agentId fingerprint, computed independently.
+  const expectedId = crypto
+    .createHash("sha256")
+    .update(Buffer.from(keys.sign.publicKey, "base64url"))
+    .digest("base64url")
+    .slice(0, 16);
+  assert.equal(keys.agentId, expectedId);
+  assert.equal(fingerprint(keys.sign.publicKey), expectedId);
+  assert.equal(keys.agentId.length, 16);
+  ok("agentId = 16 char pertama base64url(sha256(signPub))");
+
+  // Public keys are SPKI DER (91 bytes for P-256).
+  assert.equal(Buffer.from(keys.sign.publicKey, "base64url").length, 91);
+  assert.equal(Buffer.from(keys.enc.publicKey, "base64url").length, 91);
+  ok("public key SPKI DER P-256 (91 byte)");
+
+  // Agent auth signature verified by independent device code.
+  const nonce = crypto.randomBytes(32).toString("base64url");
+  const authMsg = `auth|agent|${deviceId}|${keys.agentId}|${nonce}`;
+  const agentSig = signString(keys.sign.privateKey, authMsg);
+  assert.equal(Buffer.from(agentSig, "base64url").length, 64, "sig raw r||s 64 byte");
+  assert.equal(deviceVerify(keys.sign.publicKey, agentSig, authMsg), true);
+  assert.equal(deviceVerify(keys.sign.publicKey, agentSig, authMsg + "x"), false);
+  ok("signature auth agent (raw r||s) terverifikasi sisi device");
+
+  // Device signatures (auth / pair_decision / revoke) verified by library.
+  const devAuthSig = deviceSign(deviceSignKeys.privObj, `auth|device|${deviceId}||${nonce}`);
+  assert.equal(
+    verifyString(deviceSignKeys.pub, devAuthSig, `auth|device|${deviceId}||${nonce}`),
+    true,
+  );
+  const pairSig = deviceSign(
+    deviceSignKeys.privObj,
+    `pair_decision|${deviceId}|${keys.agentId}|true|false`,
+  );
+  assert.equal(
+    verifyString(deviceSignKeys.pub, pairSig, `pair_decision|${deviceId}|${keys.agentId}|true|false`),
+    true,
+  );
+  assert.equal(
+    verifyString(deviceSignKeys.pub, pairSig, `pair_decision|${deviceId}|${keys.agentId}|true|true`),
+    false,
+  );
+  const revokeSig = deviceSign(deviceSignKeys.privObj, `revoke_agent|${deviceId}|${keys.agentId}`);
+  assert.equal(
+    verifyString(deviceSignKeys.pub, revokeSig, `revoke_agent|${deviceId}|${keys.agentId}`),
+    true,
+  );
+  ok("signature device (auth/pair_decision/revoke) terverifikasi library");
+
+  // ECDH + HKDF: both sides derive the identical AES key.
+  const agentKey = deriveSharedKey(keys.enc.privateKey, deviceEncKeys.pub, deviceId, keys.agentId);
+  const deviceKey = deviceDeriveKey(deviceEncKeys.privObj, keys.enc.publicKey, deviceId, keys.agentId);
+  assert.equal(agentKey.length, 32);
+  assert.deepEqual(agentKey, deviceKey);
+  ok("ECDH + HKDF-SHA256 menghasilkan kunci AES-256 yang sama di kedua sisi");
+
+  // Agent -> device command encryption.
+  const command = {
+    seq: 1,
+    ts: Date.now(),
+    kind: "command",
+    id: "abc123",
+    cmd: "navigate",
+    args: { url: "https://example.com" },
+  };
+  const encCmd = encryptMessage(agentKey, command, {
+    deviceId,
+    agentId: keys.agentId,
+    from: keys.agentId,
+  });
+  assert.equal(Buffer.from(encCmd.iv, "base64url").length, 12);
+  const decCmd = deviceDecrypt(deviceKey, encCmd.iv, encCmd.ct, deviceId, keys.agentId, keys.agentId);
+  assert.deepEqual(decCmd, command);
+  ok("enkripsi command agent->device (AES-256-GCM, AAD from=agentId)");
+
+  // Device -> agent result encryption.
+  const result = {
+    seq: 1,
+    ts: Date.now(),
+    kind: "result",
+    id: "abc123",
+    ok: true,
+    data: { url: "https://example.com", title: "Example" },
+  };
+  const encRes = deviceEncrypt(deviceKey, result, deviceId, keys.agentId, "device");
+  const decRes = decryptMessage(agentKey, encRes.iv, encRes.ct, {
+    deviceId,
+    agentId: keys.agentId,
+    from: "device",
+  });
+  assert.deepEqual(decRes, result);
+  ok("dekripsi result device->agent (AES-256-GCM, AAD from=device)");
+
+  // AAD mismatch and tampering must fail.
+  assert.throws(() =>
+    decryptMessage(agentKey, encRes.iv, encRes.ct, {
+      deviceId,
+      agentId: keys.agentId,
+      from: keys.agentId, // wrong direction
+    }),
+  );
+  const tampered = Buffer.from(encRes.ct, "base64url");
+  tampered[0] ^= 0xff;
+  assert.throws(() =>
+    decryptMessage(agentKey, encRes.iv, tampered.toString("base64url"), {
+      deviceId,
+      agentId: keys.agentId,
+      from: "device",
+    }),
+  );
+  ok("AAD salah arah & ciphertext diubah -> dekripsi gagal");
+
+  // seq/ts verification.
+  const now = Date.now();
+  assert.equal(checkSeqTs(0, { seq: 1, ts: now }, now), null);
+  assert.match(checkSeqTs(5, { seq: 5, ts: now }, now), /seq/);
+  assert.match(checkSeqTs(5, { seq: 3, ts: now }, now), /seq/);
+  assert.match(checkSeqTs(0, { seq: 1, ts: now - 10 * 60 * 1000 }, now), /ts/);
+  ok("verifikasi seq naik & ts segar");
+
+  // Relay URL normalization.
+  assert.equal(
+    relayWsUrl("https://musehub-relay.example.workers.dev", deviceId),
+    `wss://musehub-relay.example.workers.dev/ws?room=${deviceId}`,
+  );
+  assert.equal(
+    relayWsUrl("wss://relay.example.com/ws", deviceId),
+    `wss://relay.example.com/ws?room=${deviceId}`,
+  );
+  assert.throws(() => relayWsUrl(null, deviceId), /Relay URL/);
+  assert.throws(() => relayWsUrl("https://x.example", null), /Device ID/);
+  ok("normalisasi URL relay https->wss + /ws?room=");
+
+  // Command validation + not-connected errors (no relay involved).
+  const agent = new MuseHubAgent({
+    relayUrl: "https://relay.example.invalid",
+    deviceId,
+    name: "selftest",
+    keyDir: tmp,
+  });
+  assert.equal(agent.agentId, keys.agentId);
+  await assert.rejects(() => agent.command("eval", {}), /tidak didukung/);
+  await assert.rejects(() => agent.command("rm_rf", {}), /tidak didukung/);
+  await assert.rejects(() => agent.command("status"), /Belum connect/);
+  agent.close();
+  ok("validasi nama perintah & error belum-connect");
+
+  console.log(`\nSELFTEST LULUS (${passed} grup pemeriksaan)`);
+} finally {
+  fs.rmSync(tmp, { recursive: true, force: true });
+}

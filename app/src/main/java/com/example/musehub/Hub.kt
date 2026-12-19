@@ -489,6 +489,8 @@ object Hub {
     private val chatViews = mutableMapOf<Int, WebView>()
     private val wrappers = mutableMapOf<Int, MutableContextWrapper>()
     private val activePopups = mutableMapOf<Int, MutableList<Dialog>>()
+    // WebView popup per akun, urutan sama dengan activePopups (untuk remote-control).
+    private val popupViews = mutableMapOf<Int, MutableList<WebView>>()
     private var activeCustomView: View? = null
     private var activeCustomViewCallback: WebChromeClient.CustomViewCallback? = null
     private var activeCustomViewDecor: FrameLayout? = null
@@ -661,6 +663,20 @@ object Hub {
 
     fun chatView(id: Int): WebView? = chatViews[id]
 
+    /** Salinan daftar WebView popup akun ini (index 0 = paling lama). */
+    fun popupWebViews(id: Int): List<WebView> = popupViews[id]?.toList() ?: emptyList()
+
+    /** Tutup popup ke-[index] akun ini. False bila index tidak ada. */
+    fun closePopup(id: Int, index: Int): Boolean {
+        val dialog = activePopups[id]?.getOrNull(index) ?: return false
+        return try {
+            if (dialog.isShowing) dialog.dismiss()
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     fun ids(): List<Int> = chatViews.keys.toList()
 
     private fun configureWebViewSettings(w: WebView, id: Int) {
@@ -809,8 +825,10 @@ object Hub {
 
     private fun dismissPopupsFor(id: Int? = null) {
         val list = if (id != null) {
+            popupViews.remove(id)
             activePopups.remove(id) ?: emptyList()
         } else {
+            popupViews.clear()
             activePopups.values.flatten().also { activePopups.clear() }
         }
         list.forEach { dlg ->
@@ -973,6 +991,7 @@ object Hub {
                 closeBtn.setOnClickListener { dialog.dismiss() }
 
                 activePopups.getOrPut(id) { mutableListOf() }.add(dialog)
+                popupViews.getOrPut(id) { mutableListOf() }.add(popupWeb)
 
                 dialog.setOnKeyListener { _, keyCode, event ->
                     if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
@@ -992,6 +1011,7 @@ object Hub {
 
                 dialog.setOnDismissListener {
                     activePopups[id]?.remove(dialog)
+                    popupViews[id]?.remove(popupWeb)
                     detachCustomView()
                     popupWeb.onPause()
                     popupWeb.stopLoading()

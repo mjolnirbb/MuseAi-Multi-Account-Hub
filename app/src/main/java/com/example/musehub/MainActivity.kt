@@ -4,6 +4,9 @@ import android.Manifest
 import android.app.Activity
 import android.app.ActivityManager
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
@@ -27,11 +30,13 @@ import android.webkit.GeolocationPermissions
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
@@ -61,6 +66,11 @@ class MainActivity : Activity() {
     private lateinit var strip: LinearLayout
     private lateinit var stripScroll: HorizontalScrollView
     private lateinit var allSwitch: Switch
+    private lateinit var remoteSwitch: Switch
+    private lateinit var remoteDot: View
+    private lateinit var remoteLabel: TextView
+    private var remoteSwitchGuard = false
+    private val pairDialogsShowing = mutableSetOf<String>()
     private lateinit var progress: ProgressBar
 
     private val prefs by lazy { getSharedPreferences("hub", MODE_PRIVATE) }
@@ -83,6 +93,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         styleSystemBars()
         Hub.load(this)
+        RemoteControl.init(this)
         if (Hub.accounts.isEmpty()) Hub.createAccount(this, "Akun 1")
         allActive = prefs.getBoolean("all", false)
         bgEnabled = prefs.getBoolean("bg", false)
@@ -115,7 +126,44 @@ class MainActivity : Activity() {
         }
         switchHolder.addView(allSwitch, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
 
+        // Switch kecil "Kendali Browser" + titik status. Tekan lama = pengaturan.
+        remoteDot = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(textSub)
+            }
+        }
+        remoteSwitch = Switch(this).apply {
+            isChecked = RemoteControl.isEnabled()
+            scaleX = 0.7f
+            scaleY = 0.7f
+            contentDescription = "Kendali Browser"
+        }
+        remoteLabel = TextView(this).apply {
+            text = "Kendali"
+            textSize = 8f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER
+            setTextColor(textSub)
+        }
+        val remoteTopRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            addView(remoteDot, LinearLayout.LayoutParams(dp(8), dp(8)))
+            addView(remoteSwitch, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        }
+        val remoteHolder = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            addView(remoteTopRow, LinearLayout.LayoutParams(WRAP_CONTENT, dp(28)))
+            addView(remoteLabel, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            setOnLongClickListener { showRemoteSettings(); true }
+        }
+        remoteSwitch.setOnLongClickListener { showRemoteSettings(); true }
+
         header.addView(stripScroll, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        header.addView(remoteHolder, LinearLayout.LayoutParams(dp(58), WRAP_CONTENT))
         header.addView(switchHolder, LinearLayout.LayoutParams(dp(48), dp(36)))
 
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -136,6 +184,16 @@ class MainActivity : Activity() {
         Hub.onFileChooser = { callback, params -> launchFileChooser(callback, params) }
         Hub.onPermissionRequest = { req -> handleWebPermission(req) }
         Hub.onGeolocationRequest = { origin, callback -> handleGeolocation(origin, callback) }
+
+        remoteSwitch.setOnCheckedChangeListener { _, checked -> onRemoteSwitchChanged(checked) }
+        RemoteControl.onStateChanged = { connected, agentName -> updateRemoteUi(connected, agentName) }
+        RemoteControl.onPairRequest = { agentId, name -> showPairDialog(agentId, name) }
+        RemoteControl.onSwitchAccount = { accountId ->
+            open(accountId)
+            true
+        }
+        RemoteControl.currentAccountProvider = { currentId }
+        updateRemoteUi(RemoteControl.isConnected(), RemoteControl.activeAgent())
 
         if (!multi && (!prefs.getBoolean("warned_no_multi", false) || Hub.accounts.size > 1)) {
             prefs.edit().putBoolean("warned_no_multi", true).apply()
@@ -557,6 +615,168 @@ class MainActivity : Activity() {
         open(currentId)
     }
 
+    // ---------------------------------------------------- kendali browser
+
+    private fun onRemoteSwitchChanged(checked: Boolean) {
+        if (remoteSwitchGuard) return
+        if (checked && RemoteControl.relayUrl().isBlank()) {
+            toast("URL relay belum diisi (tekan lama switch)", true)
+            remoteSwitchGuard = true
+            remoteSwitch.isChecked = false
+            remoteSwitchGuard = false
+            return
+        }
+        if (checked && !RemoteControl.isValidRelayUrl(RemoteControl.relayUrl())) {
+            toast("URL relay tidak valid (tekan lama switch untuk memperbaiki)", true)
+            remoteSwitchGuard = true
+            remoteSwitch.isChecked = false
+            remoteSwitchGuard = false
+            return
+        }
+        RemoteControl.setEnabled(checked)
+        updateRemoteUi(RemoteControl.isConnected(), RemoteControl.activeAgent())
+        toast(if (checked) "Kendali browser aktif, menyambung ke relay…" else "Kendali browser mati", false)
+    }
+
+    private fun updateRemoteUi(connected: Boolean, agentName: String?) {
+        if (!::remoteDot.isInitialized) return
+        val color = when {
+            connected -> Color.parseColor("#30A46C")
+            RemoteControl.isEnabled() -> Color.parseColor("#F59E0B")
+            else -> textSub
+        }
+        (remoteDot.background as? GradientDrawable)?.setColor(color)
+        remoteLabel.text = if (connected && !agentName.isNullOrBlank()) agentName else "Kendali"
+    }
+
+    private fun showPairDialog(agentId: String, name: String) {
+        if (isFinishing || isDestroyed) return
+        if (!pairDialogsShowing.add(agentId)) return
+        var decided = false
+        fun decide(approve: Boolean, always: Boolean) {
+            if (decided) return
+            decided = true
+            RemoteControl.decidePair(agentId, approve, always)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Kendali Browser")
+            .setMessage("$name mau kendalikan browser?\n\nAgent: ${agentId.take(24)}")
+            .setNegativeButton("Tolak") { _, _ -> decide(false, false) }
+            .setNeutralButton("Izinkan sekali") { _, _ -> decide(true, false) }
+            .setPositiveButton("Selalu izinkan") { _, _ -> decide(true, true) }
+            .setOnCancelListener { decide(false, false) }
+            .setOnDismissListener { pairDialogsShowing.remove(agentId) }
+            .show()
+    }
+
+    /** Satu-satunya tempat pengaturan kendali: tekan lama switch. */
+    private fun showRemoteSettings() {
+        val pad = dp(20)
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, dp(8), pad, dp(4))
+        }
+        fun sectionTitle(text: String) = TextView(this).apply {
+            this.text = text
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(textMain)
+            setPadding(0, dp(12), 0, dp(2))
+        }
+
+        content.addView(sectionTitle("URL relay"))
+        val urlInput = EditText(this).apply {
+            setSingleLine(true)
+            hint = "https://relay.contoh.com"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setText(RemoteControl.relayUrl())
+        }
+        content.addView(urlInput, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        content.addView(sectionTitle("Kode pairing (deviceId)"))
+        val codeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val codeText = TextView(this).apply {
+            text = RemoteControl.deviceId()
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            setTextColor(textMain)
+        }
+        val copyBtn = Button(this).apply {
+            text = "Salin"
+            setOnClickListener {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("deviceId", RemoteControl.deviceId()))
+                toast("Kode pairing disalin", false)
+            }
+        }
+        codeRow.addView(codeText, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        codeRow.addView(copyBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        content.addView(codeRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        content.addView(sectionTitle("Agent yang diizinkan"))
+        val agents = RemoteControl.approvedAgents()
+        if (agents.isEmpty()) {
+            content.addView(TextView(this).apply {
+                text = "Belum ada agent."
+                textSize = 12f
+                setTextColor(textSub)
+            })
+        }
+        var dialogRef: AlertDialog? = null
+        agents.forEach { agent ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val label = TextView(this).apply {
+                text = if (agent.always) "${agent.name} (selalu)" else "${agent.name} (sekali)"
+                textSize = 13f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setTextColor(textMain)
+            }
+            val revokeBtn = Button(this).apply {
+                text = "Cabut"
+                setOnClickListener {
+                    RemoteControl.setRelayUrl(urlInput.text.toString())
+                    RemoteControl.revokeAgent(agent.agentId)
+                    toast("Izin ${agent.name} dicabut", false)
+                    dialogRef?.dismiss()
+                    showRemoteSettings()
+                }
+            }
+            row.addView(label, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            row.addView(revokeBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+            content.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
+
+        val scroll = ScrollView(this).apply { addView(content) }
+        dialogRef = AlertDialog.Builder(this)
+            .setTitle("Kendali Browser")
+            .setView(scroll)
+            .setPositiveButton("Simpan") { _, _ ->
+                if (!RemoteControl.isValidRelayUrl(urlInput.text.toString())) {
+                    toast("URL relay tidak valid, tidak disimpan", true)
+                    return@setPositiveButton
+                }
+                RemoteControl.setRelayUrl(urlInput.text.toString())
+                if (remoteSwitch.isChecked && !RemoteControl.isEnabled()) {
+                    remoteSwitchGuard = true
+                    remoteSwitch.isChecked = false
+                    remoteSwitchGuard = false
+                }
+                updateRemoteUi(RemoteControl.isConnected(), RemoteControl.activeAgent())
+                toast("Pengaturan kendali disimpan", false)
+            }
+            .setNegativeButton("Tutup", null)
+            .create()
+        dialogRef?.show()
+    }
+
     private fun askBackgroundConsent() {
         AlertDialog.Builder(this)
             .setTitle("Jalankan di latar belakang?")
@@ -702,6 +922,7 @@ class MainActivity : Activity() {
         }
         resumedFlag = false
         Hub.visibleAccountId = -1
+        RemoteControl.setForeground(false)
         super.onPause()
     }
 
@@ -715,6 +936,9 @@ class MainActivity : Activity() {
             Hub.chatView(it)?.onResume()
         }
         AppUpdater.onHostResumed(this)
+        // Tampilkan popup pairing yang masuk saat activity tidak di depan.
+        RemoteControl.setForeground(true)
+        updateRemoteUi(RemoteControl.isConnected(), RemoteControl.activeAgent())
     }
 
     override fun onTrimMemory(level: Int) {
@@ -731,6 +955,11 @@ class MainActivity : Activity() {
         Hub.onFileChooser = null
         Hub.onPermissionRequest = null
         Hub.onGeolocationRequest = null
+        RemoteControl.setForeground(false)
+        RemoteControl.onStateChanged = null
+        RemoteControl.onPairRequest = null
+        RemoteControl.onSwitchAccount = null
+        RemoteControl.currentAccountProvider = null
         pendingGeolocation?.second?.invoke(pendingGeolocation!!.first, false, false)
         pendingGeolocation = null
         pendingWebPermission?.deny()

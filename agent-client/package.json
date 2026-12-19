@@ -1,0 +1,1 @@
+{"bin":{"musehub-agent":"./musehub-agent.mjs"},"description":"Agent client for MuseHub remote-control browser (protocol v1). Node >=22, no dependencies.","engines":{"node":">=22"},"name":"musehub-agent","private":true,"scripts":{"start":"node musehub-agent.mjs","test":"node selftest.mjs"},"type":"module","version":"1.0.0"}
