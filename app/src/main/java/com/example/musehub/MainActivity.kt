@@ -23,6 +23,7 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowManager
+import android.webkit.GeolocationPermissions
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -41,6 +42,7 @@ class MainActivity : Activity() {
     companion object {
         private const val FILE_CHOOSER_REQ = 1001
         private const val MEDIA_PERM_REQ = 1002
+        private const val LOCATION_PERM_REQ = 1003
     }
 
     private class Slot(val root: LinearLayout, val avatar: TextView, val label: TextView, val dot: View)
@@ -53,6 +55,7 @@ class MainActivity : Activity() {
     private var resumedFlag = false
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var pendingWebPermission: PermissionRequest? = null
+    private var pendingGeolocation: Pair<String, GeolocationPermissions.Callback>? = null
 
     private lateinit var container: FrameLayout
     private lateinit var strip: LinearLayout
@@ -132,6 +135,7 @@ class MainActivity : Activity() {
         Hub.onUnread = { runOnUiThread { updateBadges() } }
         Hub.onFileChooser = { callback, params -> launchFileChooser(callback, params) }
         Hub.onPermissionRequest = { req -> handleWebPermission(req) }
+        Hub.onGeolocationRequest = { origin, callback -> handleGeolocation(origin, callback) }
 
         if (!multi && (!prefs.getBoolean("warned_no_multi", false) || Hub.accounts.size > 1)) {
             prefs.edit().putBoolean("warned_no_multi", true).apply()
@@ -601,6 +605,22 @@ class MainActivity : Activity() {
         }
     }
 
+
+    private fun handleGeolocation(origin: String, callback: GeolocationPermissions.Callback) {
+        val granted = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            callback.invoke(origin, true, false)
+        } else {
+            pendingGeolocation?.second?.invoke(pendingGeolocation!!.first, false, false)
+            pendingGeolocation = origin to callback
+            requestPermissions(
+                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
+                LOCATION_PERM_REQ
+            )
+        }
+    }
+
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == MEDIA_PERM_REQ) {
@@ -618,6 +638,16 @@ class MainActivity : Activity() {
                 allowed.add(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
             }
             if (allowed.isNotEmpty()) req.grant(allowed.toTypedArray()) else req.deny()
+            return
+        }
+        if (requestCode == LOCATION_PERM_REQ) {
+            val pending = pendingGeolocation
+            pendingGeolocation = null
+            if (pending != null) {
+                val granted = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+                    checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                pending.second.invoke(pending.first, granted, false)
+            }
             return
         }
         if (requestCode == 1) requestBatteryExemption()
@@ -700,6 +730,9 @@ class MainActivity : Activity() {
         Hub.onUnread = null
         Hub.onFileChooser = null
         Hub.onPermissionRequest = null
+        Hub.onGeolocationRequest = null
+        pendingGeolocation?.second?.invoke(pendingGeolocation!!.first, false, false)
+        pendingGeolocation = null
         pendingWebPermission?.deny()
         pendingWebPermission = null
         Hub.visibleAccountId = -1

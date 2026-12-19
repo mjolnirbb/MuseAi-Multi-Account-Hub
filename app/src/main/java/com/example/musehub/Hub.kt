@@ -1,7 +1,10 @@
 package com.example.musehub
 
 import android.app.Activity
+import android.app.DownloadManager
 import android.app.Dialog
+import android.content.ActivityNotFoundException
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.MutableContextWrapper
@@ -10,9 +13,14 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.print.PrintManager
+import android.provider.MediaStore
+import android.util.Base64
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.KeyEvent
@@ -22,6 +30,7 @@ import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
 import android.webkit.CookieManager
+import android.webkit.GeolocationPermissions
 import android.webkit.PermissionRequest
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
@@ -34,13 +43,17 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.content.FileProvider
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
 const val MUSE_URL = "https://muse.ai"
+
+private val INTERNAL_SCHEMES = setOf("http", "https", "data", "blob", "about", "javascript", "file", "content")
 
 private val MUSE_HOSTS = listOf(
     "muse.ai", "firebaseapp.com", "googleapis.com", "accounts.google.com", "gstatic.com"
@@ -216,6 +229,61 @@ private val BRIDGE_JS = """
   if (document.head || document.documentElement) injectLayoutFix();
   document.addEventListener('DOMContentLoaded', injectLayoutFix);
   window.addEventListener('load', injectLayoutFix);
+})();
+""".trimIndent()
+
+
+private val TOOLS_JS = """
+(function(){
+  if (window.__museHubTools) return;
+  window.__museHubTools = true;
+  function send(o){ try { MuseToolsBridge.postMessage(JSON.stringify(o)); } catch(e){} }
+  function b64(buf){
+    var bytes = new Uint8Array(buf), out = '', chunk = 0x8000;
+    for (var i = 0; i < bytes.length; i += chunk) {
+      out += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(out);
+  }
+  function sendFile(kind, file, title, text){
+    return file.arrayBuffer().then(function(buf){
+      send({t:kind, name:file.name || 'file', mime:file.type || 'application/octet-stream',
+            data:b64(buf), title:title || '', text:text || ''});
+    });
+  }
+  window.MuseHubTools = {
+    openExternal: function(url){ send({t:'openExternal', url:String(url || '')}); },
+    shareText: function(title, text, url){ send({t:'shareText', title:title || '', text:text || '', url:url || ''}); },
+    print: function(){ send({t:'print'}); }
+  };
+  try {
+    navigator.canShare = function(){ return true; };
+    navigator.share = function(data){
+      data = data || {};
+      if (data.files && data.files.length) return sendFile('shareFile', data.files[0], data.title, data.text);
+      send({t:'shareText', title:data.title || '', text:data.text || '', url:data.url || ''});
+      return Promise.resolve();
+    };
+  } catch(e) {}
+  try { window.print = function(){ send({t:'print'}); }; } catch(e) {}
+  document.addEventListener('click', function(e){
+    var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (!a) return;
+    var href = a.href || '';
+    var scheme = (href.split(':')[0] || '').toLowerCase();
+    if (a.hasAttribute('download') && (scheme === 'blob' || scheme === 'data')) {
+      e.preventDefault();
+      fetch(href).then(function(r){ return r.blob(); }).then(function(blob){
+        var name = a.getAttribute('download') || 'download';
+        return sendFile('saveFile', new File([blob], name, {type:blob.type || 'application/octet-stream'}));
+      }).catch(function(){ send({t:'toast', text:'Gagal membaca file untuk diunduh.'}); });
+      return;
+    }
+    if (scheme && ['http','https','blob','data','about','javascript','file','content'].indexOf(scheme) === -1) {
+      e.preventDefault();
+      send({t:'openExternal', url:href});
+    }
+  }, true);
 })();
 """.trimIndent()
 
@@ -409,6 +477,7 @@ object Hub {
     var onUnread: (() -> Unit)? = null
     var onFileChooser: ((ValueCallback<Array<Uri>>, WebChromeClient.FileChooserParams?) -> Boolean)? = null
     var onPermissionRequest: ((PermissionRequest) -> Unit)? = null
+    var onGeolocationRequest: ((String, GeolocationPermissions.Callback) -> Unit)? = null
     var visibleAccountId: Int = -1
         set(value) {
             if (field != value) {
@@ -608,6 +677,7 @@ object Hub {
         w.settings.setSupportMultipleWindows(true)
         w.settings.javaScriptCanOpenWindowsAutomatically = true
         w.settings.mediaPlaybackRequiresUserGesture = false
+        w.settings.setGeolocationEnabled(true)
         w.settings.useWideViewPort = true
         w.settings.loadWithOverviewMode = true
         w.settings.setSupportZoom(true)
@@ -639,9 +709,7 @@ object Hub {
                 val req = request ?: return false
                 val uri = req.url
                 val scheme = uri.scheme ?: return false
-                if (scheme == "mailto" || scheme == "tel" || scheme == "sms" ||
-                    scheme == "intent" || scheme == "market"
-                ) {
+                if (scheme !in INTERNAL_SCHEMES) {
                     openExternal(app, uri)
                     return true
                 }
@@ -666,19 +734,29 @@ object Hub {
         }
 
         w.webChromeClient = createChromeClient(id)
+        attachDownloadListener(w, app)
 
-        if (captureEnabled(app) &&
-            WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) &&
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) &&
             WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
         ) {
             try {
-                val origins = setOf("https://muse.ai", "https://*.muse.ai")
-                WebViewCompat.addWebMessageListener(w, "MuseBridge", origins) { _, message, _, _, _ ->
-                    handleMessage(app, id, message.data)
+                // Tools bridge runs in every frame (including artifact iframes) so
+                // external-app links, share, print and blob downloads work anywhere.
+                WebViewCompat.addWebMessageListener(w, "MuseToolsBridge", setOf("*")) { view, message, sourceOrigin, _, _ ->
+                    handleToolsMessage(app, view, message.data, sourceOrigin)
                 }
-                WebViewCompat.addDocumentStartJavaScript(w, BRIDGE_JS, origins)
-                WebViewCompat.addDocumentStartJavaScript(w, DOM_JS, origins)
+                WebViewCompat.addDocumentStartJavaScript(w, TOOLS_JS, setOf("*"))
             } catch (e: Exception) { }
+            if (captureEnabled(app)) {
+                try {
+                    val origins = setOf("https://muse.ai", "https://*.muse.ai")
+                    WebViewCompat.addWebMessageListener(w, "MuseBridge", origins) { _, message, _, _, _ ->
+                        handleMessage(app, id, message.data)
+                    }
+                    WebViewCompat.addDocumentStartJavaScript(w, BRIDGE_JS, origins)
+                    WebViewCompat.addDocumentStartJavaScript(w, DOM_JS, origins)
+                } catch (e: Exception) { }
+            }
         }
         chatViews[id] = w
         w.loadUrl(MUSE_URL)
@@ -754,6 +832,13 @@ object Hub {
                 } else {
                     request.deny()
                 }
+            }
+
+            override fun onGeolocationPermissionsShowPrompt(origin: String?, callback: GeolocationPermissions.Callback?) {
+                if (origin == null || callback == null) return
+                val handler = onGeolocationRequest
+                if (handler != null) mainHandler.post { handler.invoke(origin, callback) }
+                else callback.invoke(origin, false, false)
             }
 
             override fun onShowFileChooser(
@@ -851,6 +936,7 @@ object Hub {
                     settings.allowContentAccess = true
                     settings.javaScriptCanOpenWindowsAutomatically = true
                     settings.mediaPlaybackRequiresUserGesture = false
+                    settings.setGeolocationEnabled(true)
                     settings.loadWithOverviewMode = true
                     settings.useWideViewPort = true
                     settings.setSupportZoom(true)
@@ -916,9 +1002,7 @@ object Hub {
                     override fun shouldOverrideUrlLoading(v: WebView?, request: WebResourceRequest?): Boolean {
                         val uri = request?.url ?: return false
                         val scheme = uri.scheme?.lowercase() ?: return false
-                        if (scheme == "mailto" || scheme == "tel" || scheme == "sms" ||
-                            scheme == "intent" || scheme == "market"
-                        ) {
+                        if (scheme !in INTERNAL_SCHEMES) {
                             openExternal(activityCtx.applicationContext, uri)
                             return true
                         }
@@ -955,6 +1039,13 @@ object Hub {
                         }
                     }
 
+                    override fun onGeolocationPermissionsShowPrompt(origin: String?, callback: GeolocationPermissions.Callback?) {
+                        if (origin == null || callback == null) return
+                        val handler = onGeolocationRequest
+                        if (handler != null) mainHandler.post { handler.invoke(origin, callback) }
+                        else callback.invoke(origin, false, false)
+                    }
+
                     override fun onShowFileChooser(
                         webView: WebView?,
                         filePathCallback: ValueCallback<Array<Uri>>,
@@ -971,23 +1062,7 @@ object Hub {
                         detachCustomView()
                     }
                 }
-                popupWeb.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
-                    try {
-                        val req = android.app.DownloadManager.Request(Uri.parse(url))
-                        val fileName = URLUtil.guessFileName(url, contentDisposition, mimetype)
-                        req.setMimeType(mimetype)
-                        val cookies = cookieManagerFor(popupWeb).getCookie(url)
-                        if (!cookies.isNullOrEmpty()) req.addRequestHeader("Cookie", cookies)
-                        req.addRequestHeader("User-Agent", userAgent)
-                        req.setTitle(fileName)
-                        req.setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                        req.setDestinationInExternalPublicDir(android.os.Environment.DIRECTORY_DOWNLOADS, fileName)
-                        val dm = activityCtx.getSystemService(Context.DOWNLOAD_SERVICE) as android.app.DownloadManager
-                        dm.enqueue(req)
-                        Toast.makeText(activityCtx, "Mengunduh: $fileName", Toast.LENGTH_SHORT).show()
-                    } catch (_: Exception) {
-                        openExternal(activityCtx.applicationContext, Uri.parse(url))
-                    }
+                attachDownloadListener(popupWeb, activityCtx.applicationContext)
                 }
 
                 dialog.show()
@@ -1093,9 +1168,184 @@ object Hub {
         ids().forEach { destroy(it) }
     }
 
-    private fun openExternal(app: Context, uri: Uri) {
+    private fun toast(app: Context, text: String) {
+        mainHandler.post { Toast.makeText(app, text, Toast.LENGTH_LONG).show() }
+    }
+
+    private fun openExternal(app: Context, uri: Uri): Boolean {
+        val scheme = uri.scheme?.lowercase() ?: return false
         try {
-            app.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        } catch (e: Exception) { }
+            val intent = if (scheme == "intent") {
+                Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME).apply {
+                    // Never let a web page name an arbitrary component/selector.
+                    component = null
+                    selector = null
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                    if (data?.scheme == "rawbt" && `package`.isNullOrEmpty()) {
+                        setPackage("ru.a402d.rawbtprinter")
+                    }
+                }
+            } else {
+                Intent(Intent.ACTION_VIEW, uri)
+            }
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            app.startActivity(intent)
+            return true
+        } catch (e: ActivityNotFoundException) {
+            val fallback = try {
+                if (scheme == "intent") {
+                    Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME)
+                        .getStringExtra("browser_fallback_url")
+                } else null
+            } catch (_: Exception) { null }
+            if (!fallback.isNullOrEmpty()) {
+                return openExternal(app, Uri.parse(fallback))
+            }
+            toast(app, "Tidak ada aplikasi di HP untuk membuka tautan ini ($scheme).")
+        } catch (e: Exception) {
+            toast(app, "Gagal membuka aplikasi tujuan: ${e.message ?: scheme}")
+        }
+        return false
+    }
+
+    private fun attachDownloadListener(webView: WebView, app: Context) {
+        webView.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
+            try {
+                val uri = Uri.parse(url)
+                when (uri.scheme?.lowercase()) {
+                    "http", "https" -> {
+                        val fileName = URLUtil.guessFileName(url, contentDisposition, mimetype)
+                        val req = DownloadManager.Request(uri).apply {
+                            setMimeType(mimetype)
+                            val cookies = cookieManagerFor(webView).getCookie(url)
+                            if (!cookies.isNullOrEmpty()) addRequestHeader("Cookie", cookies)
+                            if (!userAgent.isNullOrEmpty()) addRequestHeader("User-Agent", userAgent)
+                            setTitle(fileName)
+                            setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                            setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+                        }
+                        val dm = app.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                        dm.enqueue(req)
+                        toast(app, "Mengunduh: $fileName")
+                    }
+                    "data" -> {
+                        val comma = url.indexOf(',')
+                        if (comma < 0) throw IllegalArgumentException("Data unduhan tidak valid")
+                        val meta = url.substring(0, comma)
+                        val mime = meta.removePrefix("data:").substringBefore(';')
+                            .ifEmpty { mimetype ?: "application/octet-stream" }
+                        val bytes = if (meta.contains(";base64")) {
+                            Base64.decode(url.substring(comma + 1), Base64.DEFAULT)
+                        } else {
+                            Uri.decode(url.substring(comma + 1)).toByteArray()
+                        }
+                        saveBytes(app, "download", mime, bytes)
+                    }
+                    else -> openExternal(app, uri)
+                }
+            } catch (e: Exception) {
+                toast(app, "Gagal mengunduh: ${e.message ?: url}")
+            }
+        }
+    }
+
+    private fun safeFileName(name: String): String =
+        name.substringAfterLast('/').substringAfterLast('\\')
+            .replace(Regex("[^A-Za-z0-9._ -]"), "_")
+            .ifBlank { "download" }
+
+    private fun saveBytes(app: Context, name: String, mime: String, bytes: ByteArray) {
+        val fileName = safeFileName(name)
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                    put(MediaStore.Downloads.MIME_TYPE, mime)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val resolver = app.contentResolver
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: throw IllegalStateException("Folder Downloads tidak bisa dibuka")
+                resolver.openOutputStream(uri)?.use { it.write(bytes) }
+                    ?: throw IllegalStateException("File tidak bisa ditulis")
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            } else {
+                val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                dir.mkdirs()
+                File(dir, fileName).writeBytes(bytes)
+            }
+            toast(app, "Tersimpan di Downloads: $fileName")
+        } catch (e: Exception) {
+            toast(app, "Gagal menyimpan file: ${e.message ?: fileName}")
+        }
+    }
+
+    private fun shareBytes(app: Context, name: String, mime: String, bytes: ByteArray, title: String, text: String) {
+        try {
+            val dir = File(app.cacheDir, "shared").apply { mkdirs() }
+            val file = File(dir, safeFileName(name)).apply { writeBytes(bytes) }
+            val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = mime.ifEmpty { "application/octet-stream" }
+                putExtra(Intent.EXTRA_STREAM, uri)
+                if (title.isNotEmpty()) putExtra(Intent.EXTRA_SUBJECT, title)
+                if (text.isNotEmpty()) putExtra(Intent.EXTRA_TEXT, text)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            app.startActivity(Intent.createChooser(intent, "Bagikan").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (e: Exception) {
+            toast(app, "Gagal membagikan file: ${e.message ?: name}")
+        }
+    }
+
+    private fun handleToolsMessage(app: Context, webView: WebView, data: String?, sourceOrigin: Uri) {
+        if (data.isNullOrEmpty() || data.length > 40_000_000) return
+        if (sourceOrigin.scheme != "https" && sourceOrigin.host != "muse.ai") return
+        try {
+            val o = JSONObject(data)
+            when (o.optString("t")) {
+                "openExternal" -> {
+                    val url = o.optString("url")
+                    if (url.isNotEmpty()) openExternal(app, Uri.parse(url))
+                }
+                "shareText" -> {
+                    val text = listOf(o.optString("text"), o.optString("url"))
+                        .filter { it.isNotEmpty() }.joinToString("\n")
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, o.optString("title"))
+                        putExtra(Intent.EXTRA_TEXT, text)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    app.startActivity(Intent.createChooser(intent, "Bagikan").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                }
+                "shareFile", "saveFile" -> {
+                    val bytes = Base64.decode(o.optString("data"), Base64.DEFAULT)
+                    if (bytes.size > 25_000_000) {
+                        toast(app, "File terlalu besar (maksimal 25 MB).")
+                        return
+                    }
+                    if (o.optString("t") == "shareFile") {
+                        shareBytes(app, o.optString("name", "file"), o.optString("mime"), bytes,
+                            o.optString("title"), o.optString("text"))
+                    } else {
+                        saveBytes(app, o.optString("name", "download"), o.optString("mime"), bytes)
+                    }
+                }
+                "print" -> mainHandler.post {
+                    try {
+                        val pm = app.getSystemService(Context.PRINT_SERVICE) as PrintManager
+                        pm.print("MuseHub", webView.createPrintDocumentAdapter("MuseHub"), null)
+                    } catch (e: Exception) {
+                        toast(app, "Gagal membuka menu cetak: ${e.message ?: ""}")
+                    }
+                }
+                "toast" -> toast(app, o.optString("text"))
+            }
+        } catch (e: Exception) {
+            toast(app, "Perintah tools gagal: ${e.message ?: ""}")
+        }
     }
 }
