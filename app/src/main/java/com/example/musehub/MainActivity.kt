@@ -89,6 +89,9 @@ class MainActivity : Activity() {
         }
     }
     private var remoteSwitchGuard = false
+    private var lastToastText: String? = null
+    private var lastToastAtMs = 0L
+    private var activeToast: Toast? = null
     private val pairDialogsShowing = mutableSetOf<String>()
     private lateinit var progress: ProgressBar
 
@@ -831,7 +834,7 @@ class MainActivity : Activity() {
         RemoteControl.setEnabled(checked)
         updateRemoteUi(RemoteControl.isConnected(), RemoteControl.activeAgent())
         updateAgentPill()
-        toast(if (checked) "Kendali browser aktif, menyambung ke relay…" else "Kendali browser mati", false)
+        toast(if (checked) "Kendali on" else "Kendali mati", false)
     }
 
     private fun updateRemoteUi(connected: Boolean, agentName: String?) {
@@ -857,11 +860,11 @@ class MainActivity : Activity() {
         agentPill.text = when {
             // Pause + sedang di browser kerja: tap pill = balikin ke agent.
             info.paused && viewingWorkId == info.accountId ->
-                "⏸ ${info.agentName} pause — tap buat balikin"
+                "⏸ ${info.agentName} pause — tap balikin"
             // Pause + sedang di chat: tap pill = lihat browser agent dulu.
-            info.paused -> "⏸ ${info.agentName} pause — tap buat lihat browser"
-            info.watching -> "● ${info.agentName} jalan — klik halaman buat pause"
-            else -> "● ${info.agentName} lagi pakai browser — tap buat lihat"
+            info.paused -> "⏸ ${info.agentName} pause — tap lihat"
+            info.watching -> "● ${info.agentName} jalan — klik = pause"
+            else -> "● ${info.agentName} pakai browser — tap lihat"
         }
         agentPill.contentDescription = agentPill.text
         agentPill.visibility = View.VISIBLE
@@ -891,14 +894,12 @@ class MainActivity : Activity() {
         }
         if (info.paused && viewingWorkId == info.accountId) {
             RemoteControl.resumeAgent(info.agentId)
-            toast("Browser dibalikin ke ${info.agentName}, agent lanjut jalan", false)
+            toast("Lanjut", false)
         } else if (Hub.accounts.any { it.id == info.accountId }) {
             showWorkBrowser(info.accountId)
             toast(
-                if (info.paused)
-                    "Browser ${info.agentName} lagi pause. Tap pill buat balikin ke agent."
-                else
-                    "Nonton browser ${info.agentName}, agent tetap jalan. Klik halamannya buat pause.",
+                if (info.paused) "Pause — tap pill buat lanjut"
+                else "Nonton — klik halaman = pause",
                 false
             )
         }
@@ -954,13 +955,13 @@ class MainActivity : Activity() {
             hideWorkBrowser()
             RemoteControl.onUserReturnedToChat(workId)
             if (info != null && info.paused && info.accountId == workId) {
-                toast("Kembali ke chat. ${info.agentName} tetap pause \u2014 tap pill buat lihat browser", false)
+                toast("Chat — agent pause", false)
             }
         } else {
             RemoteControl.onUserReturnedToChat(currentId)
             Hub.backToChat(currentId)
             if (info != null && info.paused && info.accountId == currentId) {
-                toast("Kembali ke chat. ${info.agentName} tetap pause \u2014 tap pill buat lihat browser", false)
+                toast("Chat — agent pause", false)
             }
         }
         updateBackToChatButton()
@@ -1272,7 +1273,17 @@ class MainActivity : Activity() {
     }
 
     private fun toast(s: String, long: Boolean) {
-        Toast.makeText(this, s, if (long) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
+        // Dedupe: toast yang sama tidak diulang dalam 20 detik, dan toast
+        // baru menggantikan yang lama (tidak antre) supaya tap beruntun
+        // tidak dibanjiri notifikasi. Peringatan penting tetap tampil
+        // pertama kali; teksnya sendiri sudah dipersingkat di pemanggil.
+        val now = System.currentTimeMillis()
+        if (s == lastToastText && now - lastToastAtMs < 20_000L) return
+        lastToastText = s
+        lastToastAtMs = now
+        activeToast?.cancel()
+        activeToast = Toast.makeText(this, s, if (long) Toast.LENGTH_LONG else Toast.LENGTH_SHORT)
+        activeToast?.show()
     }
 
     private fun handleIntent(i: Intent?) {

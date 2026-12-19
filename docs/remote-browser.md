@@ -27,8 +27,7 @@ Prinsip yang disetujui user:
   jadi sesi login slot berlaku). Perintah agent tidak memindah slot yang
   sedang dilihat user dan tidak menavigasi chat pergi; user tetap bisa
   memakai MuseHub seperti biasa sementara agent bekerja.
-- Saat agent aktif, pill melayang **"● \<nama\> lagi pakai browser —
-  tap buat lihat"** muncul di MuseHub (hilang sendiri setelah ~60 detik
+- Saat agent aktif, pill melayang **"● \<nama\> pakai browser — tap lihat"** muncul di MuseHub (hilang sendiri setelah ~60 detik
   tanpa perintah browser). User tap pill = **melihat browser kerja agent
   dengan halaman terakhirnya utuh, mode nonton, agent tetap jalan**;
   agent baru **pause** saat user benar-benar klik/ketik/scroll di halaman
@@ -167,7 +166,7 @@ Mode background tidak mengubah protokol/relay (1.3) maupun keamanan
   (agent harus `switch_account` dulu; `list_accounts` untuk daftar slot).
   Perintah agent tidak pernah memindah slot yang dilihat user.
 - **Pill aktivitas.** Saat agent aktif, pill melayang
-  "● \<nama\> lagi pakai browser" muncul di MuseHub dan hilang sendiri
+  "● \<nama\> pakai browser — tap lihat" muncul di MuseHub dan hilang sendiri
   setelah ~60 detik tanpa perintah browser. Pill adalah penanda
   transparansi: user tahu ada agent bekerja walau layarnya tidak diganggu.
 - **Browser kerja terpisah.** Perintah agent (`navigate`/`read_text`/
@@ -178,14 +177,14 @@ Mode background tidak mengubah protokol/relay (1.3) maupun keamanan
   berlaku di browser kerja. Halaman agent tetap hidup saat user di chat.
 - **Nonton vs pause.** Tap pill selalu berarti **melihat browser kerja
   agent** (halaman terakhir utuh) dalam mode nonton, agent **tetap
-  jalan** (pill: "● \<nama\> jalan — klik halaman buat pause"). Agent
+  jalan** (pill: "● \<nama\> jalan — klik = pause"). Agent
   baru **pause** saat user benar-benar berinteraksi di halaman browser
   kerja: klik elemen, ketik, atau scroll manual (termasuk popup browser
   kerja). Sentuhan di chat, tap pill, dan tombol UI MuseHub (termasuk
   "← Chat") tidak mem-pause. Setelah pause: di chat pill berbunyi
-  "⏸ \<nama\> pause — tap buat lihat browser" (tap → lihat browser,
+  "⏸ \<nama\> pause — tap lihat" (tap → lihat browser,
   pause belum lepas); di browser kerja pill berbunyi "⏸ \<nama\> pause
-  — tap buat balikin" (tap → pause lepas, agent lanjut).
+  — tap balikin" (tap → pause lepas, agent lanjut).
 - **Tombol "← Chat".** Muncul melayang di kiri bawah saat browser kerja
   agent terbuka (atau chat di luar muse.ai / popup terbuka) dan hilang
   sendiri di chat. Tap → browser kerja disembunyikan, kembali ke chat di
@@ -203,6 +202,12 @@ Mode background tidak mengubah protokol/relay (1.3) maupun keamanan
 - **`release`** (perintah baru): agent melepas lock WebView + slot kerja +
   sesi aktivitasnya; pill hilang. Perintah browser berikutnya butuh
   `switch_account` lagi.
+- **Toast singkat (seri 1.3).** Notifikasi Kendali tiap tap dipersingkat
+  ("Nonton — klik halaman = pause", "Pause — tap pill buat lanjut",
+  "Lanjut", "Chat — agent pause", "Kendali on/mati") dan toast yang sama
+  tidak diulang dalam 20 detik; toast baru menggantikan yang lama, tidak
+  antre. Pill sendiri tetap jadi penanda utamanya. Peringatan pairing/
+  keamanan tidak dipersingkat.
 - **Field status baru.** `status` memuat `background:true`, `paused`
   (bool), `workAccountId` (int atau `null`), `visibleAccountId` (slot yang
   sedang dilihat user), dan `userViewingWorkAccount` (bool).
@@ -320,7 +325,7 @@ kalau relay di-deploy ulang ke nama/subdomain yang berbeda.
    - **Tolak** — agent tidak diberi akses.
 5. Setelah disetujui, agent memilih slot kerja background-nya
    (`switch_account`) dan mengirim perintah ke WebView slot itu — layar
-   user tidak berpindah. Pill "● \<nama\> lagi pakai browser" menandai
+   user tidak berpindah. Pill "● \<nama\> pakai browser — tap lihat" menandai
    agent sedang aktif. Agent lain yang approved bisa bekerja bersamaan di
    WebView/slot lain, tapi tidak bisa merebut WebView yang sedang dikunci
    agent lain dalam sesi berjalan.
@@ -435,7 +440,7 @@ tetap ditolak untuk hal-hal di atas.
 |---|---|---|
 | **Metadata di relay** | Relay (dan Cloudflare sebagai penyedia) melihat deviceId, IP, waktu online, timing & ukuran pesan — tapi bukan isi. Pola aktivitas bisa ditebak dari metadata. | Terima sebagai trade-off relay online; matikan switch saat tidak dipakai agar device tidak terlihat online; jangan sebar deviceId. |
 | **HP hilang / dicuri** | Siapa pun yang memegang HP dalam keadaan terbuka memegang sesi login WebView dan bisa menyetujui popup izin. | Kunci layar HP yang kuat; kalau hilang, cabut sesi akun penting dari perangkat lain dan anggap agent approved perlu di-pair ulang di HP baru. Switch off tidak membantu kalau HP sudah di tangan orang lain dalam keadaan terbuka. |
-| **Agent approved yang nakal / kompromi** | Agent yang sudah "selalu" bisa, saat switch on, membaca halaman yang sedang login, klik, dan ketik teks biasa di WebView slot kerjanya — di luar batas keras 4.5. Karena bekerja di background, aktivitasnya tidak terlihat dari slot yang sedang dibuka user. | Pill "● \<nama\> lagi pakai browser" menandai agent aktif; tap pill untuk menonton slotnya, lalu klik halamannya untuk mem-pause-nya. Utamakan izin **sekali** untuk agent yang jarang dipakai; beri "selalu" hanya ke agent yang benar-benar dipercaya; cabut izin begitu tidak dibutuhkan; matikan switch saat tidak ada pekerjaan agent. |
+| **Agent approved yang nakal / kompromi** | Agent yang sudah "selalu" bisa, saat switch on, membaca halaman yang sedang login, klik, dan ketik teks biasa di WebView slot kerjanya — di luar batas keras 4.5. Karena bekerja di background, aktivitasnya tidak terlihat dari slot yang sedang dibuka user. | Pill "● \<nama\> pakai browser — tap lihat" menandai agent aktif; tap pill untuk menonton slotnya, lalu klik halamannya untuk mem-pause-nya. Utamakan izin **sekali** untuk agent yang jarang dipakai; beri "selalu" hanya ke agent yang benar-benar dipercaya; cabut izin begitu tidak dibutuhkan; matikan switch saat tidak ada pekerjaan agent. |
 | **Popup izin disetujui tanpa dibaca** | Agent asing yang tahu deviceId bisa memicu popup; menyetujui tanpa memeriksa = memberi akses. | Periksa identitas agent di popup sebelum menyetujui; tolak permintaan yang tidak dikenal/tidak diharapkan; jangan sebar deviceId. |
 | **Squatting deviceId (TOFU)** | Pihak lain mendaftar duluan untuk deviceId yang belum terdaftar (4.1). | Daftarkan device segera setelah deploy, sebelum membagikan deviceId; bila terjadi, reset ke deviceId baru. |
 

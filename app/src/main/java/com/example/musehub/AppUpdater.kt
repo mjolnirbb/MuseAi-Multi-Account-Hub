@@ -209,6 +209,13 @@ object AppUpdater {
     }
 
     private fun isNewerVersion(remote: String, local: String): Boolean {
+        // Seri versi naik 1.2 -> 1.3 mulai run ini. Tag release bisa
+        // tertinggal satu seri (file workflow tidak selalu bisa diubah
+        // lewat API), jadi yang menentukan baru/tidak adalah nomor run
+        // di komponen terakhir, bukan seri tag-nya.
+        val rRun = remote.substringAfterLast(".").toIntOrNull()
+        val lRun = local.substringAfterLast(".").toIntOrNull()
+        if (rRun != null && lRun != null && (rRun > 0 || lRun > 0)) return rRun > lRun
         val rParts = remote.split(".").map { it.toIntOrNull() ?: 0 }
         val lParts = local.split(".").map { it.toIntOrNull() ?: 0 }
         val maxLen = maxOf(rParts.size, lParts.size)
