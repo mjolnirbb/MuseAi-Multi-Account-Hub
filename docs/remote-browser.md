@@ -27,10 +27,14 @@ Prinsip yang disetujui user:
   MuseHub seperti biasa sementara agent bekerja di slotnya.
 - Saat agent aktif, pill melayang **"● \<nama\> lagi pakai browser"**
   muncul di MuseHub (hilang sendiri setelah ~60 detik tanpa perintah
-  browser). User tap pill → dibawa melihat slot agent dan agent **pause**;
-  pill berubah jadi tombol balikin (mis. **"Balikin ke \<nama\>"**) yang
-  melepas pause. User manual pindah ke slot agent saat sesi aktif juga
-  mem-pause agent.
+  browser). User tap pill atau manual pindah ke slot agent = **nonton
+  saja, agent tetap jalan**; agent baru **pause** saat user benar-benar
+  klik/ketik/scroll di halaman browser itu. Pill lalu berubah jadi
+  tombol balikin yang melepas pause. Di halaman bukan muse.ai juga
+  muncul tombol melayang **"← Chat"** untuk kembali ke chat slot itu
+  (popup browser punya tombol "← Chat" di bar atasnya); kembali ke chat
+  dari mode nonton tidak mem-pause agent, dan pause yang sudah aktif
+  tidak dilepas diam-diam oleh tombol Chat.
 - Kemampuan agent: buka URL, baca teks/DOM, screenshot, klik, ketik teks
   biasa, scroll, back/forward/reload, menangani popup, memilih slot kerja
   background-nya sendiri (`switch_account`), dan melepas sesi (`release`).
@@ -162,10 +166,23 @@ Mode background tidak mengubah protokol/relay (1.3) maupun keamanan
   "● \<nama\> lagi pakai browser" muncul di MuseHub dan hilang sendiri
   setelah ~60 detik tanpa perintah browser. Pill adalah penanda
   transparansi: user tahu ada agent bekerja walau layarnya tidak diganggu.
-- **Pause oleh user.** User tap pill → user dibawa melihat slot agent dan
-  agent **pause**. User manual pindah ke slot agent saat sesi aktif juga
-  mem-pause agent. Pill berubah jadi tombol balikin (mis.
-  "Balikin ke \<nama\>"); user tap itu → pause lepas dan agent lanjut.
+- **Nonton vs pause.** User tap pill atau manual pindah ke slot agent =
+  nonton saja, agent **tetap jalan** (pill: "● \<nama\> jalan — klik
+  halaman buat pause"). Agent baru **pause** saat user benar-benar
+  berinteraksi di halaman WebView agent: klik elemen, ketik, atau scroll
+  manual. Tap pill/tombol UI MuseHub (termasuk "← Chat") tidak mem-pause.
+  Setelah pause, pill berubah jadi "⏸ \<nama\> pause — tap buat
+  balikin"; user tap itu → pause lepas dan agent lanjut.
+- **Tombol "← Chat".** Muncul melayang di kiri bawah saat slot yang
+  dilihat menampilkan halaman bukan muse.ai (termasuk saat nonton/
+  ambil alih browser agent) dan hilang sendiri di chat muse.ai. Tap →
+  popup slot itu ditutup dan halaman utama dimuat ke muse.ai (sesi login
+  tetap). Popup browser juga punya tombol "← Chat" di bar atas. Tombol
+  Chat tidak melepas pause diam-diam: pill pause tetap tampil. Setelah
+  balik ke chat, pill agent tetap tampil selama sesi aktif dan tap pill
+  membawa user kembali melihat browser (mode nonton); bolak-balik
+  chat <-> browser bisa berkali-kali. Pill hanya hilang saat idle
+  60 detik tanpa perintah/interaksi, `release`, atau Kendali off.
 - **Selama pause:** perintah browser dan `switch_account` ditolak dengan
   error **`paused_by_user: ...`**; `status`, `list_accounts`, dan
   `release` tetap boleh. Agent yang kena `paused_by_user` harus berhenti
@@ -294,10 +311,10 @@ kalau relay di-deploy ulang ke nama/subdomain yang berbeda.
    agent sedang aktif. Agent lain yang approved bisa bekerja bersamaan di
    WebView/slot lain, tapi tidak bisa merebut WebView yang sedang dikunci
    agent lain dalam sesi berjalan.
-6. Mau mengintip/mengambil alih? **Tap pill** — user dibawa melihat slot
-   agent dan agent pause; tap tombol balikin di pill ("Balikin ke
-   \<nama\>") untuk melepas pause dan membiarkan agent lanjut. Pindah
-   manual ke slot agent saat sesi aktif juga mem-pause-nya.
+6. Mau mengintip? **Tap pill** — user dibawa melihat slot agent dan agent
+   **tetap jalan** (mode nonton). Mau ambil alih? Klik/ketik/scroll di
+   halamannya — agent pause; tap pill "pause — tap buat balikin" untuk
+   melepas pause. Mau pulang ke chat? Tap tombol melayang **"← Chat"**.
 7. Selesai? Agent mengirim `release` untuk melepas lock/slot/pill-nya.
    Atau **matikan switch** untuk memutus semua sesi sekaligus, atau cabut
    izin agent tertentu saja (4.3) kalau agent lain masih boleh lanjut.
@@ -403,7 +420,7 @@ tetap ditolak untuk hal-hal di atas.
 |---|---|---|
 | **Metadata di relay** | Relay (dan Cloudflare sebagai penyedia) melihat deviceId, IP, waktu online, timing & ukuran pesan — tapi bukan isi. Pola aktivitas bisa ditebak dari metadata. | Terima sebagai trade-off relay online; matikan switch saat tidak dipakai agar device tidak terlihat online; jangan sebar deviceId. |
 | **HP hilang / dicuri** | Siapa pun yang memegang HP dalam keadaan terbuka memegang sesi login WebView dan bisa menyetujui popup izin. | Kunci layar HP yang kuat; kalau hilang, cabut sesi akun penting dari perangkat lain dan anggap agent approved perlu di-pair ulang di HP baru. Switch off tidak membantu kalau HP sudah di tangan orang lain dalam keadaan terbuka. |
-| **Agent approved yang nakal / kompromi** | Agent yang sudah "selalu" bisa, saat switch on, membaca halaman yang sedang login, klik, dan ketik teks biasa di WebView slot kerjanya — di luar batas keras 4.5. Karena bekerja di background, aktivitasnya tidak terlihat dari slot yang sedang dibuka user. | Pill "● \<nama\> lagi pakai browser" menandai agent aktif; tap pill untuk melihat slotnya sekaligus mem-pause-nya. Utamakan izin **sekali** untuk agent yang jarang dipakai; beri "selalu" hanya ke agent yang benar-benar dipercaya; cabut izin begitu tidak dibutuhkan; matikan switch saat tidak ada pekerjaan agent. |
+| **Agent approved yang nakal / kompromi** | Agent yang sudah "selalu" bisa, saat switch on, membaca halaman yang sedang login, klik, dan ketik teks biasa di WebView slot kerjanya — di luar batas keras 4.5. Karena bekerja di background, aktivitasnya tidak terlihat dari slot yang sedang dibuka user. | Pill "● \<nama\> lagi pakai browser" menandai agent aktif; tap pill untuk menonton slotnya, lalu klik halamannya untuk mem-pause-nya. Utamakan izin **sekali** untuk agent yang jarang dipakai; beri "selalu" hanya ke agent yang benar-benar dipercaya; cabut izin begitu tidak dibutuhkan; matikan switch saat tidak ada pekerjaan agent. |
 | **Popup izin disetujui tanpa dibaca** | Agent asing yang tahu deviceId bisa memicu popup; menyetujui tanpa memeriksa = memberi akses. | Periksa identitas agent di popup sebelum menyetujui; tolak permintaan yang tidak dikenal/tidak diharapkan; jangan sebar deviceId. |
 | **Squatting deviceId (TOFU)** | Pihak lain mendaftar duluan untuk deviceId yang belum terdaftar (4.1). | Daftarkan device segera setelah deploy, sebelum membagikan deviceId; bila terjadi, reset ke deviceId baru. |
 
@@ -454,8 +471,8 @@ tetap ditolak untuk hal-hal di atas.
 
 ### Error `paused_by_user: ...`
 
-- Bukan kerusakan: user sedang melihat slot agent (tap pill atau pindah
-  manual ke slot itu), jadi agent di-pause dan perintah browser/
+- Bukan kerusakan: user berinteraksi di halaman browser agent
+  (klik/ketik/scroll manual), jadi agent di-pause dan perintah browser/
   `switch_account` ditolak.
 - Agent harus berhenti dan menunggu — jangan retry berulang. User melepas
   pause dengan menekan tombol balikin di pill ("Balikin ke \<nama\>").

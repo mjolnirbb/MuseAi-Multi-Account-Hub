@@ -645,6 +645,10 @@ object Hub {
     var onFileChooser: ((ValueCallback<Array<Uri>>, WebChromeClient.FileChooserParams?) -> Boolean)? = null
     var onPermissionRequest: ((PermissionRequest) -> Unit)? = null
     var onGeolocationRequest: ((String, GeolocationPermissions.Callback) -> Unit)? = null
+    /** URL slot berubah / popup buka-tutup: UI memperbarui tombol "← Chat". */
+    var onUrlChanged: ((Int) -> Unit)? = null
+    /** User menyentuh halaman WebView slot ini (klik/scroll manual). */
+    var onUserPageInteraction: ((Int) -> Unit)? = null
     var visibleAccountId: Int = -1
         set(value) {
             if (field != value) {
@@ -830,6 +834,28 @@ object Hub {
 
     fun chatView(id: Int): WebView? = chatViews[id]
 
+    /** True hanya untuk chat muse.ai (bukan halaman login/host lain). */
+    fun isMuseChatUrl(url: String?): Boolean {
+        val host = try { Uri.parse(url ?: "").host?.lowercase() } catch (e: Exception) { null }
+        return host == "muse.ai" || (host?.endsWith(".muse.ai") == true)
+    }
+
+    fun currentUrl(id: Int): String? = chatViews[id]?.url
+
+    fun hasPopup(id: Int): Boolean = activePopups[id]?.any { it.isShowing } == true
+
+    /**
+     * Kembali ke chat muse.ai di slot ini: tutup popup slot ini dan muat
+     * muse.ai bila halaman utama bukan chat. Sesi login tidak disentuh
+     * (cookie/profile tetap), dan pause agent tidak dilepas di sini.
+     */
+    fun backToChat(id: Int) {
+        dismissPopupsFor(id)
+        val w = chatViews[id] ?: return
+        if (!isMuseChatUrl(w.url)) w.loadUrl(MUSE_URL)
+        onUrlChanged?.invoke(id)
+    }
+
     /** Salinan daftar WebView popup akun ini (index 0 = paling lama). */
     fun popupWebViews(id: Int): List<WebView> = popupViews[id]?.toList() ?: emptyList()
 
@@ -906,8 +932,19 @@ object Hub {
                 return false
             }
 
+            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                onUrlChanged?.invoke(id)
+            }
+
+            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                super.doUpdateVisitedHistory(view, url, isReload)
+                onUrlChanged?.invoke(id)
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                onUrlChanged?.invoke(id)
                 if (view != null) {
                     pushVisibility(view, id)
                     view.evaluateJavascript(LAYOUT_FIX_JS, null)
@@ -920,7 +957,15 @@ object Hub {
         w.webChromeClient = createChromeClient(id)
         attachDownloadListener(w, app)
         w.setOnTouchListener { _, event ->
-            if (event.action == MotionEvent.ACTION_DOWN) noteUserGesture()
+            if (event.action == MotionEvent.ACTION_DOWN) {
+                noteUserGesture()
+                // Sentuhan user di halaman (bukan UI MuseHub): sinyal pause agent.
+                onUserPageInteraction?.invoke(id)
+            }
+            false
+        }
+        w.setOnKeyListener { _, _, event ->
+            if (event.action == KeyEvent.ACTION_DOWN) onUserPageInteraction?.invoke(id)
             false
         }
         try {
@@ -1118,7 +1163,7 @@ object Hub {
                     }
                 }
                 val closeBtn = TextView(activityCtx).apply {
-                    text = "TUTUP"
+                    text = "\u2190 Chat"
                     textSize = 12f
                     typeface = Typeface.DEFAULT_BOLD
                     setTextColor(Color.parseColor("#5B5BD6"))
@@ -1166,8 +1211,9 @@ object Hub {
                     isFocusable = true
                     isFocusableInTouchMode = true
                     setOnTouchListener { v, event ->
-                        if (event.action == MotionEvent.ACTION_DOWN && !v.hasFocus()) {
-                            v.requestFocus()
+                        if (event.action == MotionEvent.ACTION_DOWN) {
+                            if (!v.hasFocus()) v.requestFocus()
+                            onUserPageInteraction?.invoke(id)
                         }
                         false
                     }
@@ -1187,6 +1233,7 @@ object Hub {
                     setContentView(wrapperLayout)
                     setCanceledOnTouchOutside(true)
                 }
+                closeBtn.contentDescription = "Kembali ke chat"
                 closeBtn.setOnClickListener { dialog.dismiss() }
 
                 activePopups.getOrPut(id) { mutableListOf() }.add(dialog)
@@ -1215,6 +1262,7 @@ object Hub {
                     popupWeb.onPause()
                     popupWeb.stopLoading()
                     popupWeb.destroy()
+                    onUrlChanged?.invoke(id)
                 }
 
                 popupWeb.webViewClient = object : WebViewClient() {
@@ -1232,11 +1280,13 @@ object Hub {
                     override fun onPageStarted(v: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                         super.onPageStarted(v, url, favicon)
                         updatePopupHost(url)
+                        onUrlChanged?.invoke(id)
                     }
 
                     override fun onPageFinished(v: WebView?, url: String?) {
                         super.onPageFinished(v, url)
                         updatePopupHost(url ?: v?.url)
+                        onUrlChanged?.invoke(id)
                         val title = v?.title?.takeIf { it.isNotBlank() } ?: Uri.parse(url ?: "").host ?: ""
                         if (title.isNotBlank()) popupTitle.text = title
                     }
@@ -1291,6 +1341,7 @@ object Hub {
                 attachDownloadListener(popupWeb, activityCtx.applicationContext)
 
                 dialog.show()
+                onUrlChanged?.invoke(id)
                 dialog.window?.let { win ->
                     win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
                     win.clearFlags(

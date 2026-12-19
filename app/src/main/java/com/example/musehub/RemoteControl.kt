@@ -79,10 +79,12 @@ import javax.net.ssl.SSLSocketFactory
  * - Background: tiap agent punya slot kerja sendiri (dipilih lewat
  *   switch_account). Perintah agent TIDAK memindah slot yang sedang dilihat
  *   user. Saat agent aktif, UI menampilkan pill melayang; pill hilang
- *   sendiri setelah 60 detik tanpa perintah browser. User tap pill (atau
- *   manual pindah ke slot agent saat sesi aktif) = ambil alih: agent
- *   PAUSE dan perintah berikutnya ditolak "paused_by_user" sampai user
- *   melepasnya kembali lewat pill yang sama.
+ *   sendiri setelah 60 detik tanpa perintah browser. User tap pill atau
+ *   manual pindah ke slot agent = NONTON saja: agent TETAP JALAN.
+ *   Agent baru PAUSE saat user benar-benar berinteraksi di halaman
+ *   browser itu (klik/ketik/scroll manual di WebView agent, bukan tap
+ *   pill/tombol UI MuseHub); perintah berikutnya ditolak
+ *   "paused_by_user" sampai user melepasnya kembali lewat pill.
  * - Batas keras (password/OTP/kartu, CAPTCHA, tombol pembayaran, domain
  *   Shopee) ditegakkan di JS guard + cek domain native sebelum/sesudah.
  */
@@ -109,7 +111,7 @@ object RemoteControl {
     /** Keadaan aktivitas agent untuk pill melayang di UI. */
     data class ActivityInfo(
         val agentId: String, val agentName: String, val accountId: Int,
-        val paused: Boolean, val lastActivityMs: Long
+        val paused: Boolean, val watching: Boolean, val lastActivityMs: Long
     )
 
     private class AgentRecord(
@@ -446,24 +448,60 @@ object RemoteControl {
         return lastActivityMs.entries
             .filter { (agentId, at) ->
                 agents.containsKey(agentId) && workAccounts.containsKey(agentId) &&
-                    (pausedAgents.containsKey(agentId) || now - at < ACTIVITY_PILL_MS)
+                    (pausedAgents.containsKey(agentId) ||
+                        Hub.visibleAccountId == workAccounts[agentId] ||
+                        now - at < ACTIVITY_PILL_MS)
             }
             .maxByOrNull { it.value }
             ?.let { (agentId, at) ->
                 ActivityInfo(
                     agentId, agents[agentId]?.name ?: "Agent",
                     workAccounts[agentId] ?: -1,
-                    pausedAgents.containsKey(agentId), at
+                    pausedAgents.containsKey(agentId),
+                    Hub.visibleAccountId == (workAccounts[agentId] ?: -1),
+                    at
                 )
             }
     }
 
     /**
      * User membuka slot [accountId] sendiri (tap avatar / tap pill).
-     * Bila slot itu slot kerja agent yang sesinya aktif, agent di-pause:
-     * user mengambil alih browsernya.
+     * Ini mode NONTON: agent TIDAK di-pause dan tetap jalan, seperti user
+     * berada di browser Muse. Pause hanya dari interaksi di halaman
+     * (lihat onUserInteractedWithPage).
      */
     fun onUserOpenedAccount(accountId: Int) {
+        // User menonton: segarkan jendela pill supaya setelah balik ke chat
+        // pill tetap tampil dan bisa tap lagi buat lihat browser (bolak-balik).
+        workAccounts.forEach { (agentId, workId) ->
+            if (workId == accountId && agents.containsKey(agentId)) {
+                lastActivityMs[agentId] = System.currentTimeMillis()
+            }
+        }
+        notifyActivity()
+    }
+
+    /**
+     * User tap "← Chat" dari browser agent. Pill TIDAK hilang karena ini:
+     * jendela aktivitas disegarkan, sesi/pause tidak berubah, tap pill
+     * membawa user kembali melihat browser dalam mode nonton.
+     */
+    fun onUserReturnedToChat(accountId: Int) {
+        workAccounts.forEach { (agentId, workId) ->
+            if (workId == accountId && agents.containsKey(agentId)) {
+                lastActivityMs[agentId] = System.currentTimeMillis()
+            }
+        }
+        notifyActivity()
+    }
+
+    /**
+     * User benar-benar berinteraksi di halaman WebView slot [accountId]
+     * (klik/ketik/scroll manual). Bila slot itu slot kerja agent yang
+     * sesinya aktif, agent di-pause: user mengambil alih browsernya.
+     * Tap pill/tombol UI MuseHub tidak lewat sini.
+     */
+    fun onUserInteractedWithPage(accountId: Int) {
         val now = System.currentTimeMillis()
         var changed = false
         workAccounts.forEach { (agentId, workId) ->
@@ -474,7 +512,7 @@ object RemoteControl {
                     locks.values.any { it.agentId == agentId }
                 if (sessionActive && pausedAgents.put(agentId, accountId) == null) {
                     changed = true
-                    Log.i(TAG, "agent $agentId di-pause user (ambil alih slot $accountId)")
+                    Log.i(TAG, "agent $agentId di-pause user (interaksi di halaman slot $accountId)")
                 }
             }
         }
@@ -1290,6 +1328,8 @@ object RemoteControl {
             .put("visibleAccountId", Hub.visibleAccountId)
             .put("currentAccountId", currentAccountProvider?.invoke() ?: Hub.visibleAccountId)
             .put("userViewingWorkAccount", workId != null && workId == Hub.visibleAccountId)
+            .put("watching", workId != null && workId == Hub.visibleAccountId &&
+                !pausedAgents.containsKey(agent.agentId))
             .put("agent", JSONObject().put("agentId", agent.agentId).put("name", agent.name))
             .put("accounts", accountsSnapshot(deadline))
             .put("ts", System.currentTimeMillis())
@@ -1298,6 +1338,9 @@ object RemoteControl {
     private fun listAccountsData(agent: AgentRecord, deadline: Long): JSONObject = JSONObject()
         .put("background", true)
         .put("paused", pausedAgents.containsKey(agent.agentId))
+        .put("watching", workAccounts[agent.agentId] != null &&
+            workAccounts[agent.agentId] == Hub.visibleAccountId &&
+            !pausedAgents.containsKey(agent.agentId))
         .put("workAccountId", workAccounts[agent.agentId] ?: JSONObject.NULL)
         .put("visibleAccountId", Hub.visibleAccountId)
         .put("accounts", accountsSnapshot(deadline))

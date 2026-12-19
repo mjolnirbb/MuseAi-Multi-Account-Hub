@@ -76,6 +76,7 @@ class MainActivity : Activity() {
     private lateinit var remoteDot: View
     private lateinit var remoteLabel: TextView
     private lateinit var agentPill: TextView
+    private lateinit var backToChatButton: TextView
     private val pillHandler = Handler(Looper.getMainLooper())
     private val pillTicker = object : Runnable {
         override fun run() {
@@ -217,6 +218,31 @@ class MainActivity : Activity() {
             FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
                 .apply { bottomMargin = dp(18) }
         )
+        // Tombol "← Chat": muncul saat slot yang dilihat bukan chat muse.ai
+        // (mis. halaman GitHub saat ambil alih browser agent) atau popup
+        // browser terbuka. Hilang sendiri begitu sudah di chat.
+        backToChatButton = TextView(this).apply {
+            visibility = View.GONE
+            text = "\u2190 Chat"
+            contentDescription = "Kembali ke chat"
+            textSize = 14f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(dp(18), dp(11), dp(18), dp(11))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(24).toFloat()
+                setColor(accent)
+                setStroke(dp(1), Color.parseColor("#3A4152"))
+            }
+            elevation = dp(6).toFloat()
+            setOnClickListener { onBackToChatClicked() }
+        }
+        container.addView(
+            backToChatButton,
+            FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.START)
+                .apply { bottomMargin = dp(18); marginStart = dp(14) }
+        )
 
         root.addView(header, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         root.addView(progress, LinearLayout.LayoutParams(MATCH_PARENT, dp(2)))
@@ -229,6 +255,12 @@ class MainActivity : Activity() {
         Hub.onFileChooser = { callback, params -> launchFileChooser(callback, params) }
         Hub.onPermissionRequest = { req -> handleWebPermission(req) }
         Hub.onGeolocationRequest = { origin, callback -> handleGeolocation(origin, callback) }
+        Hub.onUrlChanged = { id -> if (id == currentId) runOnUiThread { updateBackToChatButton() } }
+        Hub.onUserPageInteraction = { id ->
+            // Klik/ketik/scroll user di halaman agent = pause. Masuk slot saja tidak.
+            RemoteControl.onUserInteractedWithPage(id)
+            runOnUiThread { updateAgentPill() }
+        }
 
         remoteSwitch.setOnCheckedChangeListener { _, checked -> onRemoteSwitchChanged(checked) }
         RemoteControl.onStateChanged = { connected, agentName ->
@@ -670,8 +702,7 @@ class MainActivity : Activity() {
         currentId = id
         if (resumedFlag) {
             Hub.visibleAccountId = id
-            // User membuka slot ini sendiri: bila itu slot kerja agent yang
-            // sesinya aktif, agent di-pause (user mengambil alih).
+            // User membuka slot ini sendiri = nonton saja, agent tetap jalan.
             RemoteControl.onUserOpenedAccount(id)
         }
         Hub.clearUnread(id)
@@ -695,6 +726,8 @@ class MainActivity : Activity() {
         if (id in revealed) fadeInCurrent()
         updateSelection(true)
         updateBadges()
+        updateBackToChatButton()
+        updateAgentPill()
     }
 
     @Suppress("DEPRECATION")
@@ -802,14 +835,23 @@ class MainActivity : Activity() {
             pillHandler.removeCallbacks(pillTicker)
             return
         }
-        agentPill.text = if (info.paused) {
-            "⏸ ${info.agentName} pause — tap buat balikin"
-        } else {
-            "● ${info.agentName} lagi pakai browser"
+        agentPill.text = when {
+            info.paused -> "⏸ ${info.agentName} pause — tap buat balikin"
+            info.watching -> "● ${info.agentName} jalan — klik halaman buat pause"
+            else -> "● ${info.agentName} lagi pakai browser"
         }
         agentPill.contentDescription = agentPill.text
         agentPill.visibility = View.VISIBLE
+        // Pill naik ke atas tombol Chat bila tombol itu tampil: tidak tumpang tindih.
+        (agentPill.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+            lp.bottomMargin = if (::backToChatButton.isInitialized &&
+                backToChatButton.visibility == View.VISIBLE) dp(76) else dp(18)
+            agentPill.layoutParams = lp
+        }
         container.bringChildToFront(agentPill)
+        if (::backToChatButton.isInitialized && backToChatButton.visibility == View.VISIBLE) {
+            container.bringChildToFront(backToChatButton)
+        }
         pillHandler.removeCallbacks(pillTicker)
         pillHandler.postDelayed(pillTicker, 5_000L)
     }
@@ -824,11 +866,39 @@ class MainActivity : Activity() {
             RemoteControl.resumeAgent(info.agentId)
             toast("Browser dibalikin ke ${info.agentName}", false)
         } else {
-            // Lihat + ambil alih: pindah ke slot agent; open() mem-pause agent.
+            // Lihat saja (mode nonton): pindah ke slot agent, agent TETAP
+            // jalan. Pause baru bila user klik/ketik/scroll di halamannya.
             if (Hub.accounts.any { it.id == info.accountId }) {
                 open(info.accountId)
-                toast("${info.agentName} di-pause, kamu yang pegang browsernya", false)
+                toast("Nonton browser ${info.agentName}, agent tetap jalan. Klik halamannya buat pause.", false)
             }
+        }
+        updateAgentPill()
+    }
+
+    /** Tombol "← Chat" tampil hanya di luar chat muse.ai / saat popup terbuka. */
+    private fun updateBackToChatButton() {
+        if (!::backToChatButton.isInitialized) return
+        val show = currentId != -1 &&
+            (Hub.hasPopup(currentId) || !Hub.isMuseChatUrl(Hub.currentUrl(currentId)))
+        // URL kosong saat WebView baru dibuat: belum tentu di luar chat.
+        val url = Hub.currentUrl(currentId)
+        backToChatButton.visibility =
+            if (show && (Hub.hasPopup(currentId) || !url.isNullOrBlank())) View.VISIBLE else View.GONE
+        if (backToChatButton.visibility == View.VISIBLE) container.bringChildToFront(backToChatButton)
+        // Posisi pill menyesuaikan ada/tidaknya tombol Chat.
+        if (::agentPill.isInitialized && agentPill.visibility == View.VISIBLE) updateAgentPill()
+    }
+
+    private fun onBackToChatClicked() {
+        if (currentId == -1) return
+        val info = RemoteControl.activitySnapshot()
+        RemoteControl.onUserReturnedToChat(currentId)
+        Hub.backToChat(currentId)
+        backToChatButton.visibility = View.GONE
+        // Pause agent TIDAK dilepas diam-diam: pill pause tetap tampil.
+        if (info != null && info.paused && info.accountId == currentId) {
+            toast("Kembali ke chat. ${info.agentName} tetap pause \u2014 tap pill buat balikin", false)
         }
         updateAgentPill()
     }
@@ -1180,6 +1250,7 @@ class MainActivity : Activity() {
         RemoteControl.setForeground(true)
         updateRemoteUi(RemoteControl.isConnected(), RemoteControl.activeAgent())
         updateAgentPill()
+        updateBackToChatButton()
     }
 
     override fun onTrimMemory(level: Int) {
@@ -1196,6 +1267,8 @@ class MainActivity : Activity() {
         Hub.onFileChooser = null
         Hub.onPermissionRequest = null
         Hub.onGeolocationRequest = null
+        Hub.onUrlChanged = null
+        Hub.onUserPageInteraction = null
         RemoteControl.setForeground(false)
         RemoteControl.onStateChanged = null
         RemoteControl.onPairRequest = null
