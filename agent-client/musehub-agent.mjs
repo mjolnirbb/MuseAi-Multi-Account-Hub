@@ -11,7 +11,21 @@
 //   const agent = new MuseHubAgent({ relayUrl, deviceId, name });
 //   await agent.connect();               // auth / pairing (popup on phone)
 //   const res = await agent.command("status");
+//   await agent.command("switch_account", { accountId: 2 }); // slot kerja background
+//   await agent.command("navigate", { url: "https://example.com" });
+//   await agent.command("release"); // lepas lock + slot kerja + pill di HP
 //   agent.close();
+//
+// Background semantics: the agent works in its own account slot without
+// moving the slot the user is viewing. switch_account picks that background
+// work slot (it does NOT switch the user's screen); browser commands without
+// accountId target it, and an explicit accountId also sets it. Before a work
+// slot is chosen the device rejects browser commands with no_work_account.
+// While the agent is active a floating pill shows on the phone; if the user
+// taps it (or manually opens the agent's slot) the agent is paused and
+// browser/switch_account commands fail with paused_by_user until the user
+// taps the pill again to hand control back. status/list_accounts/release
+// stay available while paused.
 //
 // CLI:
 //   node musehub-agent.mjs <cmd> [jsonArgs] [--relay URL] [--device ID]
@@ -46,6 +60,7 @@ export const COMMANDS = [
   "status",
   "list_accounts",
   "switch_account",
+  "release",
   "navigate",
   "back",
   "forward",
@@ -555,7 +570,10 @@ export class MuseHubAgent extends EventEmitter {
       if (plain.ok) {
         p.resolve(plain);
       } else {
-        const err = new Error(plain.error || "Perintah gagal di device.");
+        const err = new Error(describeDeviceError(plain.error));
+        // Machine-readable prefix, e.g. "paused_by_user" / "no_work_account",
+        // so callers can branch without parsing the human message.
+        err.code = deviceErrorCode(plain.error);
         err.result = plain;
         p.reject(err);
       }
@@ -567,8 +585,13 @@ export class MuseHubAgent extends EventEmitter {
 
   // Send a browser command to the device. Resolves with the full result
   // plaintext {seq, ts, kind:"result", id, ok:true, data}. Rejects with an
-  // Error (err.result holds the plaintext) when the device reports ok:false,
-  // on timeout, or when not connected / device offline.
+  // Error (err.result holds the plaintext, err.code the device error code
+  // such as "paused_by_user" / "no_work_account") when the device reports
+  // ok:false, on timeout, or when not connected / device offline.
+  // Background mode: call switch_account {accountId} first to pick this
+  // agent's work slot (does not move the user's screen); browser commands
+  // then target that slot. Call release when done to drop the lock, the
+  // work slot, and the activity pill on the phone.
   async command(cmd, args = {}, options = {}) {
     if (!COMMANDS.includes(cmd)) {
       throw new Error(`Perintah tidak didukung: ${cmd}. Yang didukung: ${COMMANDS.join(", ")}`);
@@ -636,6 +659,38 @@ export class MuseHubAgent extends EventEmitter {
   }
 }
 
+// Device errors arrive as "code: detail" (or a bare code). Extract the code.
+export function deviceErrorCode(error) {
+  if (typeof error !== "string") return null;
+  const m = error.match(/^([a-z][a-z0-9_]*)(?::|\s|$)/);
+  return m ? m[1] : null;
+}
+
+// Turn a device error string into a clear message for CLI/library users.
+// The original device text is always preserved; known background-mode codes
+// get an extra explanation of what to do next.
+export function describeDeviceError(error) {
+  if (!error) return "Perintah gagal di device.";
+  switch (deviceErrorCode(error)) {
+    case "paused_by_user":
+      return (
+        `${error} — user sedang melihat slot agent ini di HP, jadi agent di-pause. ` +
+        "Berhenti mengirim perintah browser/switch_account (jangan retry berulang); " +
+        'tunggu user menekan tombol balikin ("Balikin ke <nama>") di pill MuseHub, ' +
+        "atau cek berkala lewat status (paused:false = sudah dilepas). " +
+        "status/list_accounts/release tetap boleh selama pause."
+      );
+    case "no_work_account":
+      return (
+        `${error} — agent belum memilih slot kerja background. ` +
+        'Panggil switch_account {"accountId":N} dulu (lihat list_accounts), ' +
+        "atau sertakan accountId eksplisit pada perintah browser."
+      );
+    default:
+      return error;
+  }
+}
+
 function describeRelayError(error) {
   switch (error) {
     case "device_offline":
@@ -679,11 +734,22 @@ Flags:
   --timeout SEC      timeout hasil perintah (default 30)
   --pair-timeout SEC timeout menunggu persetujuan pairing di HP (default 120)
 
-Contoh:
+Contoh (alur background: agent kerja di slotnya sendiri, layar user tidak pindah):
   node musehub-agent.mjs status
+  node musehub-agent.mjs list_accounts
+  node musehub-agent.mjs switch_account '{"accountId":2}'   # pilih slot kerja background
   node musehub-agent.mjs navigate '{"url":"https://example.com"}'
   node musehub-agent.mjs read_text
   node musehub-agent.mjs screenshot --out /tmp/shot.png
+  node musehub-agent.mjs release                            # selesai: lepas lock+slot+pill
+
+Catatan background/pause:
+  - Perintah browser tanpa accountId menarget slot kerja; belum dipilih ->
+    error no_work_account. accountId eksplisit juga menetapkan slot kerja.
+  - Saat agent aktif, pill melayang muncul di MuseHub. User tap pill (atau
+    manual membuka slot agent) -> agent PAUSE: perintah browser/
+    switch_account ditolak paused_by_user sampai user tap tombol balikin
+    di pill. status/list_accounts/release tetap boleh selama pause.
 
 Hasil JSON dicetak ke stdout; progres/pairing ke stderr.`;
 

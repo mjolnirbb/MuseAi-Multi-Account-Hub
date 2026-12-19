@@ -6,8 +6,12 @@ mengendalikan browser yang tetap berjalan **di dalam MuseHub di HP**, lewat
 relay online. Relay hanya jalur perintah — browser, sesi login, dan WebView
 tidak pernah pindah dari HP.
 
-> **Status saat dokumen ini ditulis: belum terdeploy dan belum dites di HP
-> fisik.** Lihat bagian 6 untuk status jujur dan checklist verifikasinya.
+> **Status: relay sudah terdeploy dan Kendali Browser sudah terverifikasi
+> end-to-end di HP user pada 2026-12-19** (status/navigate/read/screenshot/
+> back + pembuatan repo lewat slot agent). **Mode background dengan pill/
+> pause/`release` yang dijelaskan di dokumen ini adalah versi baru dan
+> belum terbukti di HP** sampai user update app dan mengetesnya. Lihat
+> bagian 6 untuk status jujur dan checklist verifikasinya.
 
 Prinsip yang disetujui user:
 
@@ -18,10 +22,22 @@ Prinsip yang disetujui user:
 - User **tidak mengurus token**. Agent yang minta akses memicu popup izin di
   HP (sekali / selalu); izin bisa dicabut per agent.
 - Multi-agent didukung, tapi **satu WebView dikunci satu agent per sesi**.
+- **Agent bekerja di background di slot kerjanya sendiri.** Perintah agent
+  tidak memindah slot yang sedang dilihat user; user tetap bisa memakai
+  MuseHub seperti biasa sementara agent bekerja di slotnya.
+- Saat agent aktif, pill melayang **"● \<nama\> lagi pakai browser"**
+  muncul di MuseHub (hilang sendiri setelah ~60 detik tanpa perintah
+  browser). User tap pill → dibawa melihat slot agent dan agent **pause**;
+  pill berubah jadi tombol balikin (mis. **"Balikin ke \<nama\>"**) yang
+  melepas pause. User manual pindah ke slot agent saat sesi aktif juga
+  mem-pause agent.
 - Kemampuan agent: buka URL, baca teks/DOM, screenshot, klik, ketik teks
-  biasa, scroll, back/forward/reload, menangani popup, pindah slot akun.
+  biasa, scroll, back/forward/reload, menangani popup, memilih slot kerja
+  background-nya sendiri (`switch_account`), dan melepas sesi (`release`).
 - Batas keras ditegakkan di app (lihat 4.5): tolak isi password/OTP, CAPTCHA,
-  pembayaran, dan domain Shopee.
+  pembayaran, dan domain Shopee. Keamanan tidak berubah oleh mode
+  background: izin per agent+fingerprint, switch on/off total, dan
+  enkripsi end-to-end lewat relay tetap sama; relay tidak diubah.
 
 ---
 
@@ -33,8 +49,8 @@ Prinsip yang disetujui user:
 |---|---|---|
 | **Agent client** | Mesin agent (di luar HP) | Mengirim perintah (buka URL, klik, baca teks, dst.) dan menerima hasil. Memegang pasangan kunci P-256 miliknya sendiri. |
 | **Relay** | Cloudflare Workers + Durable Objects (folder `relay/`) | Menerima koneksi WebSocket dari device dan agent, mengelompokkannya per `room`, meneruskan pesan. **Tidak bisa membaca isi perintah/hasil** (terenkripsi end-to-end) dan tidak bisa memalsukannya. |
-| **MuseHub (device)** | HP user (folder `app/`) | Memegang kunci device, menampilkan popup izin, menegakkan batas keras, mengeksekusi perintah di WebView, mengunci WebView per sesi agent. |
-| **WebView** | Di dalam MuseHub | Browser per slot akun yang dikendalikan. Sesi login tetap di HP. |
+| **MuseHub (device)** | HP user (folder `app/`) | Memegang kunci device, menampilkan popup izin dan pill aktivitas/pause, menegakkan batas keras, mengeksekusi perintah di WebView slot kerja agent (background, tanpa memindah slot yang dilihat user), mengunci WebView per sesi agent. |
+| **WebView** | Di dalam MuseHub | Browser per slot akun. Slot kerja agent berjalan di background; slot yang dilihat user tidak diganggu. Sesi login tetap di HP. |
 
 ### 1.2 Diagram alur
 
@@ -56,7 +72,8 @@ Prinsip yang disetujui user:
         │                                                    │       │        │
         └────────────── hasil (teks/DOM/screenshot) ─────────┤       ▼        │
                      juga terenkripsi end-to-end             │  WebView       │
-                                                             │  (slot akun,   │
+                                                             │  (slot kerja   │
+                                                             │   background,  │
                                                              │   dikunci 1    │
                                                              │   agent/sesi)  │
                                                              └────────────────┘
@@ -74,14 +91,19 @@ Alur satu perintah:
    tolak. Keputusan dikirim sebagai `pair_decision` yang **ditandatangani
    kunci device**, jadi relay tidak bisa menyetujui agent atas nama user.
 4. Setelah disetujui, agent dan device menurunkan kunci sesi bersama dari
-   ECDH. Perintah agent → relay → MuseHub terenkripsi; MuseHub
-   mendekripsi, memeriksa batas keras, mengeksekusi di WebView yang
-   terkunci untuk agent itu.
+   ECDH. Agent memilih slot kerja background-nya dengan
+   `switch_account {"accountId":N}` (ini **tidak** memindah slot yang
+   dilihat user), lalu perintah browser berikutnya berjalan di slot itu.
+   Perintah agent → relay → MuseHub terenkripsi; MuseHub mendekripsi,
+   memeriksa batas keras dan status pause, mengeksekusi di WebView slot
+   kerja yang terkunci untuk agent itu. Selama agent aktif, pill
+   "● \<nama\> lagi pakai browser" tampil di MuseHub.
 5. Hasil (teks/DOM/screenshot/status) kembali lewat jalur yang sama,
    terenkripsi dengan kunci sesi yang sama.
-6. Switch dimatikan → koneksi device diputus, semua sesi agent berakhir,
-   kunci WebView dilepas. Agent tidak bisa masuk lagi sampai switch
-   dinyalakan kembali.
+6. Selesai bekerja, agent mengirim `release` → lock, slot kerja, dan pill
+   dilepas. Atau switch dimatikan → koneksi device diputus, semua sesi
+   agent berakhir, kunci WebView dilepas. Agent tidak bisa masuk lagi
+   sampai switch dinyalakan kembali.
 
 ### 1.3 Protokol v1 (ringkas)
 
@@ -122,6 +144,40 @@ Alur satu perintah:
   room), alamat IP koneksi, waktu connect/disconnect, dan ukuran/timing
   pesan. Isi perintah, URL yang dibuka, teks halaman, dan screenshot tidak
   terbaca. Lihat risiko sisa di 4.6.
+
+### 1.5 Semantik background: slot kerja, pill, pause, release
+
+Mode background tidak mengubah protokol/relay (1.3) maupun keamanan
+(bagian 4); yang berubah hanya semantik perintah di sisi device:
+
+- **Slot kerja per agent.** `switch_account {"accountId":N}` sekarang
+  memilih slot kerja background agent pemanggil itu sendiri — **bukan**
+  memindah slot yang dilihat user. Perintah browser tanpa `accountId`
+  menarget slot kerja tersebut; `accountId` eksplisit pada perintah
+  browser juga menetapkan slot kerja. Bila slot kerja belum dipilih,
+  device menolak perintah browser dengan error **`no_work_account`**
+  (agent harus `switch_account` dulu; `list_accounts` untuk daftar slot).
+  Perintah agent tidak pernah memindah slot yang dilihat user.
+- **Pill aktivitas.** Saat agent aktif, pill melayang
+  "● \<nama\> lagi pakai browser" muncul di MuseHub dan hilang sendiri
+  setelah ~60 detik tanpa perintah browser. Pill adalah penanda
+  transparansi: user tahu ada agent bekerja walau layarnya tidak diganggu.
+- **Pause oleh user.** User tap pill → user dibawa melihat slot agent dan
+  agent **pause**. User manual pindah ke slot agent saat sesi aktif juga
+  mem-pause agent. Pill berubah jadi tombol balikin (mis.
+  "Balikin ke \<nama\>"); user tap itu → pause lepas dan agent lanjut.
+- **Selama pause:** perintah browser dan `switch_account` ditolak dengan
+  error **`paused_by_user: ...`**; `status`, `list_accounts`, dan
+  `release` tetap boleh. Agent yang kena `paused_by_user` harus berhenti
+  dan menunggu user melepas pause, bukan retry berulang.
+- **`release`** (perintah baru): agent melepas lock WebView + slot kerja +
+  sesi aktivitasnya; pill hilang. Perintah browser berikutnya butuh
+  `switch_account` lagi.
+- **Field status baru.** `status` memuat `background:true`, `paused`
+  (bool), `workAccountId` (int atau `null`), `visibleAccountId` (slot yang
+  sedang dilihat user), dan `userViewingWorkAccount` (bool).
+  `list_accounts` juga memuat `paused`/`workAccountId` milik agent
+  pemanggil bila ada.
 
 ---
 
@@ -232,11 +288,18 @@ kalau relay di-deploy ulang ke nama/subdomain yang berbeda.
    - **Selalu** — agent ini diingat sebagai approved; connect berikutnya
      langsung masuk tanpa popup (tetap hanya saat switch on).
    - **Tolak** — agent tidak diberi akses.
-5. Setelah disetujui, agent bisa mengirim perintah ke WebView yang terkunci
-   untuknya. Agent lain yang approved bisa bekerja bersamaan di WebView/slot
-   lain, tapi tidak bisa merebut WebView yang sedang dikunci agent lain
-   dalam sesi berjalan.
-6. Selesai? **Matikan switch** untuk memutus semua sesi sekaligus, atau cabut
+5. Setelah disetujui, agent memilih slot kerja background-nya
+   (`switch_account`) dan mengirim perintah ke WebView slot itu — layar
+   user tidak berpindah. Pill "● \<nama\> lagi pakai browser" menandai
+   agent sedang aktif. Agent lain yang approved bisa bekerja bersamaan di
+   WebView/slot lain, tapi tidak bisa merebut WebView yang sedang dikunci
+   agent lain dalam sesi berjalan.
+6. Mau mengintip/mengambil alih? **Tap pill** — user dibawa melihat slot
+   agent dan agent pause; tap tombol balikin di pill ("Balikin ke
+   \<nama\>") untuk melepas pause dan membiarkan agent lanjut. Pindah
+   manual ke slot agent saat sesi aktif juga mem-pause-nya.
+7. Selesai? Agent mengirim `release` untuk melepas lock/slot/pill-nya.
+   Atau **matikan switch** untuk memutus semua sesi sekaligus, atau cabut
    izin agent tertentu saja (4.3) kalau agent lain masih boleh lanjut.
 
 Contoh perintah dari sisi agent client (Node >= 22, tanpa dependensi;
@@ -248,6 +311,9 @@ node musehub-agent.mjs status \
   --relay https://musehub-relay.<subdomain-akun>.workers.dev \
   --device <deviceId> --name Abeng
 
+# alur background: pilih slot kerja dulu, kerja di sana, lalu release
+node musehub-agent.mjs list_accounts
+node musehub-agent.mjs switch_account '{"accountId":2}'  # slot kerja background, layar user tidak pindah
 node musehub-agent.mjs navigate '{"url":"https://example.com"}'
 node musehub-agent.mjs read_text
 node musehub-agent.mjs dom
@@ -256,8 +322,7 @@ node musehub-agent.mjs click '{"text":"Masuk"}'
 node musehub-agent.mjs type '{"selector":"input[name=q]","text":"teks biasa"}'
 node musehub-agent.mjs scroll '{"dy":600}'
 node musehub-agent.mjs back
-node musehub-agent.mjs list_accounts
-node musehub-agent.mjs switch_account '{"accountId":2}'
+node musehub-agent.mjs release   # lepas lock + slot kerja + pill
 ```
 
 ---
@@ -303,7 +368,8 @@ node musehub-agent.mjs switch_account '{"accountId":2}'
 ### 4.4 Switch off = stop total
 
 - Mematikan switch **Kendali Browser** memutus koneksi device ke relay,
-  mengakhiri semua sesi agent yang berjalan, dan melepas kunci WebView.
+  mengakhiri semua sesi agent yang berjalan, melepas kunci WebView, slot
+  kerja, status pause, dan pill aktivitas.
 - Selama off, agent tidak bisa connect ke device (device offline di room-nya)
   dan tidak ada perintah yang dieksekusi. Ini rem darurat utama: kalau ada
   yang terasa janggal, matikan switch dulu, urus belakangan.
@@ -325,13 +391,19 @@ perlu dipercaya untuk menegakkannya:
 Perintah yang melanggar batas ditolak dengan hasil error ke agent, bukan
 dieksekusi sebagian.
 
+Mode background tidak melonggarkan batas ini: izin tetap per
+agent+fingerprint, switch on/off tetap rem total (4.4), dan enkripsi
+end-to-end tetap sama. Pause (1.5) adalah kontrol tambahan di tangan
+user, bukan pengganti batas keras — agent yang sedang tidak di-pause pun
+tetap ditolak untuk hal-hal di atas.
+
 ### 4.6 Risiko sisa & mitigasi
 
 | Risiko | Penjelasan | Mitigasi |
 |---|---|---|
 | **Metadata di relay** | Relay (dan Cloudflare sebagai penyedia) melihat deviceId, IP, waktu online, timing & ukuran pesan — tapi bukan isi. Pola aktivitas bisa ditebak dari metadata. | Terima sebagai trade-off relay online; matikan switch saat tidak dipakai agar device tidak terlihat online; jangan sebar deviceId. |
 | **HP hilang / dicuri** | Siapa pun yang memegang HP dalam keadaan terbuka memegang sesi login WebView dan bisa menyetujui popup izin. | Kunci layar HP yang kuat; kalau hilang, cabut sesi akun penting dari perangkat lain dan anggap agent approved perlu di-pair ulang di HP baru. Switch off tidak membantu kalau HP sudah di tangan orang lain dalam keadaan terbuka. |
-| **Agent approved yang nakal / kompromi** | Agent yang sudah "selalu" bisa, saat switch on, membaca halaman yang sedang login, klik, dan ketik teks biasa di WebView yang dikuncinya — di luar batas keras 4.5. | Utamakan izin **sekali** untuk agent yang jarang dipakai; beri "selalu" hanya ke agent yang benar-benar dipercaya; cabut izin begitu tidak dibutuhkan; matikan switch saat tidak ada pekerjaan agent. |
+| **Agent approved yang nakal / kompromi** | Agent yang sudah "selalu" bisa, saat switch on, membaca halaman yang sedang login, klik, dan ketik teks biasa di WebView slot kerjanya — di luar batas keras 4.5. Karena bekerja di background, aktivitasnya tidak terlihat dari slot yang sedang dibuka user. | Pill "● \<nama\> lagi pakai browser" menandai agent aktif; tap pill untuk melihat slotnya sekaligus mem-pause-nya. Utamakan izin **sekali** untuk agent yang jarang dipakai; beri "selalu" hanya ke agent yang benar-benar dipercaya; cabut izin begitu tidak dibutuhkan; matikan switch saat tidak ada pekerjaan agent. |
 | **Popup izin disetujui tanpa dibaca** | Agent asing yang tahu deviceId bisa memicu popup; menyetujui tanpa memeriksa = memberi akses. | Periksa identitas agent di popup sebelum menyetujui; tolak permintaan yang tidak dikenal/tidak diharapkan; jangan sebar deviceId. |
 | **Squatting deviceId (TOFU)** | Pihak lain mendaftar duluan untuk deviceId yang belum terdaftar (4.1). | Daftarkan device segera setelah deploy, sebelum membagikan deviceId; bila terjadi, reset ke deviceId baru. |
 
@@ -371,6 +443,25 @@ dieksekusi sebagian.
 - Buka MuseHub ke depan (foreground) lalu minta agent connect ulang;
   permintaan yang datang saat app tertidur mungkin perlu diulang.
 
+### Error `no_work_account`
+
+- Agent mengirim perintah browser sebelum memilih slot kerja background.
+- Jalankan `list_accounts`, lalu `switch_account {"accountId":N}` untuk
+  memilih slot kerja (layar user tidak berpindah), baru kirim perintah
+  browser. Atau sertakan `accountId` eksplisit pada perintah browser —
+  itu juga menetapkan slot kerja. Setelah `release`, slot kerja kosong
+  lagi dan `switch_account` perlu diulang.
+
+### Error `paused_by_user: ...`
+
+- Bukan kerusakan: user sedang melihat slot agent (tap pill atau pindah
+  manual ke slot itu), jadi agent di-pause dan perintah browser/
+  `switch_account` ditolak.
+- Agent harus berhenti dan menunggu — jangan retry berulang. User melepas
+  pause dengan menekan tombol balikin di pill ("Balikin ke \<nama\>").
+  Selama pause, `status`/`list_accounts`/`release` tetap bisa dipakai;
+  `status` menunjukkan `paused:true/false` dan `userViewingWorkAccount`.
+
 ### Update APK: signing key harus sama
 
 - APK MuseHub versi baru harus ditandatangani **signing key yang sama**
@@ -384,34 +475,60 @@ dieksekusi sebagian.
 
 ## 6. Status & checklist verifikasi
 
-### Status jujur saat dokumen ini ditulis
+### Status jujur
 
-- Relay **belum terdeploy** ke Cloudflare; belum ada URL relay produksi.
-- Fitur **belum dites di HP fisik** (popup izin, eksekusi perintah di
-  WebView, screenshot, kunci antar-agent, batas keras — semuanya belum
-  terverifikasi di perangkat nyata).
-- Komponen `app/`, `relay/`, dan `agent-client/` dikembangkan paralel
-  mengikuti protokol v1 di bagian 1.3; dokumen ini adalah acuan arsitektur
-  dan deploy-nya, bukan bukti bahwa implementasinya sudah jalan.
+- Relay **sudah terdeploy** ke Cloudflare dan dipakai produksi. (URL relay
+  produksi dan deviceId sengaja tidak ditulis di dokumen ini.)
+- Kendali Browser **sudah terverifikasi end-to-end di HP user pada
+  2026-12-19**: `status`, `navigate`, `read_text`, `screenshot`, dan
+  `back` jalan, termasuk pembuatan repo lewat slot agent.
+- **Mode background versi baru (slot kerja tanpa memindah layar user,
+  pill aktivitas, pause/balikin, `release`, field status baru) belum
+  terbukti di HP.** Versi itu baru bisa dinyatakan jalan setelah user
+  meng-update app dan mengetesnya di HP fisik; sampai saat itu, anggap
+  semantik di 1.5 sebagai spesifikasi yang sedang dibangun, bukan bukti
+  perilaku perangkat.
+- Komponen `app/`, `relay/`, dan `agent-client/` mengikuti protokol v1 di
+  bagian 1.3; relay tidak diubah untuk mode background.
 
-### Checklist setelah deploy
+### Sudah terverifikasi di HP user (2026-12-19)
 
-Jalankan berurutan; jangan anggap fitur siap sebelum semuanya lolos di HP
-fisik:
-
-- [ ] `npx wrangler deploy` dari `relay/` sukses dan URL `*.workers.dev`
-      tercatat.
-- [ ] URL dimasukkan lewat tekan lama switch **Kendali Browser**; switch
+- [x] Relay terdeploy; URL dimasukkan ke app; switch **Kendali Browser**
       dinyalakan dan device terlihat online dari sisi agent.
+- [x] Agent approved connect dan perintah dasar jalan end-to-end:
+      `status`, `navigate`, `read_text`, `screenshot`, `back`.
+- [x] Pekerjaan nyata lewat slot agent selesai (pembuatan repo).
+
+### Masih harus dites di HP fisik (versi background + sisa checklist)
+
+Jangan anggap mode background siap sebelum semuanya lolos di HP fisik
+setelah user update app:
+
+- [ ] `switch_account` memilih slot kerja background **tanpa** memindah
+      slot yang dilihat user; perintah browser tanpa `accountId` jalan di
+      slot kerja itu; `accountId` eksplisit juga menetapkan slot kerja.
+- [ ] Perintah browser sebelum `switch_account` (dan setelah `release`)
+      ditolak dengan `no_work_account`.
+- [ ] Pill "● \<nama\> lagi pakai browser" muncul saat agent aktif dan
+      hilang sendiri setelah ~60 detik tanpa perintah browser.
+- [ ] Tap pill → user dibawa melihat slot agent dan agent pause; perintah
+      browser/`switch_account` ditolak `paused_by_user: ...`, sedangkan
+      `status`/`list_accounts`/`release` tetap jalan.
+- [ ] User manual pindah ke slot agent saat sesi aktif → agent pause juga.
+- [ ] Tap tombol balikin di pill ("Balikin ke \<nama\>") → pause lepas dan
+      agent bisa lanjut.
+- [ ] `release` melepas lock + slot kerja + pill.
+- [ ] `status` memuat `background:true`, `paused`, `workAccountId`,
+      `visibleAccountId`, `userViewingWorkAccount` yang benar; 
+      `list_accounts` memuat `paused`/`workAccountId` agent pemanggil.
 - [ ] Agent baru connect → popup izin muncul di HP; pilihan **tolak**
       benar-benar menolak akses.
 - [ ] Agent connect lagi → pilih **sekali** → sesi jalan; disconnect dan
       connect ulang → popup muncul lagi.
 - [ ] Pilih **selalu** → connect berikutnya tanpa popup; lalu cabut izin
       agent itu → connect berikutnya memicu popup lagi.
-- [ ] Perintah dasar jalan di WebView: buka URL, baca teks/DOM, screenshot,
-      klik, ketik teks biasa, scroll, back/forward/reload, popup halaman,
-      pindah slot akun.
+- [ ] Sisa perintah dasar jalan di slot kerja: DOM, klik, ketik teks
+      biasa, scroll, forward/reload, popup halaman.
 - [ ] Dua agent approved bersamaan: WebView yang dikunci agent A tidak bisa
       diambil agent B selama sesi A berjalan.
 - [ ] Batas keras terbukti menolak: isi field password, isi OTP, CAPTCHA,

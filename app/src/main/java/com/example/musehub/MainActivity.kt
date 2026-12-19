@@ -17,6 +17,8 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.MediaStore
 import android.provider.Settings
@@ -73,6 +75,16 @@ class MainActivity : Activity() {
     private lateinit var remoteSwitch: Switch
     private lateinit var remoteDot: View
     private lateinit var remoteLabel: TextView
+    private lateinit var agentPill: TextView
+    private val pillHandler = Handler(Looper.getMainLooper())
+    private val pillTicker = object : Runnable {
+        override fun run() {
+            updateAgentPill()
+            if (::agentPill.isInitialized && agentPill.visibility == View.VISIBLE) {
+                pillHandler.postDelayed(this, 5_000L)
+            }
+        }
+    }
     private var remoteSwitchGuard = false
     private val pairDialogsShowing = mutableSetOf<String>()
     private lateinit var progress: ProgressBar
@@ -181,6 +193,30 @@ class MainActivity : Activity() {
             progressTintList = ColorStateList.valueOf(accent)
         }
         container = FrameLayout(this).apply { setBackgroundColor(bg) }
+        // Pill melayang aktivitas agent background: muncul saat agent aktif
+        // memakai browser di slotnya, hilang sendiri setelah 60 detik idle.
+        // Tap = lihat + ambil alih (agent pause); tap lagi = balikin ke agent.
+        agentPill = TextView(this).apply {
+            visibility = View.GONE
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(16), dp(9), dp(16), dp(9))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(24).toFloat()
+                setColor(Color.parseColor("#1F2430"))
+                setStroke(dp(1), Color.parseColor("#3A4152"))
+            }
+            elevation = dp(6).toFloat()
+            setOnClickListener { onAgentPillClicked() }
+        }
+        container.addView(
+            agentPill,
+            FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+                .apply { bottomMargin = dp(18) }
+        )
 
         root.addView(header, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         root.addView(progress, LinearLayout.LayoutParams(MATCH_PARENT, dp(2)))
@@ -195,12 +231,12 @@ class MainActivity : Activity() {
         Hub.onGeolocationRequest = { origin, callback -> handleGeolocation(origin, callback) }
 
         remoteSwitch.setOnCheckedChangeListener { _, checked -> onRemoteSwitchChanged(checked) }
-        RemoteControl.onStateChanged = { connected, agentName -> updateRemoteUi(connected, agentName) }
-        RemoteControl.onPairRequest = { agentId, name, fingerprint -> showPairDialog(agentId, name, fingerprint) }
-        RemoteControl.onSwitchAccount = { accountId ->
-            open(accountId)
-            true
+        RemoteControl.onStateChanged = { connected, agentName ->
+            updateRemoteUi(connected, agentName)
+            updateAgentPill()
         }
+        RemoteControl.onPairRequest = { agentId, name, fingerprint -> showPairDialog(agentId, name, fingerprint) }
+        RemoteControl.onActivityChanged = { updateAgentPill() }
         RemoteControl.currentAccountProvider = { currentId }
         updateRemoteUi(RemoteControl.isConnected(), RemoteControl.activeAgent())
 
@@ -632,7 +668,12 @@ class MainActivity : Activity() {
     private fun open(id: Int) {
         prefs.edit().putInt("last", id).apply()
         currentId = id
-        if (resumedFlag) Hub.visibleAccountId = id
+        if (resumedFlag) {
+            Hub.visibleAccountId = id
+            // User membuka slot ini sendiri: bila itu slot kerja agent yang
+            // sesinya aktif, agent di-pause (user mengambil alih).
+            RemoteControl.onUserOpenedAccount(id)
+        }
         Hub.clearUnread(id)
         NotificationHelper.cancelForAccount(this, id)
 
@@ -737,6 +778,7 @@ class MainActivity : Activity() {
         }
         RemoteControl.setEnabled(checked)
         updateRemoteUi(RemoteControl.isConnected(), RemoteControl.activeAgent())
+        updateAgentPill()
         toast(if (checked) "Kendali browser aktif, menyambung ke relay…" else "Kendali browser mati", false)
     }
 
@@ -749,6 +791,46 @@ class MainActivity : Activity() {
         }
         (remoteDot.background as? GradientDrawable)?.setColor(color)
         remoteLabel.text = if (connected && !agentName.isNullOrBlank()) agentName else "Kendali"
+    }
+
+    /** Pill melayang: satu-satunya indikator agent background yang aktif. */
+    private fun updateAgentPill() {
+        if (!::agentPill.isInitialized) return
+        val info = RemoteControl.activitySnapshot()
+        if (info == null) {
+            agentPill.visibility = View.GONE
+            pillHandler.removeCallbacks(pillTicker)
+            return
+        }
+        agentPill.text = if (info.paused) {
+            "⏸ ${info.agentName} pause — tap buat balikin"
+        } else {
+            "● ${info.agentName} lagi pakai browser"
+        }
+        agentPill.contentDescription = agentPill.text
+        agentPill.visibility = View.VISIBLE
+        container.bringChildToFront(agentPill)
+        pillHandler.removeCallbacks(pillTicker)
+        pillHandler.postDelayed(pillTicker, 5_000L)
+    }
+
+    private fun onAgentPillClicked() {
+        val info = RemoteControl.activitySnapshot() ?: run {
+            updateAgentPill()
+            return
+        }
+        if (info.paused) {
+            // Balikin ke agent: pause dilepas, agent lanjut di background.
+            RemoteControl.resumeAgent(info.agentId)
+            toast("Browser dibalikin ke ${info.agentName}", false)
+        } else {
+            // Lihat + ambil alih: pindah ke slot agent; open() mem-pause agent.
+            if (Hub.accounts.any { it.id == info.accountId }) {
+                open(info.accountId)
+                toast("${info.agentName} di-pause, kamu yang pegang browsernya", false)
+            }
+        }
+        updateAgentPill()
     }
 
     private fun showPairDialog(agentId: String, name: String, fingerprint: String) {
@@ -1097,6 +1179,7 @@ class MainActivity : Activity() {
         // Tampilkan popup pairing yang masuk saat activity tidak di depan.
         RemoteControl.setForeground(true)
         updateRemoteUi(RemoteControl.isConnected(), RemoteControl.activeAgent())
+        updateAgentPill()
     }
 
     override fun onTrimMemory(level: Int) {
@@ -1116,8 +1199,9 @@ class MainActivity : Activity() {
         RemoteControl.setForeground(false)
         RemoteControl.onStateChanged = null
         RemoteControl.onPairRequest = null
-        RemoteControl.onSwitchAccount = null
+        RemoteControl.onActivityChanged = null
         RemoteControl.currentAccountProvider = null
+        pillHandler.removeCallbacks(pillTicker)
         pendingGeolocation?.second?.invoke(pendingGeolocation!!.first, false, false)
         pendingGeolocation = null
         pendingWebPermission?.deny()

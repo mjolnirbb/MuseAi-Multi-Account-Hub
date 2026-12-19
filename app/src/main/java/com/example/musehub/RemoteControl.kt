@@ -76,6 +76,13 @@ import javax.net.ssl.SSLSocketFactory
  *   agent per sesi. Agent lain yang memerintah WebView yang sama langsung
  *   ditolak dengan error "busy" (tanpa antre). Lock lepas saat switch OFF,
  *   agent dicabut/kedaluwarsa, atau idle >5 menit.
+ * - Background: tiap agent punya slot kerja sendiri (dipilih lewat
+ *   switch_account). Perintah agent TIDAK memindah slot yang sedang dilihat
+ *   user. Saat agent aktif, UI menampilkan pill melayang; pill hilang
+ *   sendiri setelah 60 detik tanpa perintah browser. User tap pill (atau
+ *   manual pindah ke slot agent saat sesi aktif) = ambil alih: agent
+ *   PAUSE dan perintah berikutnya ditolak "paused_by_user" sampai user
+ *   melepasnya kembali lewat pill yang sama.
  * - Batas keras (password/OTP/kartu, CAPTCHA, tombol pembayaran, domain
  *   Shopee) ditegakkan di JS guard + cek domain native sebelum/sesudah.
  */
@@ -87,6 +94,8 @@ object RemoteControl {
     private const val MAX_TS_SKEW_MS = 5 * 60_000L
     private const val ONCE_TTL_MS = 60 * 60_000L
     private const val LOCK_IDLE_MS = 5 * 60_000L
+    /** Pill aktivitas hilang setelah sekian lama tanpa perintah browser. */
+    const val ACTIVITY_PILL_MS = 60_000L
     private const val CMD_TIMEOUT_MS = 30_000L
     private const val MAX_WS_MESSAGE = 2 * 1024 * 1024
     private const val NOTIF_CHANNEL = "muse_remote"
@@ -96,6 +105,12 @@ object RemoteControl {
     const val DEFAULT_RELAY_URL = "https://musehub-relay.dani-ridwan0893.workers.dev"
 
     data class AgentInfo(val agentId: String, val name: String, val always: Boolean, val expiresAt: Long)
+
+    /** Keadaan aktivitas agent untuk pill melayang di UI. */
+    data class ActivityInfo(
+        val agentId: String, val agentName: String, val accountId: Int,
+        val paused: Boolean, val lastActivityMs: Long
+    )
 
     private class AgentRecord(
         val agentId: String,
@@ -114,10 +129,11 @@ object RemoteControl {
 
     private class LockEntry(val agentId: String, val view: WeakReference<WebView>, var lastUsedMs: Long)
 
-    // Callback ke MainActivity. onSwitchAccount dipanggil di main thread.
+    // Callback ke MainActivity (dipanggil di main thread).
     var onStateChanged: ((connected: Boolean, activeAgentName: String?) -> Unit)? = null
     var onPairRequest: ((agentId: String, name: String, fingerprint: String) -> Unit)? = null
-    var onSwitchAccount: ((accountId: Int) -> Boolean)? = null
+    /** Dipanggil tiap aktivitas/pause agent berubah; UI memperbarui pill. */
+    var onActivityChanged: (() -> Unit)? = null
     var currentAccountProvider: (() -> Int)? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -148,6 +164,12 @@ object RemoteControl {
     // memicu popup lagi selama 5 menit (anti spam / spoof nama).
     private val pairCooldownUntil = ConcurrentHashMap<String, Long>()
     private val locks = ConcurrentHashMap<String, LockEntry>()
+    // Slot kerja background per agent (dipilih agent lewat switch_account).
+    private val workAccounts = ConcurrentHashMap<String, Int>()
+    // Agent yang sedang di-pause user (ambil alih); nilai = slot kerjanya.
+    private val pausedAgents = ConcurrentHashMap<String, Int>()
+    // Aktivitas perintah browser terakhir per agent (untuk pill 60 detik).
+    private val lastActivityMs = ConcurrentHashMap<String, Long>()
     private val pendingRevokes = LinkedHashMap<String, Boolean>()
 
     // Kunci device (dimuat/dibuat malas di thread koneksi, bukan main thread).
@@ -225,6 +247,9 @@ object RemoteControl {
             connected = false
             activeAgentName = null
             locks.clear()
+            workAccounts.clear()
+            pausedAgents.clear()
+            lastActivityMs.clear()
             sessionKeys.clear()
             synchronized(pendingPairs) { pendingPairs.clear() }
             agents.entries.removeAll { !it.value.always }
@@ -278,7 +303,7 @@ object RemoteControl {
             val expired = !e.value.always && e.value.expiresAt in 1..now
             if (expired) {
                 sessionKeys.remove(e.key)
-                releaseLocks(e.key)
+                clearAgentSession(e.key)
             }
             expired
         }
@@ -365,7 +390,7 @@ object RemoteControl {
     fun revokeAgent(agentId: String) {
         agents.remove(agentId)
         sessionKeys.remove(agentId)
-        releaseLocks(agentId)
+        clearAgentSession(agentId)
         persistAgents()
         synchronized(pendingPairs) { pendingPairs.remove(agentId) }
         if (activeAgentName != null && agents.values.none { it.name == activeAgentName }) {
@@ -385,6 +410,85 @@ object RemoteControl {
 
     private fun releaseLocks(agentId: String) {
         locks.entries.removeAll { it.value.agentId == agentId }
+    }
+
+    /** Lepas seluruh sesi background agent: lock, slot kerja, pause, aktivitas. */
+    private fun clearAgentSession(agentId: String) {
+        releaseLocks(agentId)
+        workAccounts.remove(agentId)
+        pausedAgents.remove(agentId)
+        lastActivityMs.remove(agentId)
+        notifyActivity()
+    }
+
+    private fun notifyActivity() {
+        val cb = onActivityChanged ?: return
+        mainHandler.post { cb() }
+    }
+
+    private fun markActivity(agent: AgentRecord) {
+        lastActivityMs[agent.agentId] = System.currentTimeMillis()
+        activeAgentName = agent.name
+        notifyActivity()
+    }
+
+    fun isPaused(agentId: String): Boolean = pausedAgents.containsKey(agentId)
+
+    /**
+     * Agent paling baru aktif yang pill-nya harus tampil, atau null.
+     * Pill tampil selama sesi belum dilepas dan perintah browser terakhir
+     * < ACTIVITY_PILL_MS lalu; agent yang di-pause user tetap tampil
+     * (sebagai tombol balikin) sampai dilepas/di-release/switch off.
+     */
+    fun activitySnapshot(): ActivityInfo? {
+        if (!enabled) return null
+        val now = System.currentTimeMillis()
+        return lastActivityMs.entries
+            .filter { (agentId, at) ->
+                agents.containsKey(agentId) && workAccounts.containsKey(agentId) &&
+                    (pausedAgents.containsKey(agentId) || now - at < ACTIVITY_PILL_MS)
+            }
+            .maxByOrNull { it.value }
+            ?.let { (agentId, at) ->
+                ActivityInfo(
+                    agentId, agents[agentId]?.name ?: "Agent",
+                    workAccounts[agentId] ?: -1,
+                    pausedAgents.containsKey(agentId), at
+                )
+            }
+    }
+
+    /**
+     * User membuka slot [accountId] sendiri (tap avatar / tap pill).
+     * Bila slot itu slot kerja agent yang sesinya aktif, agent di-pause:
+     * user mengambil alih browsernya.
+     */
+    fun onUserOpenedAccount(accountId: Int) {
+        val now = System.currentTimeMillis()
+        var changed = false
+        workAccounts.forEach { (agentId, workId) ->
+            if (workId == accountId && agents.containsKey(agentId)) {
+                val at = lastActivityMs[agentId] ?: 0L
+                val sessionActive = pausedAgents.containsKey(agentId) ||
+                    now - at < LOCK_IDLE_MS ||
+                    locks.values.any { it.agentId == agentId }
+                if (sessionActive && pausedAgents.put(agentId, accountId) == null) {
+                    changed = true
+                    Log.i(TAG, "agent $agentId di-pause user (ambil alih slot $accountId)")
+                }
+            }
+        }
+        if (changed) notifyActivity()
+    }
+
+    /** User melepas pause lewat pill: agent boleh lanjut di background. */
+    fun resumeAgent(agentId: String) {
+        if (pausedAgents.remove(agentId) != null) {
+            // Segarkan jendela pill supaya user melihat agent jalan lagi.
+            lastActivityMs[agentId] = System.currentTimeMillis()
+            Log.i(TAG, "agent $agentId dilanjutkan user")
+            notifyActivity()
+        }
     }
 
     private fun resetSeq(agentId: String) {
@@ -889,7 +993,7 @@ object RemoteControl {
         if (!agent.always && agent.expiresAt in 1..now) {
             agents.remove(agent.agentId)
             sessionKeys.remove(agent.agentId)
-            releaseLocks(agent.agentId)
+            clearAgentSession(agent.agentId)
             sendResult(agent, id, false, null, "pairing_expired: izin sekali sudah kedaluwarsa")
             return
         }
@@ -978,13 +1082,16 @@ object RemoteControl {
         locks[key] = LockEntry(agent.agentId, WeakReference(t.view), now)
     }
 
-    private fun resolveTarget(args: JSONObject, deadline: Long): Target = onMain(deadline) {
+    private fun resolveTarget(agent: AgentRecord, args: JSONObject, deadline: Long): Target = onMain(deadline) {
+        // Background: target adalah slot kerja agent itu sendiri, BUKAN slot
+        // yang sedang dilihat user. accountId eksplisit menetapkan slot kerja.
         val accountId = when {
             args.has("accountId") && !args.isNull("accountId") -> args.optInt("accountId", -1)
-            Hub.visibleAccountId != -1 -> Hub.visibleAccountId
-            (currentAccountProvider?.invoke() ?: -1) != -1 -> currentAccountProvider!!.invoke()
-            Hub.accounts.isNotEmpty() -> Hub.accounts.first().id
-            else -> -1
+            workAccounts.containsKey(agent.agentId) -> workAccounts[agent.agentId]!!
+            else -> fail(
+                "no_work_account: pilih slot kerja background dulu lewat " +
+                    "switch_account {\"accountId\":N} (slot agent sendiri, bukan slot user)"
+            )
         }
         if (Hub.accounts.none { it.id == accountId }) fail("not_found: akun $accountId tidak ada")
         val target = args.optString("target", "main").lowercase()
@@ -1069,16 +1176,31 @@ object RemoteControl {
     }
 
     private fun executeCommand(agent: AgentRecord, cmd: String, args: JSONObject, deadline: Long): JSONObject {
+        // Pause oleh user: hanya status/list_accounts/release yang boleh lewat.
+        if (pausedAgents.containsKey(agent.agentId) &&
+            cmd !in setOf("status", "list_accounts", "release")
+        ) {
+            fail(
+                "paused_by_user: user sedang mengambil alih browser slot " +
+                    "${pausedAgents[agent.agentId]}; perintah ditahan sampai user melepasnya kembali"
+            )
+        }
         return when (cmd) {
             "status" -> statusData(agent, deadline)
-            "list_accounts" -> listAccountsData(deadline)
+            "list_accounts" -> listAccountsData(agent, deadline)
             "switch_account" -> switchAccount(agent, args, deadline)
+            "release" -> {
+                clearAgentSession(agent.agentId)
+                JSONObject().put("released", true).put("background", true)
+            }
             "popup_list" -> popupList(args, deadline)
             "navigate", "back", "forward", "reload", "read_text", "dom",
             "click", "type", "scroll", "screenshot", "popup_close" -> {
                 if (cmd == "popup_close") args.put("target", "popup")
-                val t = resolveTarget(args, deadline)
+                val t = resolveTarget(agent, args, deadline)
                 acquireLock(agent, t)
+                workAccounts[agent.agentId] = t.accountId
+                markActivity(agent)
                 checkShopeeBefore(cmd, t, deadline)
                 when (cmd) {
                     "navigate" -> navigate(t, args, deadline)
@@ -1156,34 +1278,52 @@ object RemoteControl {
         arr
     }
 
-    private fun statusData(agent: AgentRecord, deadline: Long): JSONObject = JSONObject()
-        .put("connected", connected)
-        .put("remoteEnabled", enabled)
-        .put("deviceId", deviceIdValue)
-        .put("visibleAccountId", Hub.visibleAccountId)
-        .put("currentAccountId", currentAccountProvider?.invoke() ?: Hub.visibleAccountId)
-        .put("agent", JSONObject().put("agentId", agent.agentId).put("name", agent.name))
-        .put("accounts", accountsSnapshot(deadline))
-        .put("ts", System.currentTimeMillis())
+    private fun statusData(agent: AgentRecord, deadline: Long): JSONObject {
+        val workId = workAccounts[agent.agentId]
+        return JSONObject()
+            .put("connected", connected)
+            .put("remoteEnabled", enabled)
+            .put("deviceId", deviceIdValue)
+            .put("background", true)
+            .put("paused", pausedAgents.containsKey(agent.agentId))
+            .put("workAccountId", workId ?: JSONObject.NULL)
+            .put("visibleAccountId", Hub.visibleAccountId)
+            .put("currentAccountId", currentAccountProvider?.invoke() ?: Hub.visibleAccountId)
+            .put("userViewingWorkAccount", workId != null && workId == Hub.visibleAccountId)
+            .put("agent", JSONObject().put("agentId", agent.agentId).put("name", agent.name))
+            .put("accounts", accountsSnapshot(deadline))
+            .put("ts", System.currentTimeMillis())
+    }
 
-    private fun listAccountsData(deadline: Long): JSONObject = JSONObject()
+    private fun listAccountsData(agent: AgentRecord, deadline: Long): JSONObject = JSONObject()
+        .put("background", true)
+        .put("paused", pausedAgents.containsKey(agent.agentId))
+        .put("workAccountId", workAccounts[agent.agentId] ?: JSONObject.NULL)
         .put("visibleAccountId", Hub.visibleAccountId)
         .put("accounts", accountsSnapshot(deadline))
 
+    /**
+     * switch_account = memilih slot kerja BACKGROUND agent itu sendiri.
+     * Layar user TIDAK dipindah; visibleAccountId user tidak berubah.
+     * WebView slot itu disiapkan (ensure) tanpa ditampilkan.
+     */
     private fun switchAccount(agent: AgentRecord, args: JSONObject, deadline: Long): JSONObject {
         val accountId = args.optInt("accountId", -1)
-        // Semua agent approved boleh switch_account; dicatat di log.
-        Log.i(TAG, "switch_account oleh agent ${agent.agentId} (${agent.name}) ke akun $accountId")
+        Log.i(TAG, "switch_account (slot kerja background) oleh agent ${agent.agentId} (${agent.name}) ke akun $accountId")
         onMain(deadline) {
             if (Hub.accounts.none { it.id == accountId }) fail("not_found: akun $accountId tidak ada")
-            val handled = onSwitchAccount?.invoke(accountId) ?: false
-            if (!handled) {
-                Hub.ensure(appCtx!!, accountId)
-                prefs().edit().putInt("last", accountId).apply()
-            }
-            Hub.visibleAccountId = accountId
+            Hub.ensure(appCtx!!, accountId)
         }
-        return JSONObject().put("accountId", accountId).put("visibleAccountId", accountId)
+        // Pindah slot kerja: lock lama di slot lain dilepas.
+        locks.entries.removeAll { it.value.agentId == agent.agentId }
+        workAccounts[agent.agentId] = accountId
+        markActivity(agent)
+        return JSONObject()
+            .put("accountId", accountId)
+            .put("workAccountId", accountId)
+            .put("background", true)
+            .put("paused", pausedAgents.containsKey(agent.agentId))
+            .put("visibleAccountId", Hub.visibleAccountId)
     }
 
     private fun popupList(args: JSONObject, deadline: Long): JSONObject {

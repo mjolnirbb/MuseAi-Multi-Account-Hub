@@ -15,10 +15,13 @@ import os from "node:os";
 import path from "node:path";
 
 import {
+  COMMANDS,
   MuseHubAgent,
   checkSeqTs,
   decryptMessage,
   deriveSharedKey,
+  describeDeviceError,
+  deviceErrorCode,
   encryptMessage,
   fingerprint,
   loadOrCreateKeys,
@@ -281,8 +284,32 @@ try {
   await assert.rejects(() => agent.command("eval", {}), /tidak didukung/);
   await assert.rejects(() => agent.command("rm_rf", {}), /tidak didukung/);
   await assert.rejects(() => agent.command("status"), /Belum connect/);
+  // Background mode: release is a real command (fails only for not-connected,
+  // not as unsupported), alongside switch_account for the work slot.
+  assert.ok(COMMANDS.includes("release"), "COMMANDS harus memuat release");
+  assert.ok(COMMANDS.includes("switch_account"));
+  await assert.rejects(() => agent.command("release"), /Belum connect/);
   agent.close();
-  ok("validasi nama perintah & error belum-connect");
+  ok("validasi nama perintah (termasuk release) & error belum-connect");
+
+  // Device error codes: paused_by_user / no_work_account get a clear,
+  // actionable message with the original device text preserved; anything
+  // else passes through unchanged.
+  assert.equal(deviceErrorCode("paused_by_user: user melihat slot ini"), "paused_by_user");
+  assert.equal(deviceErrorCode("no_work_account"), "no_work_account");
+  assert.equal(deviceErrorCode("Sesuatu gagal"), null);
+  assert.equal(deviceErrorCode(undefined), null);
+  const pausedMsg = describeDeviceError("paused_by_user: user melihat slot ini");
+  assert.match(pausedMsg, /^paused_by_user: user melihat slot ini/);
+  assert.match(pausedMsg, /di-pause/);
+  assert.match(pausedMsg, /Balikin ke/);
+  assert.match(pausedMsg, /status\/list_accounts\/release tetap boleh/);
+  const noWorkMsg = describeDeviceError("no_work_account: pilih slot dulu");
+  assert.match(noWorkMsg, /^no_work_account: pilih slot dulu/);
+  assert.match(noWorkMsg, /switch_account/);
+  assert.equal(describeDeviceError("error lain dari device"), "error lain dari device");
+  assert.equal(describeDeviceError(undefined), "Perintah gagal di device.");
+  ok("error paused_by_user/no_work_account diteruskan jelas ke pemakai");
 
   console.log(`\nSELFTEST LULUS (${passed} grup pemeriksaan)`);
 } finally {

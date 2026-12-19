@@ -4,6 +4,10 @@ Client untuk agent (AI/program lain) mengendalikan browser MuseHub di HP
 lewat relay, protokol v1. Node ≥ 22, **tanpa dependensi eksternal**
 (WebSocket global + `node:crypto`).
 
+Agent bekerja **di background, di slot akun kerjanya sendiri**: perintah
+agent tidak memindah slot yang sedang dilihat user di HP. User tetap bisa
+memakai MuseHub seperti biasa sementara agent bekerja di slotnya.
+
 Kunci agent dibuat otomatis saat pertama jalan dan disimpan di
 `~/.musehub-agent/keys.json` (mode `0600`). Tidak ada token manual yang
 perlu diurus. Config terakhir (relay/device/nama) disimpan di
@@ -27,8 +31,10 @@ node musehub-agent.mjs status \
   --relay https://musehub-relay.<akun>.workers.dev \
   --device <deviceId> --name "Agent Saya"
 
-# berikutnya config tersimpan, cukup:
+# berikutnya config tersimpan, cukup. Alur background yang benar:
 node musehub-agent.mjs status
+node musehub-agent.mjs list_accounts
+node musehub-agent.mjs switch_account '{"accountId":2}'  # pilih slot kerja background agent ini
 node musehub-agent.mjs navigate '{"url":"https://example.com"}'
 node musehub-agent.mjs read_text
 node musehub-agent.mjs click '{"selector":"#tombol"}'
@@ -36,6 +42,7 @@ node musehub-agent.mjs type '{"selector":"#cari","text":"halo"}'
 node musehub-agent.mjs scroll '{"dy":600}'
 node musehub-agent.mjs screenshot --out /tmp/shot.png
 node musehub-agent.mjs popup_list
+node musehub-agent.mjs release   # selesai: lepas lock + slot kerja + pill di HP
 ```
 
 Hasil JSON dicetak ke stdout (progres/pairing ke stderr), exit code 0 bila
@@ -45,9 +52,41 @@ Alternatif config lewat env: `MUSEHUB_RELAY_URL`, `MUSEHUB_DEVICE_ID`,
 `MUSEHUB_AGENT_NAME`. Flag mengalahkan env, env mengalahkan config tersimpan.
 
 Perintah yang didukung: `status`, `list_accounts`, `switch_account`,
-`navigate`, `back`, `forward`, `reload`, `read_text`, `dom`, `click`,
-`type`, `scroll`, `screenshot`, `popup_list`, `popup_close`.
+`release`, `navigate`, `back`, `forward`, `reload`, `read_text`, `dom`,
+`click`, `type`, `scroll`, `screenshot`, `popup_list`, `popup_close`.
 Nama di luar daftar ditolak client sebelum dikirim.
+
+## Background, slot kerja, pill & pause
+
+- `switch_account {"accountId":N}` memilih **slot kerja background agent
+  ini sendiri** — bukan memindah layar user. Perintah browser tanpa
+  `accountId` menarget slot kerja itu; `accountId` eksplisit pada perintah
+  browser juga menetapkan slot kerja. Bila slot kerja belum dipilih, device
+  menolak perintah browser dengan error **`no_work_account`** — panggil
+  `switch_account` dulu (lihat `list_accounts` untuk daftar slot).
+- Saat agent aktif, pill melayang **"● \<nama\> lagi pakai browser"**
+  muncul di MuseHub dan hilang sendiri setelah ~60 detik tanpa perintah
+  browser. Jadi user selalu tahu ada agent yang sedang bekerja, tanpa
+  layarnya diganggu.
+- User tap pill → user dibawa melihat slot agent dan agent **PAUSE**.
+  User manual pindah ke slot agent saat sesi aktif juga mem-pause agent.
+  Pill berubah jadi tombol balikin (mis. **"Balikin ke \<nama\>"**); user
+  tap itu → pause lepas dan agent lanjut.
+- Selama pause, perintah browser dan `switch_account` ditolak device
+  dengan error **`paused_by_user: ...`**. Client meneruskannya jelas:
+  JSON hasil error ke stdout, pesan penjelasan ke stderr (library:
+  `err.code === "paused_by_user"`, teks asli device di `err.result.error`).
+  Agent yang kena pause harus **berhenti** — jangan retry berulang —
+  dan menunggu user melepas pause. `status`, `list_accounts`, dan
+  `release` tetap boleh selama pause; cek `status` berkala
+  (`paused:false` = sudah dilepas) bila perlu.
+- `release` mengakhiri sesi aktivitas agent: lock WebView, slot kerja,
+  dan pill dilepas. Panggil saat pekerjaan selesai. Setelah `release`,
+  perintah browser berikutnya butuh `switch_account` lagi.
+- `status` memuat field background: `background:true`, `paused` (bool),
+  `workAccountId` (int atau `null`), `visibleAccountId` (slot yang sedang
+  dilihat user), `userViewingWorkAccount` (bool). `list_accounts` juga
+  memuat `paused`/`workAccountId` milik agent pemanggil bila ada.
 
 Untuk `screenshot --out FILE`: gambar disimpan ke file dan JSON hasil
 mengganti base64 dengan `{format, savedTo, bytes}`. Format hasil yang
@@ -69,8 +108,10 @@ const agent = new MuseHubAgent({
 });
 await agent.connect(); // auth; pairing -> popup izin di HP, ditunggu di sini
 
+await agent.command("switch_account", { accountId: 2 }); // slot kerja background
 const res = await agent.command("navigate", { url: "https://example.com" });
 console.log(res.ok, res.data);
+await agent.command("release"); // selesai: lepas lock + slot kerja + pill
 
 agent.on("event", (ev) => console.log("event dari HP:", ev));
 agent.on("device_status", ({ online }) => console.log("device online:", online));
@@ -79,7 +120,10 @@ agent.close();
 
 - `command(cmd, args)` resolve dengan plaintext hasil utuh
   `{seq, ts, kind:"result", id, ok:true, data}`. Bila device membalas
-  `ok:false`, promise reject dengan `Error` yang punya properti `.result`.
+  `ok:false`, promise reject dengan `Error` yang punya properti `.result`
+  (plaintext utuh) dan `.code` (kode error device, mis.
+  `"paused_by_user"` / `"no_work_account"`); pesan error-nya sudah
+  dilengkapi penjelasan tindakan berikutnya untuk kedua kode itu.
 - Timeout perintah default 30 detik (`commandTimeoutMs` / per-call
   `{timeoutMs}`), timeout pairing default 120 detik (`pairTimeoutMs`).
 - Balasan diverifikasi: `seq` harus naik, `ts` harus segar (±5 menit).
@@ -95,6 +139,11 @@ dan agent tidak bisa mem-bypass-nya:
 
 Untuk hal-hal itu user harus melakukannya sendiri di HP. Agent sebaiknya
 berhenti dan meminta user, bukan mencoba mengakali.
+
+Mode background tidak mengubah keamanan: izin tetap per agent+fingerprint
+(popup sekali/selalu, bisa dicabut), switch **Kendali Browser** on/off
+tetap rem total, batas keras di atas tetap ditegakkan app, dan perintah/
+hasil tetap terenkripsi end-to-end lewat relay (relay tidak diubah).
 
 ## Protokol v1 (ringkas, untuk implementasi sisi lain)
 
