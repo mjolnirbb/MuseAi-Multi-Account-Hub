@@ -101,8 +101,13 @@ class MainActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(bg)
-            fitsSystemWindows = true
+            // Jangan fitsSystemWindows: digabung adjustResize, inset keyboard
+            // diterapkan dua kali (window menyusut + padding bawah), tinggi
+            // WebView berosilasi dan kotak chat muse.ai naik-turun saat teks
+            // wrap ke baris ke-2. Insets ditangani manual & stabil di bawah.
+            fitsSystemWindows = false
         }
+        applyStableInsets(root)
 
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -270,6 +275,37 @@ class MainActivity : Activity() {
     }
 
     @Suppress("DEPRECATION")
+    /**
+     * Insets stabil anti-jitter keyboard.
+     * API 30+: edge-to-edge, padding root = status bar (atas) dan
+     * max(keyboard, nav bar) (bawah). Padding hanya diubah bila nilainya
+     * benar-benar berubah, jadi mengetik/wrap teks di WebView tidak pernah
+     * memicu resize native berulang. Tanpa WindowInsetsAnimation.
+     * API <30: perilaku lama (fitsSystemWindows + adjustResize).
+     */
+    private fun applyStableInsets(root: View) {
+        if (Build.VERSION.SDK_INT < 30) {
+            root.fitsSystemWindows = true
+            return
+        }
+        window.setDecorFitsSystemWindows(false)
+        var lastL = -1; var lastT = -1; var lastR = -1; var lastB = -1
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            val bars = insets.getInsets(
+                android.view.WindowInsets.Type.systemBars() or
+                    android.view.WindowInsets.Type.displayCutout()
+            )
+            val ime = insets.getInsets(android.view.WindowInsets.Type.ime())
+            val bottom = maxOf(bars.bottom, ime.bottom)
+            if (bars.left != lastL || bars.top != lastT || bars.right != lastR || bottom != lastB) {
+                lastL = bars.left; lastT = bars.top; lastR = bars.right; lastB = bottom
+                v.setPadding(bars.left, bars.top, bars.right, bottom)
+            }
+            android.view.WindowInsets.CONSUMED
+        }
+        root.requestApplyInsets()
+    }
+
     private fun styleSystemBars() {
         window.statusBarColor = bg
         window.navigationBarColor = surface
