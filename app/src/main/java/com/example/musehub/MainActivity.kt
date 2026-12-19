@@ -18,6 +18,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
+import android.provider.MediaStore
 import android.provider.Settings
 import android.text.InputType
 import android.text.TextUtils
@@ -40,6 +41,7 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.content.FileProvider
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewFeature
 
@@ -59,6 +61,8 @@ class MainActivity : Activity() {
     private var bgEnabled = false
     private var resumedFlag = false
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingCameraUri: Uri? = null
+    private var pendingCameraFile: java.io.File? = null
     private var pendingWebPermission: PermissionRequest? = null
     private var pendingGeolocation: Pair<String, GeolocationPermissions.Callback>? = null
 
@@ -224,32 +228,75 @@ class MainActivity : Activity() {
     ): Boolean {
         filePathCallback?.onReceiveValue(null)
         filePathCallback = callback
+        pendingCameraUri = null
+        pendingCameraFile = null
         val multiple = params?.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
-        val primaryIntent = try {
+        val accept = params?.acceptTypes?.filter { it.isNotBlank() } ?: emptyList()
+        val wantsImage = accept.isEmpty() || accept.any {
+            it == "*/*" || it.startsWith("image/") || it.lowercase() in
+                listOf(".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif")
+        }
+        val wantsVideo = accept.any { it.startsWith("video/") }
+        val capture = params?.isCaptureEnabled == true
+
+        // Intent galeri/file sesuai accept types & mode multiple halaman.
+        val galleryIntent = try {
             params?.createIntent()?.apply {
                 if (multiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
             }
-        } catch (_: Exception) {
-            null
+        } catch (_: Exception) { null } ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = accept.firstOrNull { it.contains("/") } ?: "*/*"
+            if (accept.size > 1) putExtra(Intent.EXTRA_MIME_TYPES, accept.toTypedArray())
+            if (multiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
         }
-        if (primaryIntent != null) {
-            try {
-                startActivityForResult(Intent.createChooser(primaryIntent, "Pilih File"), FILE_CHOOSER_REQ)
-                return true
-            } catch (_: Exception) { }
+
+        // Intent kamera sistem (tanpa izin kamera manual): foto ditulis ke
+        // file cache lewat FileProvider, URI-nya dikembalikan ke WebView.
+        val cameraIntent = if (wantsImage || wantsVideo) buildCameraIntent(wantsVideo && !wantsImage) else null
+
+        // Halaman minta capture langsung -> buka kamera saja.
+        if (capture && cameraIntent != null) {
+            return try {
+                startActivityForResult(cameraIntent, FILE_CHOOSER_REQ); true
+            } catch (_: Exception) { launchGalleryOnly(galleryIntent) }
         }
+        // Accept gambar umum -> chooser Kamera + Galeri/File.
+        if (cameraIntent != null) {
+            return try {
+                val chooser = Intent.createChooser(galleryIntent, "Kamera atau Galeri")
+                chooser.putExtra(Intent.EXTRA_INITIAL_INTENTS, arrayOf(cameraIntent))
+                startActivityForResult(chooser, FILE_CHOOSER_REQ); true
+            } catch (_: Exception) { launchGalleryOnly(galleryIntent) }
+        }
+        return launchGalleryOnly(galleryIntent)
+    }
+
+    private fun launchGalleryOnly(galleryIntent: Intent): Boolean = try {
+        startActivityForResult(Intent.createChooser(galleryIntent, "Pilih File"), FILE_CHOOSER_REQ)
+        true
+    } catch (_: Exception) {
+        val cb = filePathCallback; filePathCallback = null
+        pendingCameraUri = null; pendingCameraFile = null
+        toast("Gagal membuka pemilih file di HP.", false)
+        cb?.onReceiveValue(null)
+        false
+    }
+
+    private fun buildCameraIntent(video: Boolean): Intent? {
         return try {
-            val fallback = Intent(Intent.ACTION_GET_CONTENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                type = "*/*"
-                if (multiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            val dir = java.io.File(cacheDir, "camera").apply { mkdirs() }
+            val ext = if (video) "mp4" else "jpg"
+            val file = java.io.File(dir, "capture_${System.currentTimeMillis()}.$ext")
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            pendingCameraUri = uri
+            pendingCameraFile = file
+            Intent(if (video) MediaStore.ACTION_VIDEO_CAPTURE else MediaStore.ACTION_IMAGE_CAPTURE).apply {
+                putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            startActivityForResult(Intent.createChooser(fallback, "Pilih File"), FILE_CHOOSER_REQ)
-            true
         } catch (_: Exception) {
-            filePathCallback = null
-            toast("Gagal membuka pemilih file di HP.", false)
-            false
+            pendingCameraUri = null; pendingCameraFile = null; null
         }
     }
 
@@ -259,17 +306,25 @@ class MainActivity : Activity() {
         if (requestCode == FILE_CHOOSER_REQ) {
             val cb = filePathCallback ?: return
             filePathCallback = null
-            if (resultCode != RESULT_OK || data == null) {
+            val camUri = pendingCameraUri
+            val camFile = pendingCameraFile
+            pendingCameraUri = null
+            pendingCameraFile = null
+            if (resultCode != RESULT_OK) {
+                camFile?.delete()
                 cb.onReceiveValue(null)
                 return
             }
-            val clip = data.clipData
-            if (clip != null && clip.itemCount > 0) {
-                val uris = Array(clip.itemCount) { i -> clip.getItemAt(i).uri }
-                cb.onReceiveValue(uris)
-            } else {
-                val uri = data.data
-                cb.onReceiveValue(if (uri != null) arrayOf(uri) else null)
+            val clip = data?.clipData
+            val uri = data?.data
+            when {
+                clip != null && clip.itemCount > 0 ->
+                    cb.onReceiveValue(Array(clip.itemCount) { i -> clip.getItemAt(i).uri })
+                uri != null -> cb.onReceiveValue(arrayOf(uri))
+                // Hasil kamera: data kosong, foto ada di file EXTRA_OUTPUT.
+                camUri != null && camFile != null && camFile.length() > 0 ->
+                    cb.onReceiveValue(arrayOf(camUri))
+                else -> { camFile?.delete(); cb.onReceiveValue(null) }
             }
         }
     }
