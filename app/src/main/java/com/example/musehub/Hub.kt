@@ -690,6 +690,13 @@ object Hub {
     private val domCount = mutableMapOf<Int, Int>()
     private val lastMessageAt = mutableMapOf<Int, Long>()
     private const val MESSAGE_COOLDOWN_MS = 12_000L
+    /** Browser kerja Milo (slot 1) memakai UA desktop supaya dashboard
+     *  web seperti Shopee Affiliate tidak memaksa pindah ke aplikasi
+     *  Android/Play Store. Chat dan slot agent lain tetap UA mobile. */
+    private const val WORK_DESKTOP_ACCOUNT_ID = 1
+    private const val WORK_DESKTOP_UA =
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
     private fun prefs(ctx: Context) =
         ctx.applicationContext.getSharedPreferences("hub", Context.MODE_PRIVATE)
@@ -892,11 +899,15 @@ object Hub {
 
     fun ids(): List<Int> = (chatViews.keys + workViews.keys).distinct()
 
-    private fun configureWebViewSettings(w: WebView, id: Int) {
+    private fun configureWebViewSettings(w: WebView, id: Int, isWork: Boolean = false) {
         if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
             WebViewCompat.setProfile(w, "akun$id")
         }
-        w.settings.userAgentString = (w.settings.userAgentString ?: "").replace("; wv", "").replace("Version/4.0 ", "")
+        w.settings.userAgentString = if (isWork && id == WORK_DESKTOP_ACCOUNT_ID) {
+            WORK_DESKTOP_UA
+        } else {
+            (w.settings.userAgentString ?: "").replace("; wv", "").replace("Version/4.0 ", "")
+        }
 
         w.settings.javaScriptEnabled = true
         w.settings.domStorageEnabled = true
@@ -1023,7 +1034,7 @@ object Hub {
         val app = ctx.applicationContext
         val wrapper = getOrCreateWrapper(app, id)
         val w = WebView(wrapper)
-        configureWebViewSettings(w, id)
+        configureWebViewSettings(w, id, isWork = true)
         w.setBackgroundColor(Color.WHITE)
         w.overScrollMode = View.OVER_SCROLL_NEVER
         w.isVerticalScrollBarEnabled = false
@@ -1321,7 +1332,11 @@ object Hub {
                     settings.setSupportZoom(true)
                     settings.builtInZoomControls = true
                     settings.displayZoomControls = false
-                    settings.userAgentString = (settings.userAgentString ?: "").replace("; wv", "").replace("Version/4.0 ", "")
+                    settings.userAgentString = if (isWork && id == WORK_DESKTOP_ACCOUNT_ID) {
+                        WORK_DESKTOP_UA
+                    } else {
+                        (settings.userAgentString ?: "").replace("; wv", "").replace("Version/4.0 ", "")
+                    }
                     val cm = cookieManagerFor(this)
                     cm.setAcceptCookie(true)
                     cm.setAcceptThirdPartyCookies(this, true)

@@ -24,6 +24,9 @@ import java.net.URL
 object AppUpdater {
     private const val REPO_API = "https://api.github.com/repos/mjolnirbb/MuseAi-Multi-Account-Hub/releases/latest"
     private const val CHECK_COOLDOWN_MS = 15 * 60 * 1000L
+    /** Saat app kembali ke depan, boleh cek lagi lebih cepat supaya
+     *  dialog update tidak tertahan cooldown 15 menit. */
+    private const val RESUME_CHECK_COOLDOWN_MS = 60 * 1000L
     private var lastCheckAt = 0L
     private var dismissedVersion: String? = null
     private var isDownloading = false
@@ -32,10 +35,11 @@ object AppUpdater {
     private var pendingApkFile: File? = null
     private var pendingApkVersion: String? = null
 
-    fun checkInBackground(activity: Activity) {
+    fun checkInBackground(activity: Activity, force: Boolean = false) {
         if (isDownloading) return
         val now = System.currentTimeMillis()
-        if (now - lastCheckAt < CHECK_COOLDOWN_MS) return
+        val cooldown = if (force) RESUME_CHECK_COOLDOWN_MS else CHECK_COOLDOWN_MS
+        if (now - lastCheckAt < cooldown) return
         lastCheckAt = now
 
         val appCtx = activity.applicationContext
@@ -99,7 +103,7 @@ object AppUpdater {
                 return
             }
         }
-        checkInBackground(activity)
+        checkInBackground(activity, force = true)
     }
 
     fun detachActivity(activity: Activity) {
