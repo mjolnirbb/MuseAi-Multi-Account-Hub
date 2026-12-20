@@ -42,7 +42,9 @@ Prinsip yang disetujui user:
   biasa, scroll, back/forward/reload, menangani popup, memilih slot kerja
   background-nya sendiri (`switch_account`), dan melepas sesi (`release`).
 - Batas keras ditegakkan di app (lihat 4.5): tolak isi password/OTP, CAPTCHA,
-  pembayaran, dan domain Shopee. Keamanan tidak berubah oleh mode
+  dan pembayaran. Domain Shopee hanya boleh dioperasikan agent Milo di
+  slot 1 untuk mengelola Shopee Affiliate; agent/slot lain tetap ditolak.
+  Keamanan tidak berubah oleh mode
   background: izin per agent+fingerprint, switch on/off total, dan
   enkripsi end-to-end lewat relay tetap sama; relay tidak diubah.
 
@@ -421,9 +423,12 @@ perlu dipercaya untuk menegakkannya:
   bisa diisi lewat perintah agent; user mengisinya sendiri di HP).
 - **Tolak menyelesaikan CAPTCHA** untuk agent.
 - **Tolak pembayaran** (aksi/halaman pembayaran tidak dieksekusi agent).
-- **Domain Shopee ditolak** — perintah membuka/mengoperasikan domain Shopee
-  ditolak app. (Konsisten dengan aturan yang sudah ada: akun Shopee tidak
-  diakses lewat bot/otomasi.)
+- **Domain Shopee hanya untuk Milo slot 1** — agent bernama Milo yang
+  bekerja di slot akun 1 boleh membuka/mengoperasikan domain Shopee untuk
+  mengelola Shopee Affiliate. Agent lain, atau Milo di slot lain, tetap
+  ditolak app dan URL/judul Shopee-nya disamarkan di status/popup_list,
+  supaya akses Shopee tidak tercampur antar-agent/slot. Batas
+  password/OTP/CAPTCHA/pembayaran di atas tetap berlaku juga untuk Milo.
 
 Perintah yang melanggar batas ditolak dengan hasil error ke agent, bukan
 dieksekusi sebagian.
@@ -569,7 +574,9 @@ setelah user update app:
 - [ ] Dua agent approved bersamaan: WebView yang dikunci agent A tidak bisa
       diambil agent B selama sesi A berjalan.
 - [ ] Batas keras terbukti menolak: isi field password, isi OTP, CAPTCHA,
-      aksi pembayaran, dan membuka domain Shopee.
+      dan aksi pembayaran. Domain Shopee: Milo di slot 1 bisa membuka dan
+      mengoperasikannya, sedangkan agent lain / slot lain ditolak dan
+      URL Shopee-nya tersamar.
 - [ ] Switch dimatikan di tengah sesi → sesi agent terputus dan agent tidak
       bisa masuk lagi sampai switch dinyalakan.
 - [ ] Relay tidak bisa membaca isi: periksa log relay saat perintah berjalan

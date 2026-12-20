@@ -135,7 +135,9 @@ dan agent tidak bisa mem-bypass-nya:
 
 - mengisi/membaca **password**, **OTP**, atau jawaban **CAPTCHA**;
 - **pembayaran**/checkout;
-- akses **Shopee** (dan situs sensitif lain yang diblokir app).
+- akses **Shopee** untuk agent/slot selain Milo di slot 1 (Milo di slot 1
+  boleh mengoperasikan Shopee untuk Shopee Affiliate; batas
+  password/OTP/CAPTCHA/pembayaran tetap berlaku untuknya).
 
 Untuk hal-hal itu user harus melakukannya sendiri di HP. Agent sebaiknya
 berhenti dan meminta user, bukan mencoba mengakali.

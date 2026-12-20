@@ -89,8 +89,11 @@ import javax.net.ssl.SSLSocketFactory
  *   (klik/ketik/scroll manual, bukan tap pill/tombol UI MuseHub);
  *   perintah berikutnya ditolak "paused_by_user" sampai user melepasnya
  *   kembali lewat pill di browser kerja.
- * - Batas keras (password/OTP/kartu, CAPTCHA, tombol pembayaran, domain
- *   Shopee) ditegakkan di JS guard + cek domain native sebelum/sesudah.
+ * - Batas keras (password/OTP/kartu, CAPTCHA, tombol pembayaran) ditegakkan
+ *   di JS guard + cek domain native sebelum/sesudah. Domain Shopee hanya
+ *   boleh dioperasikan agent Milo di slot kerjanya sendiri (akun 1) untuk
+ *   mengelola Shopee Affiliate; agent/slot lain tetap ditolak dan URL
+ *   Shopee-nya disamarkan, supaya tidak tercampur antar-agent.
  */
 object RemoteControl {
     private const val TAG = "RemoteControl"
@@ -103,6 +106,13 @@ object RemoteControl {
     /** Pill aktivitas hilang setelah sekian lama tanpa perintah browser. */
     const val ACTIVITY_PILL_MS = 60_000L
     private const val CMD_TIMEOUT_MS = 30_000L
+    /** Shopee Affiliate hanya untuk Milo di slot 1; agent/slot lain tetap
+     *  diblokir. Nama saja tidak cukup: agentId (sidik jari kunci agent
+     *  yang sudah di-pairing) juga harus cocok, supaya agent lain tidak
+     *  bisa mengaku bernama Milo. */
+    private const val SHOPEE_AGENT_NAME = "Milo"
+    private const val SHOPEE_AGENT_ID = "8LYXcdpBWXTNXljc"
+    private const val SHOPEE_ACCOUNT_ID = 1
     private const val MAX_WS_MESSAGE = 2 * 1024 * 1024
     private const val NOTIF_CHANNEL = "muse_remote"
     private const val NOTIF_ID = 20_001
@@ -1103,10 +1113,16 @@ object RemoteControl {
         return try { isShopeeHost(URI(url).host) } catch (e: Exception) { false }
     }
 
-    /** URL aman ditampilkan ke agent: path/query Shopee disembunyikan. */
-    private fun displayUrl(url: String?): String {
+    private fun canUseShopee(agent: AgentRecord, accountId: Int): Boolean =
+        accountId == SHOPEE_ACCOUNT_ID &&
+            agent.agentId == SHOPEE_AGENT_ID &&
+            agent.name.equals(SHOPEE_AGENT_NAME, ignoreCase = true)
+
+    /** URL aman ditampilkan ke agent: path/query Shopee disembunyikan,
+     *  kecuali untuk Milo di slot Shopee-nya sendiri. */
+    private fun displayUrl(url: String?, revealShopee: Boolean = false): String {
         if (url.isNullOrEmpty()) return ""
-        if (!isShopeeUrl(url)) return url
+        if (revealShopee || !isShopeeUrl(url)) return url
         return try {
             val u = URI(url)
             "${u.scheme}://${u.host}/"
@@ -1152,25 +1168,28 @@ object RemoteControl {
         }
     }
 
-    private fun pageInfo(t: Target, deadline: Long): JSONObject = onMain(deadline) {
+    private fun pageInfo(agent: AgentRecord, t: Target, deadline: Long): JSONObject = onMain(deadline) {
         JSONObject()
             .put("accountId", t.accountId)
             .put("target", t.target)
             .put("popupIndex", t.popupIndex)
-            .put("url", displayUrl(t.view.url))
+            .put("url", displayUrl(t.view.url, canUseShopee(agent, t.accountId)))
             .put("title", t.view.title ?: "")
     }
 
-    /** Batas keras domain Shopee, dicek native sebelum perintah jalan. */
-    private fun checkShopeeBefore(cmd: String, t: Target, deadline: Long) {
+    /** Domain Shopee: hanya Milo di slot 1 yang boleh mengendalikan. */
+    private fun checkShopeeBefore(agent: AgentRecord, cmd: String, t: Target, deadline: Long) {
+        if (canUseShopee(agent, t.accountId)) return
         val url = onMain(deadline) { t.view.url }
         if (!isShopeeUrl(url)) return
         if (cmd in setOf("back", "popup_close", "navigate")) return
-        fail("forbidden: halaman Shopee tidak boleh dikendalikan (hanya back/popup_close/navigate keluar)")
+        fail("forbidden: halaman Shopee hanya boleh dikendalikan Milo di slot $SHOPEE_ACCOUNT_ID (hanya back/popup_close/navigate keluar)")
     }
 
-    /** Setelah click/type/navigate/forward/reload: jangan sampai mendarat di Shopee. */
-    private fun checkShopeeAfter(t: Target, deadline: Long) {
+    /** Setelah click/type/navigate/forward/reload: agent/slot lain jangan
+     *  sampai mendarat di Shopee. */
+    private fun checkShopeeAfter(agent: AgentRecord, t: Target, deadline: Long) {
+        if (canUseShopee(agent, t.accountId)) return
         val url = onMain(deadline) { t.view.url }
         if (!isShopeeUrl(url)) return
         onMain(deadline) {
@@ -1186,7 +1205,8 @@ object RemoteControl {
         if (System.currentTimeMillis() > deadline) fail("timeout")
     }
 
-    private fun evalRemoteJs(t: Target, payload: JSONObject, deadline: Long): JSONObject {
+    private fun evalRemoteJs(agent: AgentRecord, t: Target, payload: JSONObject, deadline: Long): JSONObject {
+        payload.put("allowShopee", canUseShopee(agent, t.accountId))
         val script = REMOTE_JS.replace("__A__", payload.toString())
         val latch = CountDownLatch(1)
         val raw = AtomicReference<String?>()
@@ -1235,7 +1255,7 @@ object RemoteControl {
                 clearAgentSession(agent.agentId)
                 JSONObject().put("released", true).put("background", true)
             }
-            "popup_list" -> popupList(args, deadline)
+            "popup_list" -> popupList(agent, args, deadline)
             "navigate", "back", "forward", "reload", "read_text", "dom",
             "click", "type", "scroll", "screenshot", "popup_close" -> {
                 if (cmd == "popup_close") args.put("target", "popup")
@@ -1243,17 +1263,17 @@ object RemoteControl {
                 acquireLock(agent, t)
                 workAccounts[agent.agentId] = t.accountId
                 markActivity(agent)
-                checkShopeeBefore(cmd, t, deadline)
+                checkShopeeBefore(agent, cmd, t, deadline)
                 when (cmd) {
-                    "navigate" -> navigate(t, args, deadline)
-                    "back", "forward", "reload" -> historyNav(cmd, t, deadline)
+                    "navigate" -> navigate(agent, t, args, deadline)
+                    "back", "forward", "reload" -> historyNav(agent, cmd, t, deadline)
                     "read_text" -> evalRemoteJs(
-                        t,
+                        agent, t,
                         JSONObject().put("cmd", "read_text")
                             .put("selector", args.optString("selector")),
                         deadline
                     ).also { it.put("accountId", t.accountId).put("target", t.target) }
-                    "dom" -> evalRemoteJs(t, JSONObject().put("cmd", "dom"), deadline)
+                    "dom" -> evalRemoteJs(agent, t, JSONObject().put("cmd", "dom"), deadline)
                         .also { it.put("accountId", t.accountId).put("target", t.target) }
                     "click" -> {
                         val payload = JSONObject().put("cmd", "click")
@@ -1261,10 +1281,10 @@ object RemoteControl {
                         if (args.has("text")) payload.put("text", args.optString("text"))
                         if (args.has("x")) payload.put("x", args.optDouble("x"))
                         if (args.has("y")) payload.put("y", args.optDouble("y"))
-                        val data = evalRemoteJs(t, payload, deadline)
+                        val data = evalRemoteJs(agent, t, payload, deadline)
                         sleepUntil(deadline, 600)
-                        checkShopeeAfter(t, deadline)
-                        data.put("url", pageInfo(t, deadline).optString("url"))
+                        checkShopeeAfter(agent, t, deadline)
+                        data.put("url", pageInfo(agent, t, deadline).optString("url"))
                     }
                     "type" -> {
                         val selector = args.optString("selector")
@@ -1274,19 +1294,19 @@ object RemoteControl {
                             .put("selector", selector)
                             .put("text", args.optString("text"))
                             .put("submit", args.optBoolean("submit", false))
-                        val data = evalRemoteJs(t, payload, deadline)
+                        val data = evalRemoteJs(agent, t, payload, deadline)
                         sleepUntil(deadline, 600)
-                        checkShopeeAfter(t, deadline)
-                        data.put("url", pageInfo(t, deadline).optString("url"))
+                        checkShopeeAfter(agent, t, deadline)
+                        data.put("url", pageInfo(agent, t, deadline).optString("url"))
                     }
                     "scroll" -> {
                         val payload = JSONObject().put("cmd", "scroll")
                         if (args.has("dy")) payload.put("dy", args.optDouble("dy"))
                         if (args.has("dx")) payload.put("dx", args.optDouble("dx"))
                         if (args.has("selector")) payload.put("selector", args.optString("selector"))
-                        evalRemoteJs(t, payload, deadline)
+                        evalRemoteJs(agent, t, payload, deadline)
                     }
-                    "screenshot" -> screenshot(t, deadline)
+                    "screenshot" -> screenshot(agent, t, deadline)
                     "popup_close" -> {
                         if (t.target != "popup") fail("bad_args: popup_close butuh target popup")
                         val closed = onMain(deadline) { Hub.closePopup(t.accountId, t.popupIndex) }
@@ -1302,21 +1322,24 @@ object RemoteControl {
         }
     }
 
-    private fun accountsSnapshot(deadline: Long): JSONArray = onMain(deadline) {
+    private fun accountsSnapshot(agent: AgentRecord, deadline: Long): JSONArray = onMain(deadline) {
         val arr = JSONArray()
         Hub.accounts.forEach { acc ->
             val view = Hub.chatView(acc.id)
+            val revealShopee = canUseShopee(agent, acc.id)
+            val chatShopee = isShopeeUrl(view?.url)
+            val workShopee = isShopeeUrl(Hub.workUrl(acc.id))
             arr.put(
                 JSONObject()
                     .put("id", acc.id)
                     .put("name", acc.name)
                     .put("visible", acc.id == Hub.visibleAccountId)
                     .put("loaded", view != null)
-                    .put("url", displayUrl(view?.url))
-                    .put("title", view?.title ?: "")
+                    .put("url", displayUrl(view?.url, revealShopee))
+                    .put("title", if (chatShopee && !revealShopee) "(Shopee)" else (view?.title ?: ""))
                     .put("popups", Hub.popupWebViews(acc.id).size)
-                    .put("workUrl", displayUrl(Hub.workUrl(acc.id)))
-                    .put("workTitle", Hub.workTitle(acc.id) ?: "")
+                    .put("workUrl", displayUrl(Hub.workUrl(acc.id), revealShopee))
+                    .put("workTitle", if (workShopee && !revealShopee) "(Shopee)" else (Hub.workTitle(acc.id) ?: ""))
             )
         }
         arr
@@ -1337,7 +1360,7 @@ object RemoteControl {
             .put("watching", workId != null && workId == Hub.workBrowserVisibleAccountId &&
                 !pausedAgents.containsKey(agent.agentId))
             .put("agent", JSONObject().put("agentId", agent.agentId).put("name", agent.name))
-            .put("accounts", accountsSnapshot(deadline))
+            .put("accounts", accountsSnapshot(agent, deadline))
             .put("ts", System.currentTimeMillis())
     }
 
@@ -1349,7 +1372,7 @@ object RemoteControl {
             !pausedAgents.containsKey(agent.agentId))
         .put("workAccountId", workAccounts[agent.agentId] ?: JSONObject.NULL)
         .put("visibleAccountId", Hub.visibleAccountId)
-        .put("accounts", accountsSnapshot(deadline))
+        .put("accounts", accountsSnapshot(agent, deadline))
 
     /**
      * switch_account = memilih slot kerja BACKGROUND agent itu sendiri.
@@ -1375,9 +1398,10 @@ object RemoteControl {
             .put("visibleAccountId", Hub.visibleAccountId)
     }
 
-    private fun popupList(args: JSONObject, deadline: Long): JSONObject {
-        // Tanpa accountId: semua akun. URL/judul popup Shopee disamarkan,
-        // index-nya tetap diberikan supaya agent bisa popup_close.
+    private fun popupList(agent: AgentRecord, args: JSONObject, deadline: Long): JSONObject {
+        // Tanpa accountId: semua akun. URL/judul popup Shopee disamarkan
+        // untuk agent/slot lain (index tetap diberikan supaya bisa
+        // popup_close); Milo di slot 1 melihat popup Shopee-nya apa adanya.
         val onlyAccount = if (args.has("accountId") && !args.isNull("accountId")) {
             args.optInt("accountId", -1)
         } else null
@@ -1386,12 +1410,13 @@ object RemoteControl {
             Hub.accounts.filter { onlyAccount == null || it.id == onlyAccount }.forEach { acc ->
                 Hub.popupWebViews(acc.id).forEachIndexed { index, view ->
                     val shopee = isShopeeUrl(view.url)
+                    val revealShopee = canUseShopee(agent, acc.id)
                     arr.put(
                         JSONObject()
                             .put("accountId", acc.id)
                             .put("index", index)
-                            .put("url", displayUrl(view.url))
-                            .put("title", if (shopee) "(Shopee)" else (view.title ?: ""))
+                            .put("url", displayUrl(view.url, revealShopee))
+                            .put("title", if (shopee && !revealShopee) "(Shopee)" else (view.title ?: ""))
                     )
                 }
             }
@@ -1400,7 +1425,7 @@ object RemoteControl {
         return JSONObject().put("popups", popups)
     }
 
-    private fun navigate(t: Target, args: JSONObject, deadline: Long): JSONObject {
+    private fun navigate(agent: AgentRecord, t: Target, args: JSONObject, deadline: Long): JSONObject {
         val url = args.optString("url").trim()
         if (url.isEmpty()) fail("bad_args: navigate butuh url")
         val uri = try { URI(url) } catch (e: Exception) { fail("bad_args: url tidak valid") }
@@ -1408,15 +1433,17 @@ object RemoteControl {
         if (scheme != "http" && scheme != "https") fail("forbidden: url hanya boleh http/https")
         if (uri.host.isNullOrEmpty()) fail("bad_args: url tanpa host")
         if (uri.userInfo != null) fail("forbidden: url dengan kredensial tidak boleh")
-        if (isShopeeHost(uri.host)) fail("forbidden: domain Shopee tidak boleh dibuka agent")
+        if (isShopeeHost(uri.host) && !canUseShopee(agent, t.accountId)) {
+            fail("forbidden: domain Shopee hanya boleh dibuka Milo di slot $SHOPEE_ACCOUNT_ID")
+        }
         onMain(deadline) { t.view.loadUrl(url) }
         // Beri waktu redirect awal, lalu cek lagi domainnya secara native.
         sleepUntil(deadline, 700)
-        checkShopeeAfter(t, deadline)
-        return pageInfo(t, deadline)
+        checkShopeeAfter(agent, t, deadline)
+        return pageInfo(agent, t, deadline)
     }
 
-    private fun historyNav(cmd: String, t: Target, deadline: Long): JSONObject {
+    private fun historyNav(agent: AgentRecord, cmd: String, t: Target, deadline: Long): JSONObject {
         var moved = false
         onMain(deadline) {
             when (cmd) {
@@ -1426,8 +1453,8 @@ object RemoteControl {
             }
         }
         sleepUntil(deadline, 400)
-        if (cmd != "back") checkShopeeAfter(t, deadline)
-        val info = pageInfo(t, deadline)
+        if (cmd != "back") checkShopeeAfter(agent, t, deadline)
+        val info = pageInfo(agent, t, deadline)
         info.put("moved", moved)
         onMain(deadline) {
             info.put("canGoBack", t.view.canGoBack())
@@ -1436,7 +1463,7 @@ object RemoteControl {
         return info
     }
 
-    private fun screenshot(t: Target, deadline: Long): JSONObject {
+    private fun screenshot(agent: AgentRecord, t: Target, deadline: Long): JSONObject {
         val jpeg = onMain(deadline) {
             val view = t.view
             var w = view.width
@@ -1484,7 +1511,7 @@ object RemoteControl {
             .put("height", jpeg.third)
             .put("accountId", t.accountId)
             .put("target", t.target)
-            .put("url", pageInfo(t, deadline).optString("url"))
+            .put("url", pageInfo(agent, t, deadline).optString("url"))
             .put("data", b64)
     }
 
@@ -1496,7 +1523,8 @@ object RemoteControl {
     //   atau token pin (pinCode, user_pin, ...; "shipping" tidak kena).
     // - click/type ditolak pada elemen CAPTCHA (recaptcha/hcaptcha/turnstile).
     // - click ditolak bila teks elemen cocok pola pembayaran.
-    // - click pada tautan ke domain Shopee ditolak.
+    // - click pada tautan ke domain Shopee ditolak, kecuali payload
+    //   allowShopee (Milo di slot 1) dari cek native.
     // - dom tidak pernah menyertakan value input (apalagi password).
 
     private val REMOTE_JS = """
@@ -1534,7 +1562,7 @@ object RemoteControl {
     var label = clean(elText(el) + ' ' + attr(el,'aria-label') + ' ' + attr(el,'title'));
     if (PAY_RE.test(label)) return 'forbidden: tombol pembayaran/checkout tidak boleh diklik agent';
     var a = el.closest ? el.closest('a[href]') : null;
-    if (a && isShopeeHref(a.href)) return 'forbidden: tautan ke domain Shopee';
+    if (!A.allowShopee && a && isShopeeHref(a.href)) return 'forbidden: tautan ke domain Shopee';
     return null;
   }
   function sensitiveReason(el){
