@@ -161,7 +161,17 @@ private val LAYOUT_FIX_JS = """
         '[role="dialog"], [aria-modal="true"] { max-width: calc(100vw - 16px) !important; box-sizing: border-box !important; }';
     }
     if (noDvh) {
-      css += '[class*="100dvh"] { max-height: 100vh !important; }';
+      // WebView lama (mis. Oppo A51/ColorOS) tidak kenal satuan dvh/svh/lvh:
+      // deklarasi height:100dvh dari muse.ai dibuang, rantai tinggi area
+      // chat runtuh jadi setinggi isi, dan chat tidak bisa di-scroll sama
+      // sekali (body overflow hidden). Class Tailwind-nya h-dvh/min-h-dvh/
+      // max-h-dvh, bukan "100dvh", jadi selector lama tidak pernah kena.
+      // Cabang ini hanya jalan di WebView tanpa dvh; HP lain tidak berubah.
+      css += 'html, body { height: 100% !important; }' +
+        '.h-dvh, .h-svh, .h-lvh, [class*="100dvh"], [class*="100svh"], [class*="100lvh"] { height: 100vh !important; }' +
+        '.min-h-dvh, .min-h-svh, .min-h-lvh { min-height: 100vh !important; }' +
+        '.max-h-dvh, .max-h-svh, .max-h-lvh { max-height: 100vh !important; }' +
+        '[class*="chat-feed"] { overflow-y: auto !important; -webkit-overflow-scrolling: touch !important; touch-action: pan-y !important; }';
     }
     s.textContent = css;
     (document.head || document.documentElement).appendChild(s);
