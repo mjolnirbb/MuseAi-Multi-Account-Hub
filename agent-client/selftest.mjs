@@ -689,6 +689,89 @@ try {
     ok("crop thumbnail: deteksi typing box, avatar/gambar chat aman, gagal tanpa merusak");
   }
 
+  // --- crop chip native + ganti lampiran terverifikasi (deep research) ---
+  {
+    const hubKt = fs.readFileSync(
+      new URL("../app/src/main/java/com/example/musehub/Hub.kt", import.meta.url), "utf8");
+    const mainKt = fs.readFileSync(
+      new URL("../app/src/main/java/com/example/musehub/MainActivity.kt", import.meta.url), "utf8");
+    // Jalur utama native: chooser tertangkap -> salinan cache -> chip.
+    assert.ok(mainKt.includes("maybeStartCropChip"), "chip crop dari file chooser");
+    assert.ok(mainKt.includes("crop-pending"), "salinan cache gambar pending");
+    assert.ok(mainKt.includes("onCropChipClicked"), "tap chip membuka crop");
+    assert.ok(mainKt.includes("pollPendingCrop"), "lifecycle chip dipoll");
+    assert.ok(mainKt.includes("lampiran terkirim/dihapus"), "chip hilang saat terkirim/dihapus");
+    assert.ok(mainKt.includes("uris.size != 1"), "multi-file tidak diganggu chip");
+    assert.ok(hubKt.includes("__mhAttachmentCount"), "hitung lampiran untuk chip");
+    assert.ok(hubKt.includes("__mhCropBegin") && hubKt.includes("__mhCropChunk"),
+      "bytes hasil crop chunked");
+    assert.ok(hubKt.includes("cropReplaceResult"), "hasil ganti lampiran via token");
+    // Urutan terverifikasi di struktur composer nyata: 1 -> Remove -> 0
+    // -> pasang hasil crop -> 1, hasil ok. Gagal pasang -> asli dipulihkan.
+    const m = hubKt.match(/private val CROP_JS = """([\s\S]*?)"""\.trimIndent\(\)/);
+    assert.ok(m, "CROP_JS ditemukan");
+    async function runReplace(failFirstAdd) {
+      const state = { count: 1, adds: 0 };
+      const sent = [];
+      const removeBtn = { tagName: "BUTTON", parentElement: null, closest: () => null,
+        getAttribute: (k) => (k === "aria-label" ? "Remove attachment" : null), textContent: "",
+        querySelector: () => null, querySelectorAll: () => [],
+        getBoundingClientRect: () => ({ top: 705, left: 116, right: 136, bottom: 725, width: 20, height: 20 }),
+        click: () => { state.count = 0; } };
+      const composer = { tagName: "DIV", parentElement: null, closest: () => null,
+        getAttribute: (k) => (k === "role" ? "button" : null),
+        textContent: "Remove attachment Message",
+        getBoundingClientRect: () => ({ top: 686, left: 12, right: 399, bottom: 844, width: 387, height: 158 }),
+        querySelector: (sel) => (sel.includes("textarea") ? {} : null),
+        querySelectorAll: (sel) => (sel.includes("button") ? [removeBtn] : []) };
+      removeBtn.parentElement = composer;
+      const thumb = { tagName: "IMG", src: "blob:https://muse.ai/x",
+        currentSrc: "blob:https://muse.ai/x", parentElement: composer, closest: () => null,
+        getBoundingClientRect: () => ({ top: 700, left: 20, right: 84, bottom: 764, width: 64, height: 64 }) };
+      const input = { tagName: "INPUT", files: null,
+        getAttribute: (k) => (k === "accept" ? "image/*" : null),
+        dispatchEvent: (e) => { if (e && e.type === "change") { state.adds++;
+          if (!(failFirstAdd && state.adds === 1)) state.count = 1; } return true; } };
+      class FakeFile { constructor(parts, name, opts) { this.name = name; this.type = opts && opts.type; } }
+      class FakeDT { constructor() { this.items = { add: (f) => { this._f = f; } }; }
+        get files() { return [this._f]; } }
+      const sandbox = {
+        location: { hostname: "muse.ai" }, innerHeight: 800,
+        document: {
+          addEventListener: () => {},
+          querySelectorAll: (sel) => sel === "img" ? Array(state.count).fill(thumb)
+            : sel.includes("input") ? [input]
+            : sel.includes("button") ? [removeBtn] : [],
+          elementFromPoint: () => composer,
+        },
+        fetch: () => Promise.resolve({ blob: () => Promise.resolve(
+          { type: "image/png", arrayBuffer: () => Promise.resolve(new ArrayBuffer(3)) }) }),
+        MuseToolsNative: { postMessage: (j) => sent.push(JSON.parse(j)) },
+        console, setTimeout, Promise, Array, RegExp, Error, Date, Uint8Array,
+        File: FakeFile, DataTransfer: FakeDT, Event: class { constructor(t) { this.type = t; } },
+        atob: (x) => Buffer.from(x, "base64").toString("binary"),
+        btoa: (x) => Buffer.from(x, "binary").toString("base64"),
+      };
+      sandbox.window = sandbox;
+      vm.createContext(sandbox);
+      vm.runInContext(m[1], sandbox);
+      assert.equal(sandbox.__mhAttachmentCount(), 1, "hitung lampiran pending = 1");
+      assert.equal(sandbox.__mhCropBegin("tok1"), "ok");
+      const b64 = Buffer.from("cropped-bytes").toString("base64");
+      assert.equal(sandbox.__mhCropChunk(0, b64.slice(0, 8)), "ok");
+      assert.equal(sandbox.__mhCropChunk(1, b64.slice(8)), "ok");
+      assert.equal(sandbox.__mhCropRun("tok1", "image/jpeg", "crop.jpg"), "running");
+      await new Promise((r) => setTimeout(r, failFirstAdd ? 8000 : 900));
+      const result = sent.find((o) => o.t === "cropReplaceResult");
+      assert.ok(result, "hasil ganti lampiran terkirim ke native");
+      assert.equal(state.count, 1, "lampiran kembali 1 setelah ganti");
+      return result.status;
+    }
+    assert.equal(await runReplace(false), "ok", "ganti terverifikasi 1->0->1 ok");
+    assert.equal(await runReplace(true), "restored", "gagal pasang crop -> asli dipulihkan");
+    ok("crop chip native: lifecycle, chunked, ganti terverifikasi + pulihkan asli");
+  }
+
   // --- tema mengikuti chat ---
   {
     const hubKt = fs.readFileSync(

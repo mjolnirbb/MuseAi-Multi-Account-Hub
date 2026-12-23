@@ -83,6 +83,21 @@ class MainActivity : Activity() {
     private lateinit var agentPill: TextView
     private lateinit var backToChatButton: TextView
     private lateinit var browserButton: ImageButton
+    private lateinit var cropChip: TextView
+    // Crop jalur utama (deep research): gambar yang dipilih user lewat
+    // file chooser chat disalin ke cache, chip crop native tampil selama
+    // lampiran itu pending. Tap chip = crop; tidak tap = kirim biasa.
+    private class PendingCrop(
+        val accountId: Int, val cacheFile: java.io.File,
+        val mime: String, val sinceMs: Long
+    ) { var seenAttachment = false }
+    private var pendingCrop: PendingCrop? = null
+    private var pendingChooserAccount = -1
+    private var pendingChooserIsWork = false
+    private val cropPollHandler = Handler(Looper.getMainLooper())
+    private val cropPoll = object : Runnable {
+        override fun run() { pollPendingCrop() }
+    }
     private val pillHandler = Handler(Looper.getMainLooper())
     private val pillTicker = object : Runnable {
         override fun run() {
@@ -137,6 +152,7 @@ class MainActivity : Activity() {
             (browserButton.background as? GradientDrawable)?.setColor(
                 if (dark) Color.parseColor("#262A33") else Color.WHITE)
         }
+        if (::cropChip.isInitialized) styleCropChip()
         if (::agentPill.isInitialized) {
             (agentPill.background as? GradientDrawable)?.setColor(
                 Color.parseColor(if (dark) "#262A33" else "#1F2430"))
@@ -346,6 +362,26 @@ class MainActivity : Activity() {
                 .apply { topMargin = dp(12); marginEnd = dp(98) }
         )
 
+        // Chip crop native: tampil hanya selama lampiran gambar yang
+        // dipilih user masih pending di typing box chat slot ini.
+        cropChip = TextView(this).apply {
+            visibility = View.GONE
+            text = "\u2702 Crop"
+            contentDescription = "Crop gambar lampiran"
+            textSize = 13f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            elevation = dp(6).toFloat()
+            setOnClickListener { onCropChipClicked() }
+        }
+        styleCropChip()
+        container.addView(
+            cropChip,
+            FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.START)
+                .apply { bottomMargin = dp(208); marginStart = dp(16) }
+        )
+
         root.addView(header, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         root.addView(progress, LinearLayout.LayoutParams(MATCH_PARENT, dp(2)))
         root.addView(container, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
@@ -375,7 +411,12 @@ class MainActivity : Activity() {
                     callback.onReceiveValue(null)
                     true
                 }
-                else -> launchFileChooser(callback, params)
+                else -> {
+                    pendingChooserAccount = accountId
+                    pendingChooserIsWork = isWork
+                    android.util.Log.d("MuseHubCrop", "chooser tertangkap akun=$accountId work=$isWork")
+                    launchFileChooser(callback, params)
+                }
             }
         }
         Hub.onChatTheme = { accountId, darkTheme ->
@@ -607,7 +648,10 @@ class MainActivity : Activity() {
         } catch (_: Exception) { null }
     }
 
-    private fun showCropDialog(webView: android.webkit.WebView, bytes: ByteArray, index: Int) {
+    private fun showCropDialog(
+        webView: android.webkit.WebView, bytes: ByteArray, index: Int,
+        onReplaced: ((String, ByteArray) -> Unit)? = null
+    ) {
         if (isFinishing || isDestroyed) return
         val bmp = decodeForCrop(bytes)
         if (bmp == null) { toast("Gambar tidak bisa dibaca untuk crop.", false); return }
@@ -639,16 +683,159 @@ class MainActivity : Activity() {
                 val jpeg = cropView.croppedJpeg()
                 if (jpeg == null) toast("Crop gagal.", false)
                 else Hub.replaceAttachment(webView, index, jpeg) { result ->
+                    android.util.Log.d("MuseHubCrop", "ganti lampiran hasil=$result")
                     runOnUiThread {
+                        onReplaced?.invoke(result, jpeg)
                         toast(
-                            if (result == "ok") "Hasil crop terpasang, tinggal kirim."
-                            else "Hasil crop gagal dipasang, lampiran asli tetap utuh.",
+                            when (result) {
+                                "ok" -> "Hasil crop terpasang, tinggal kirim."
+                                "restored", "intact" ->
+                                    "Hasil crop gagal dipasang, lampiran asli tetap utuh."
+                                else -> "Hasil crop gagal dipasang."
+                            },
                             false
                         )
                     }
                 }
             }
             .show()
+    }
+
+    private fun styleCropChip() {
+        if (!::cropChip.isInitialized) return
+        cropChip.setTextColor(textMain)
+        cropChip.background = GradientDrawable().apply {
+            cornerRadius = dp(18).toFloat()
+            setColor(if (dark) Color.parseColor("#262A33") else Color.WHITE)
+            setStroke(dp(1), if (dark) Color.parseColor("#3A4152") else Color.parseColor("#D8DCE3"))
+        }
+    }
+
+    private fun updateCropChipVisibility() {
+        if (!::cropChip.isInitialized) return
+        val show = pendingCrop != null && pendingCrop!!.accountId == currentId &&
+            viewingWorkId == -1
+        cropChip.visibility = if (show) View.VISIBLE else View.GONE
+        if (show) container.bringChildToFront(cropChip)
+    }
+
+    private fun clearPendingCrop(reason: String) {
+        val pending = pendingCrop ?: return
+        pendingCrop = null
+        cropPollHandler.removeCallbacks(cropPoll)
+        try { pending.cacheFile.delete() } catch (_: Exception) { }
+        android.util.Log.d("MuseHubCrop", "chip hilang: $reason")
+        updateCropChipVisibility()
+    }
+
+    private fun pollPendingCrop() {
+        val pending = pendingCrop ?: return
+        if (System.currentTimeMillis() - pending.sinceMs > 10 * 60_000L) {
+            clearPendingCrop("kedaluwarsa 10 menit")
+            return
+        }
+        val webView = Hub.chatView(pending.accountId)
+        if (webView == null) { clearPendingCrop("webview hilang"); return }
+        Hub.attachmentCount(webView) { count ->
+            runOnUiThread {
+                val cur = pendingCrop ?: return@runOnUiThread
+                if (cur !== pending) return@runOnUiThread
+                when {
+                    count >= 1 -> cur.seenAttachment = true
+                    count == 0 && cur.seenAttachment -> {
+                        // Terkirim atau dihapus user (tap x): chip hilang.
+                        clearPendingCrop("lampiran terkirim/dihapus")
+                        return@runOnUiThread
+                    }
+                    count == 0 && System.currentTimeMillis() - cur.sinceMs > 30_000L -> {
+                        clearPendingCrop("lampiran tidak pernah tampil")
+                        return@runOnUiThread
+                    }
+                }
+                updateCropChipVisibility()
+                cropPollHandler.postDelayed(cropPoll, 1_500L)
+            }
+        }
+    }
+
+    private fun onCropChipClicked() {
+        val pending = pendingCrop ?: return
+        val webView = Hub.chatView(pending.accountId) ?: return
+        android.util.Log.d("MuseHubCrop", "chip di-tap")
+        val bytes = try { pending.cacheFile.readBytes() } catch (_: Exception) { null }
+        if (bytes == null || bytes.isEmpty()) {
+            toast("Salinan gambar untuk crop tidak terbaca.", false)
+            clearPendingCrop("cache tidak terbaca")
+            return
+        }
+        showCropDialog(webView, bytes, 0) { result, jpeg ->
+            when (result) {
+                "ok" -> {
+                    // Salinan cache ikut hasil crop: crop ulang mulai dari sini.
+                    try { pending.cacheFile.writeBytes(jpeg) } catch (_: Exception) { }
+                    updateCropChipVisibility()
+                }
+                "failed", "timeout" -> clearPendingCrop("ganti lampiran gagal: $result")
+                else -> updateCropChipVisibility() // restored/intact: chip tetap
+            }
+        }
+    }
+
+    /** Setelah user memilih file di chat utama: bila tepat satu gambar,
+     *  salin ke cache dan tampilkan chip crop. Multi/non-gambar: alur
+     *  biasa, chip lama dibersihkan. Aslinya sudah dikirim ke halaman
+     *  sebelum ini dipanggil, jadi thumbnail muncul seperti biasa. */
+    private fun maybeStartCropChip(uris: List<Uri>) {
+        val accountId = pendingChooserAccount
+        val isWork = pendingChooserIsWork
+        pendingChooserAccount = -1
+        pendingChooserIsWork = false
+        if (isWork || accountId == -1 || uris.size != 1) {
+            if (uris.isNotEmpty()) clearPendingCrop("pilihan multi/non-chat")
+            return
+        }
+        val uri = uris[0]
+        val mime = (try { contentResolver.getType(uri) } catch (_: Exception) { null })
+            ?.lowercase() ?: ""
+        val host = try {
+            Uri.parse(Hub.chatView(accountId)?.url ?: "").host?.lowercase()
+        } catch (_: Exception) { null }
+        if (!mime.startsWith("image/") ||
+            !(host == "muse.ai" || host?.endsWith(".muse.ai") == true)) {
+            clearPendingCrop("bukan gambar chat muse.ai")
+            return
+        }
+        Thread {
+            try {
+                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                if (bytes == null || bytes.isEmpty() || bytes.size > 25_000_000) {
+                    android.util.Log.d("MuseHubCrop", "salinan cache gagal/terlalu besar")
+                    return@Thread
+                }
+                val bounds = android.graphics.BitmapFactory.Options()
+                    .apply { inJustDecodeBounds = true }
+                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                    android.util.Log.d("MuseHubCrop", "salinan cache bukan gambar terbaca")
+                    return@Thread
+                }
+                val dir = java.io.File(cacheDir, "crop-pending").apply { mkdirs() }
+                val file = java.io.File(dir, "pending_${System.currentTimeMillis()}.img")
+                file.writeBytes(bytes)
+                runOnUiThread {
+                    clearPendingCrop("diganti gambar baru")
+                    pendingCrop = PendingCrop(accountId, file, mime, System.currentTimeMillis())
+                    android.util.Log.d(
+                        "MuseHubCrop",
+                        "chip tampil akun=$accountId bytes=${bytes.size} mime=$mime")
+                    updateCropChipVisibility()
+                    cropPollHandler.removeCallbacks(cropPoll)
+                    cropPollHandler.postDelayed(cropPoll, 1_500L)
+                }
+            } catch (e: Exception) {
+                android.util.Log.d("MuseHubCrop", "salinan cache error: ${e.message}")
+            }
+        }.start()
     }
 
     private fun launchFileChooser(
@@ -741,19 +928,30 @@ class MainActivity : Activity() {
             pendingCameraFile = null
             if (resultCode != RESULT_OK) {
                 camFile?.delete()
+                pendingChooserAccount = -1
                 cb.onReceiveValue(null)
                 return
             }
             val clip = data?.clipData
             val uri = data?.data
-            when {
+            val picked: List<Uri> = when {
                 clip != null && clip.itemCount > 0 ->
-                    cb.onReceiveValue(Array(clip.itemCount) { i -> clip.getItemAt(i).uri })
-                uri != null -> cb.onReceiveValue(arrayOf(uri))
+                    List(clip.itemCount) { i -> clip.getItemAt(i).uri }
+                uri != null -> listOf(uri)
                 // Hasil kamera: data kosong, foto ada di file EXTRA_OUTPUT.
                 camUri != null && camFile != null && camFile.length() > 0 ->
-                    cb.onReceiveValue(arrayOf(camUri))
-                else -> { camFile?.delete(); cb.onReceiveValue(null) }
+                    listOf(camUri)
+                else -> emptyList()
+            }
+            if (picked.isEmpty()) {
+                camFile?.delete()
+                pendingChooserAccount = -1
+                cb.onReceiveValue(null)
+            } else {
+                // Aslinya ke halaman dulu seperti biasa (thumbnail muncul),
+                // salinan cache + chip crop menyusul tanpa menghalangi.
+                cb.onReceiveValue(picked.toTypedArray())
+                maybeStartCropChip(picked)
             }
         }
     }
@@ -1095,6 +1293,10 @@ class MainActivity : Activity() {
         updateBackToChatButton()
         updateBrowserButton()
         updateAgentPill()
+        if (pendingCrop != null && pendingCrop!!.accountId != id) {
+            clearPendingCrop("pindah slot")
+        }
+        updateCropChipVisibility()
     }
 
     @Suppress("DEPRECATION")
@@ -1452,6 +1654,7 @@ class MainActivity : Activity() {
         updateBackToChatButton()
         updateBrowserButton()
         updateAgentPill()
+        updateCropChipVisibility()
     }
 
     /** Sembunyikan browser kerja, kembali ke chat. Halaman agent tetap hidup. */
@@ -1465,6 +1668,7 @@ class MainActivity : Activity() {
         updateBackToChatButton()
         updateBrowserButton()
         updateAgentPill()
+        updateCropChipVisibility()
     }
 
     /** Tombol "← Chat" tampil saat browser kerja agent terbuka / di luar chat / popup terbuka. */

@@ -560,7 +560,94 @@ private val CROP_JS = """
         return 'ok';
       } catch(e) { return 'error'; }
     };
-    window.__mhCropTest = { isThumb: isThumb, composerOf: composerOf, thumbAtPoint: thumbAtPoint, isRemoveTarget: isRemoveTarget };
+    // --- Jalur utama crop (deep research 2026-12-24): chip native ---
+    // Tap di dalam halaman terbukti tidak andal di HP (listener SPA,
+    // overlay composer, payload). Jalur utama sekarang: native menangkap
+    // gambar dari onShowFileChooser, menyimpan salinan cache, menampilkan
+    // chip crop native di atas WebView. JS di sini hanya: (1) menghitung
+    // lampiran thumbnail untuk lifecycle chip, (2) mengganti lampiran
+    // dengan urutan terverifikasi 1 -> 0 -> 1 dan memulihkan gambar asli
+    // bila pemasangan hasil crop gagal.
+    window.__mhAttachmentCount = function(){
+      try { return thumbs().length; } catch(e) { return -1; }
+    };
+    var cropChunks = null;
+    window.__mhCropBegin = function(token){
+      cropChunks = { token: String(token || ''), parts: [] };
+      return 'ok';
+    };
+    window.__mhCropChunk = function(i, b64){
+      if (!cropChunks) return 'no_begin';
+      cropChunks.parts[i] = b64;
+      return 'ok';
+    };
+    function fileFromB64(b64, mime, name){
+      var bin = atob(b64), bytes = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return new File([bytes], name || 'crop.jpg', {type: mime || 'image/jpeg'});
+    }
+    function addFileToInput(input, file){
+      var dt = new DataTransfer();
+      dt.items.add(file);
+      input.files = dt.files;
+      input.dispatchEvent(new Event('input', {bubbles:true}));
+      input.dispatchEvent(new Event('change', {bubbles:true}));
+    }
+    function waitThumbCount(target, timeoutMs, cb){
+      var started = Date.now();
+      (function poll(){
+        var n = -1;
+        try { n = thumbs().length; } catch(e) {}
+        if (n === target) return cb(true);
+        if (Date.now() - started > timeoutMs) return cb(false);
+        setTimeout(poll, 150);
+      })();
+    }
+    // Urutan terverifikasi: hitung sebelum -> ambil blob asli (untuk
+    // pulihkan) -> klik Remove -> tunggu berkurang -> pasang hasil crop
+    // (bytes chunked dari native) -> tunggu kembali. Gagal pasang =
+    // pasang ulang gambar asli. Hasil dilaporkan ke native via bridge
+    // dengan token sekali pakai: ok | restored | failed | intact.
+    window.__mhCropRun = function(token, mime, name){
+      function report(status){
+        try { send({t:'cropReplaceResult', token:String(token || ''), status:status}); } catch(e) {}
+      }
+      try {
+        if (!cropChunks || cropChunks.token !== String(token || '')) { report('failed'); return 'no_chunks'; }
+        var b64 = cropChunks.parts.join('');
+        cropChunks = null;
+        var list = thumbs();
+        var img = list[0];
+        if (!img) { report('intact'); return 'no_thumb'; }
+        var before = list.length;
+        var input = findFileInput();
+        var remove = findRemove(img);
+        if (!input || !remove) { report('intact'); return 'no_input'; }
+        var cropFile = fileFromB64(b64, mime, name);
+        var src = srcOf(img);
+        fetch(src).then(function(r){ return r.blob(); }).then(function(blob){
+          var origFile = new File([blob], 'original.jpg',
+            {type: (blob && blob.type) || 'image/jpeg'});
+          remove.click();
+          waitThumbCount(before - 1, 3000, function(removed){
+            if (!removed) { report('intact'); return; }
+            var added = false;
+            try { addFileToInput(input, cropFile); added = true; } catch(e) {}
+            waitThumbCount(before, 3000, function(back){
+              if (added && back) { report('ok'); return; }
+              // Hasil crop gagal terpasang: pulihkan gambar asli agar
+              // lampiran tidak hilang.
+              try { addFileToInput(input, origFile); } catch(e) {}
+              waitThumbCount(before, 3000, function(restored){
+                report(restored ? 'restored' : 'failed');
+              });
+            });
+          });
+        }).catch(function(){ report('intact'); });
+        return 'running';
+      } catch(e) { report('failed'); return 'error'; }
+    };
+    window.__mhCropTest = { isThumb: isThumb, composerOf: composerOf, thumbAtPoint: thumbAtPoint, isRemoveTarget: isRemoveTarget, thumbs: thumbs };
   } catch(e) {}
 })();
 """.trimIndent()
@@ -2343,19 +2430,78 @@ object Hub {
         lastUserGestureAt = System.currentTimeMillis()
     }
 
-    /** Ganti lampiran thumbnail [index] di typing box dengan hasil crop.
-     *  JS gagal aman (lampiran asli utuh) bila layout chat berubah. */
-    fun replaceAttachment(webView: WebView, index: Int, jpeg: ByteArray, onResult: (String) -> Unit) {
-        val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
-        val js = "window.__mhReplaceAttachment ? " +
-            "window.__mhReplaceAttachment($index, '$b64', 'image/jpeg', 'crop.jpg') : 'no_hook'"
+    /** Jumlah lampiran thumbnail di typing box (-1 = tidak diketahui /
+     *  hook belum terpasang; suntik ulang agar poll berikutnya bisa). */
+    fun attachmentCount(webView: WebView, onResult: (Int) -> Unit) {
         mainHandler.post {
             try {
-                webView.evaluateJavascript(js) { v ->
-                    onResult(v?.trim('"') ?: "error")
+                webView.evaluateJavascript(
+                    "window.__mhAttachmentCount ? window.__mhAttachmentCount() : -1"
+                ) { v ->
+                    val n = v?.trim()?.toIntOrNull() ?: -1
+                    if (n < 0) {
+                        try { webView.evaluateJavascript(CROP_JS, null) } catch (_: Exception) { }
+                    }
+                    onResult(n)
                 }
-            } catch (_: Exception) { onResult("error") }
+            } catch (_: Exception) { onResult(-1) }
         }
+    }
+
+    // Callback hasil ganti lampiran crop, dikunci token sekali pakai yang
+    // hanya diketahui native + JS yang kita suntik.
+    private val cropReplaceCallbacks = ConcurrentHashMap<String, (String) -> Unit>()
+
+    /** Ganti lampiran gambar di typing box dengan hasil crop lewat urutan
+     *  terverifikasi di JS (hitung -> Remove -> 0 -> pasang chunked -> 1;
+     *  gagal = gambar asli dipulihkan). Hasil: ok | restored | failed |
+     *  intact | timeout. */
+    fun replaceAttachment(webView: WebView, index: Int, jpeg: ByteArray, onResult: (String) -> Unit) {
+        val token = java.util.UUID.randomUUID().toString()
+        cropReplaceCallbacks[token] = onResult
+        mainHandler.postDelayed({
+            cropReplaceCallbacks.remove(token)?.invoke("timeout")
+        }, 25_000L)
+        val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
+        val chunks = b64.chunked(180_000)
+        fun fail(status: String) {
+            cropReplaceCallbacks.remove(token)?.invoke(status)
+        }
+        fun sendChunks(i: Int) {
+            if (i >= chunks.size) {
+                val run = "window.__mhCropRun ? " +
+                    "window.__mhCropRun('$token', 'image/jpeg', 'crop.jpg') : 'no_hook'"
+                try {
+                    webView.evaluateJavascript(run) { v ->
+                        if (v?.contains("no_hook") == true) fail("intact")
+                    }
+                } catch (_: Exception) { fail("failed") }
+                return
+            }
+            val js = "window.__mhCropChunk ? window.__mhCropChunk($i, '${chunks[i]}') : 'no_hook'"
+            try {
+                webView.evaluateJavascript(js) { v ->
+                    if (v?.contains("no_hook") == true) fail("intact") else sendChunks(i + 1)
+                }
+            } catch (_: Exception) { fail("failed") }
+        }
+        fun begin(retried: Boolean) {
+            val js = "window.__mhCropBegin ? window.__mhCropBegin('$token') : 'no_hook'"
+            try {
+                webView.evaluateJavascript(js) { v ->
+                    when {
+                        v?.contains("no_hook") == true && !retried -> {
+                            try {
+                                webView.evaluateJavascript(CROP_JS) { begin(true) }
+                            } catch (_: Exception) { fail("intact") }
+                        }
+                        v?.contains("no_hook") == true -> fail("intact")
+                        else -> sendChunks(0)
+                    }
+                }
+            } catch (_: Exception) { fail("failed") }
+        }
+        mainHandler.post { begin(false) }
     }
 
     /**
@@ -2497,6 +2643,14 @@ object Hub {
                     }
                     val index = o.optInt("index", 0).coerceAtLeast(0)
                     mainHandler.post { onCropImageRequest?.invoke(chatId, webView, bytes, mime, index) }
+                }
+                "cropReplaceResult" -> {
+                    // Hanya token sekali pakai yang kita buat yang diterima.
+                    val token = o.optString("token")
+                    val status = o.optString("status", "failed")
+                    cropReplaceCallbacks.remove(token)?.let { cb ->
+                        mainHandler.post { cb(status) }
+                    }
                 }
                 "chatTheme" -> {
                     val chatId = chatViews.entries.firstOrNull { it.value === webView }?.key

@@ -236,28 +236,25 @@ Mode background tidak mengubah protokol/relay (1.3) maupun keamanan
   Browser hilang saat browser kerja sedang dibuka atau halaman
   kerjanya sudah tidak ada/ditutup. Aturan pill tidak berubah: pill
   hanya tampil selama browser dioperasikan agent.
-- **Crop gambar dari thumbnail typing box.** Pilih gambar seperti biasa
-  (bisa langsung kirim tanpa crop). Bila thumbnail gambar di kotak ketik
-  diklik, muncul layar crop native ringan: geser kotak/sudut, pinch,
-  mode Bebas atau 1:1, Batal/Selesai. Hasil crop (JPEG maks sisi 2048)
-  menggantikan lampiran di typing box, lalu kirim seperti biasa.
-  Pendeteksi thumbnail disisipkan di halaman chat muse.ai (document-start
-  + setelah halaman selesai + suntik ulang saat pindah slot), di WebView
-  chat utama maupun browser kerja yang membuka chat muse.ai. Tap asli
-  user juga ditangkap native di WebView dan diteruskan ke pendeteksi
-  (`__mhCropTapAt`); bila hook belum terpasang di dokumen itu, native
-  menyuntik ulang lalu mencoba sekali lagi, jadi crop tidak bergantung
-  listener halaman yang mungkin terlewat/tertelan SPA. Gambar diperkecil
-  lewat canvas (maks sisi 2048) sebelum lewat bridge agar payload
-  screenshot besar tidak gagal diam-diam. Pendeteksi rapuh terhadap
-  perubahan layout chat: bila thumbnail/composer/tombol hapus/input file
-  tidak dikenali, klik dibiarkan atau penggantian dibatalkan dengan
-  lampiran asli tetap utuh, tanpa duplikat. Lampiran non-gambar tidak
-  ikut; klik agent (tanpa gesture user asli) tidak membuka crop.
-  Catatan struktur nyata: composer adalah div `role="button"` besar yang
-  memuat thumbnail, textarea, dan tombol "Remove attachment"; tap
-  thumbnail mengenai div composer itu, jadi tombol hapus dikenali dari
-  rect tombolnya sendiri, bukan dari textContent composer.
+- **Crop gambar lewat chip native.** Pilih satu gambar seperti biasa di
+  chat utama (bisa langsung kirim tanpa crop). Aplikasi menangkap gambar
+  itu di `onShowFileChooser`, menyimpan salinan cache, mengirim aslinya
+  ke halaman seperti biasa, lalu menampilkan chip "✂ Crop" native kecil
+  di dekat typing box selama lampiran itu pending. Tap chip membuka
+  layar crop native ringan: geser kotak/sudut, pinch, mode Bebas atau
+  1:1, Batal/Selesai. Batal = lampiran utuh. Selesai = lampiran diganti
+  hasil crop (JPEG maks sisi 2048) lewat urutan terverifikasi di halaman:
+  hitung thumbnail -> ambil blob asli -> klik "Remove attachment" ->
+  tunggu berkurang -> pasang hasil crop (bytes chunked kecil via
+  DataTransfer + event input/change) -> tunggu kembali; bila pemasangan
+  gagal, gambar asli dipasang ulang agar lampiran tidak hilang/duplikat.
+  Chip hilang saat lampiran terkirim/dihapus (tap ×), diganti pilihan
+  lain, pindah slot, atau kedaluwarsa 10 menit. Multi-file dan
+  non-gambar tidak diganggu. Jalur lama klik thumbnail tetap ada sebagai
+  bonus, tetapi chip native adalah jalur utama (tap di dalam halaman
+  terbukti tidak andal: listener SPA/overlay composer/payload besar).
+  Checkpoint diagnostik di logcat tag `MuseHubCrop`: chooser tertangkap,
+  salinan cache, chip tampil/hilang, tap chip, hasil ganti lampiran.
 - **Tema mengikuti chat Muse.** Chrome MuseHub (header, deretan slot,
   pill, ikon Browser, dialog) mengikuti tema terang/gelap chat slot yang
   sedang dilihat, terdeteksi dari halaman chat (kelas dark, color-scheme,
