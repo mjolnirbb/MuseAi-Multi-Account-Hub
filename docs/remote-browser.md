@@ -39,7 +39,12 @@ Prinsip yang disetujui user:
   tanpa auto-pause; pause yang sudah aktif tidak dilepas diam-diam oleh
   tombol Chat.
 - Kemampuan agent: buka URL, baca teks/DOM, screenshot, klik, ketik teks
-  biasa, scroll, back/forward/reload, menangani popup, memilih slot kerja
+  biasa, **aksi semantik berdasarkan peran + nama aksesibilitas**
+  (`semantic_snapshot`/`semantic_find`/`semantic_act`: snapshot ringkas
+  elemen interaktif dengan `ref` stabil, pencarian berlapis dengan sinonim
+  ID/EN, klik/isi/pilih dropdown/centang; ambigu atau tidak ditemukan
+  gagal jelas berisi daftar kandidat, tidak asal klik), scroll,
+  back/forward/reload, menangani popup, memilih slot kerja
   background-nya sendiri (`switch_account`), melepas sesi (`release`),
   dan **jembatan file dua arah**: mengunduh file dari halaman ke folder
   Downloads HP (`download_file`/`download_status`/`downloads`, unduhan
@@ -438,7 +443,9 @@ perlu dipercaya untuk menegakkannya:
   (kebijakan user). Nilai password tetap tidak pernah dikembalikan ke
   agent lewat `dom`/`read_text`.
 - **Checkout/pembayaran wajib approval user di HP.** Klik tombol
-  bayar/checkout, submit form pembayaran, dan mengisi field kartu tidak
+  bayar/checkout (termasuk klik semantik "Bayar sekarang"/"Checkout"),
+  submit form pembayaran, dan mengisi field kartu (termasuk lewat
+  `semantic_act` fill) tidak
   dieksekusi langsung: app menampilkan dialog persetujuan di HP berisi
   nama agent, slot, label aksi, dan URL halaman (notifikasi bila app di
   background; dialog tampil saat app dibuka). Satu persetujuan hanya
@@ -592,6 +599,12 @@ setelah user update app:
       agent itu → connect berikutnya memicu popup lagi.
 - [ ] Sisa perintah dasar jalan di slot kerja: DOM, klik, ketik teks
       biasa, scroll, forward/reload, popup halaman.
+- [ ] Aksi semantik: `semantic_snapshot` mengembalikan elemen ringkas
+      dengan ref; `semantic_act` klik/isi/select/centang berdasarkan
+      peran+nama (termasuk sinonim ID/EN) jalan; nama ambigu ditolak
+      dengan daftar kandidat tanpa mengklik; konteks membedakan tombol
+      bernama sama; klik semantik checkout dan isi field kartu memicu
+      dialog approval pembayaran.
 - [ ] Jembatan file: `download` menyimpan file ke Downloads HP dan
       `download_status` mencapai `successful`; unduhan hasil klik di
       halaman muncul di `downloads`; `upload --file` mode chooser mengisi

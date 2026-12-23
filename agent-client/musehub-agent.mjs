@@ -69,6 +69,10 @@ export const COMMANDS = [
   "dom",
   "click",
   "type",
+  // Aksi semantik (peran + nama aksesibilitas):
+  "semantic_snapshot",
+  "semantic_find",
+  "semantic_act",
   "scroll",
   "screenshot",
   "popup_list",
@@ -130,6 +134,165 @@ export function planUploadChunks(size, chunkBytes = UPLOAD_CHUNK_BYTES) {
     plan.push({ index, offset, length: Math.min(chunkBytes, size - offset) });
   }
   return plan;
+}
+
+
+// ---------------------------------------------------------------------------
+// Aksi semantik: pencocokan peran + nama aksesibilitas.
+// Logika murni ini dicerminkan di JS halaman dalam app (RemoteControl.kt)
+// yang menjadi otoritas eksekusi; versi client dipakai untuk validasi awal,
+// penjelasan kandidat, dan selftest lokal.
+// ---------------------------------------------------------------------------
+
+export const SEMANTIC_SYNONYMS = [
+  ["simpan", "save", "simpan perubahan", "save changes"],
+  ["hapus", "delete", "remove", "buang"],
+  ["cari", "search", "temukan", "find"],
+  ["masuk", "login", "log in", "sign in", "signin"],
+  ["keluar", "logout", "log out", "sign out"],
+  ["daftar", "register", "sign up", "signup", "buat akun", "create account"],
+  ["bayar", "pay", "pembayaran", "payment"],
+  ["bayar sekarang", "pay now"],
+  ["checkout", "check out", "lanjut pembayaran", "proceed to checkout"],
+  ["kirim", "send", "submit", "kirimkan"],
+  ["batal", "cancel", "batalkan"],
+  ["tutup", "close", "dismiss"],
+  ["buka", "open"],
+  ["lanjut", "continue", "next", "berikutnya", "selanjutnya"],
+  ["kembali", "back", "sebelumnya", "previous"],
+  ["setuju", "agree", "accept", "terima", "izinkan", "allow"],
+  ["tolak", "decline", "reject", "deny"],
+  ["unggah", "upload", "upload file", "unggah file"],
+  ["unduh", "download"],
+  ["tambah", "add", "tambahkan", "buat baru", "create", "new"],
+  ["edit", "ubah", "editkan", "perbarui", "update"],
+  ["lihat", "view", "tampilkan", "show", "detail", "details"],
+  ["beli", "buy", "beli sekarang", "buy now"],
+  ["keranjang", "cart", "tambah ke keranjang", "add to cart"],
+  ["pesan", "order", "buat pesanan", "place order"],
+  ["konfirmasi", "confirm", "ya", "yes", "oke", "ok"],
+  ["tidak", "no"],
+  ["pilih", "select", "choose"],
+  ["email", "e-mail", "surel"],
+  ["kata sandi", "password", "sandi"],
+  ["nama pengguna", "username", "user name"],
+  ["telepon", "phone", "nomor telepon", "phone number", "hp"],
+  ["alamat", "address"],
+  ["jumlah", "quantity", "qty"],
+  ["harga", "price"],
+  ["pengaturan", "settings", "setting"],
+  ["beranda", "home"],
+  ["profil", "profile", "akun", "account"],
+  ["notifikasi", "notifications", "notification"],
+  ["pesan masuk", "inbox", "messages"],
+];
+
+export const SEMANTIC_ROLE_ALIASES = {
+  dropdown: ["combobox", "listbox"],
+  select: ["combobox", "listbox"],
+  input: ["textbox", "searchbox", "spinbutton"],
+  textfield: ["textbox", "searchbox"],
+  field: ["textbox", "searchbox", "combobox", "spinbutton"],
+  toggle: ["switch", "checkbox"],
+  check: ["checkbox"],
+};
+
+export function normalizeSemanticName(value) {
+  return String(value ?? "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .replace(/\s+/g, " ");
+}
+
+export function semanticNameVariants(query) {
+  const q = normalizeSemanticName(query);
+  const variants = new Map([[q, false]]);
+  if (!q) return variants;
+  for (const group of SEMANTIC_SYNONYMS) {
+    const normalized = group.map(normalizeSemanticName);
+    if (normalized.includes(q)) {
+      for (const term of normalized) if (!variants.has(term)) variants.set(term, true);
+      continue;
+    }
+    // Ganti satu frasa sinonim di dalam query yang lebih panjang,
+    // mis. "simpan draft" -> "save draft".
+    for (const term of normalized) {
+      if (!term || !(` ${q} `).includes(` ${term} `)) continue;
+      for (const alt of normalized) {
+        const replaced = ` ${q} `.replace(` ${term} `, ` ${alt} `).trim();
+        if (!variants.has(replaced)) variants.set(replaced, true);
+      }
+    }
+  }
+  return variants;
+}
+
+const SEMANTIC_SOURCE_WEIGHTS = {
+  visible: 100, aria: 100, label: 100, value: 96, alt: 92,
+  placeholder: 88, title: 76, testid: 68, name: 64, id: 60, context: 45,
+};
+
+export function scoreSemanticCandidate(candidate, query, { role, context, exact = false } = {}) {
+  if (role) {
+    const wanted = normalizeSemanticName(role).replace(/ /g, "");
+    const aliases = SEMANTIC_ROLE_ALIASES[wanted] || [wanted];
+    if (!aliases.includes(String(candidate.role || "").toLowerCase())) return null;
+  }
+  const variants = semanticNameVariants(query);
+  const sources = candidate.names?.length
+    ? candidate.names
+    : [{ value: candidate.name || "", source: candidate.nameSource || "visible" }];
+  let best = null;
+  for (const entry of sources) {
+    const value = normalizeSemanticName(entry.value);
+    if (!value) continue;
+    const weight = SEMANTIC_SOURCE_WEIGHTS[entry.source] ?? 70;
+    for (const [variant, synonym] of variants) {
+      if (!variant) continue;
+      let score = null;
+      if (value === variant) score = weight;
+      else if (!exact && value.startsWith(variant)) score = weight - 12;
+      else if (!exact && value.includes(variant)) score = weight - 18;
+      else if (!exact && variant.includes(value) && value.length >= 3) score = weight - 24;
+      if (score === null) continue;
+      if (synonym) score -= 4;
+      if (!best || score > best.score) {
+        best = { score, source: entry.source, matchedName: entry.value, synonym };
+      }
+    }
+  }
+  if (!best) return null;
+  if (context) {
+    const haystack = normalizeSemanticName(
+      `${candidate.context || ""} ${candidate.name || ""}`,
+    );
+    const needle = normalizeSemanticName(context);
+    if (!needle || !haystack.includes(needle)) return null;
+    best = { ...best, score: best.score + 15, contextMatched: true };
+  }
+  return best;
+}
+
+export function rankSemanticCandidates(candidates, query, options = {}) {
+  return candidates
+    .map((candidate, index) => {
+      const match = scoreSemanticCandidate(candidate, query, options);
+      return match ? { ...candidate, ...match, _index: index } : null;
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.score - a.score || a._index - b._index)
+    .map(({ _index, ...candidate }) => candidate);
+}
+
+export function semanticAmbiguity(ranked) {
+  if (ranked.length < 2) return null;
+  const [first, second] = ranked;
+  return first.score >= 60 && first.score - second.score <= 5
+    ? ranked.filter((c) => first.score - c.score <= 5).slice(0, 10)
+    : null;
 }
 
 const PROTOCOL_SALT = "musehub-remote-v1";
@@ -701,7 +864,7 @@ export class MuseHubAgent extends EventEmitter {
     // Klik/type bisa menunggu approval pembayaran di HP (maks 120 dtk).
     const timeoutMs =
       options.timeoutMs ??
-      (cmd === "click" || cmd === "type"
+      (cmd === "click" || cmd === "type" || cmd === "semantic_act"
         ? Math.max(this.commandTimeoutMs, 180_000)
         : this.commandTimeoutMs);
     const result = new Promise((resolve, reject) => {
@@ -714,6 +877,44 @@ export class MuseHubAgent extends EventEmitter {
 
     this.ws.send(JSON.stringify({ t: "msg", to: "device", iv, ct }));
     return result;
+  }
+
+  // --- Aksi semantik -----------------------------------------------------
+  // Snapshot ringkas elemen interaktif: [{ref, role, name, nameSource,
+  // context, enabled, checked, selected, ...}], jauh lebih hemat token
+  // daripada DOM mentah. ref berlaku selama halaman yang sama hidup.
+  async semanticSnapshot(options = {}) {
+    return (await this.command("semantic_snapshot", options)).data;
+  }
+
+  // Cari kandidat berdasarkan peran + nama (pencocokan longgar + sinonim
+  // ID/EN). Mengembalikan kandidat terurut skor; tidak mengklik apa pun.
+  async semanticFind(name, options = {}) {
+    return (await this.command("semantic_find", { name, ...options })).data;
+  }
+
+  // Aksi semantik: {action:"click"|"fill"|"select"|"check"|"uncheck",
+  // role, name, context?, ref?, selector?, x?, y?, value?, submit?}.
+  // Ambigu/tidak ditemukan -> error berisi daftar kandidat, tanpa asal klik.
+  // Checkout/pembayaran tetap memicu dialog approval di HP.
+  async semanticAct(args) {
+    return (await this.command("semantic_act", args)).data;
+  }
+
+  async clickByRole(role, name, options = {}) {
+    return this.semanticAct({ action: "click", role, name, ...options });
+  }
+
+  async fillByRole(role, name, value, options = {}) {
+    return this.semanticAct({ action: "fill", role, name, value, ...options });
+  }
+
+  async selectByRole(name, value, options = {}) {
+    return this.semanticAct({ action: "select", role: "combobox", name, value, ...options });
+  }
+
+  async checkByRole(name, options = {}) {
+    return this.semanticAct({ action: "check", role: "checkbox", name, ...options });
   }
 
   // --- Jembatan file -----------------------------------------------------
@@ -850,6 +1051,10 @@ export function describeDeviceError(error) {
         'Panggil switch_account {"accountId":N} dulu (lihat list_accounts), ' +
         "atau sertakan accountId eksplisit pada perintah browser."
       );
+    case "ambiguous":
+      return `${error} — beberapa kandidat sama kuat; persempit dengan role/context atau pakai ref dari semantic_snapshot. Tidak ada yang diklik.`;
+    case "not_found":
+      return `${error} — coba semantic_snapshot untuk melihat elemen yang ada, atau longgarkan nama/role.`;
     default:
       return error;
   }
@@ -909,6 +1114,12 @@ Contoh (alur background: agent kerja di slotnya sendiri, layar user tidak pindah
   node musehub-agent.mjs navigate '{"url":"https://example.com"}'
   node musehub-agent.mjs read_text
   node musehub-agent.mjs screenshot --out /tmp/shot.png
+  node musehub-agent.mjs semantic_snapshot                 # elemen interaktif ringkas (ref/role/name)
+  node musehub-agent.mjs semantic_find '{"role":"button","name":"Simpan"}'
+  node musehub-agent.mjs semantic_act '{"action":"click","role":"button","name":"Simpan"}'
+  node musehub-agent.mjs semantic_act '{"action":"fill","role":"textbox","name":"Email","value":"a@b.id"}'
+  node musehub-agent.mjs semantic_act '{"action":"select","name":"Kota","value":"Jakarta"}'
+  node musehub-agent.mjs semantic_act '{"action":"check","name":"Setuju"}' 
   node musehub-agent.mjs download '{"url":"https://example.com/laporan.pdf"}'
   node musehub-agent.mjs downloads                          # status unduhan slot ini
   node musehub-agent.mjs upload --file /tmp/video.mp4       # arm file, lalu click tombol upload halaman

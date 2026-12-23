@@ -48,6 +48,12 @@ node musehub-agent.mjs downloads                       # daftar + status unduhan
 node musehub-agent.mjs download_status '{"downloadId":123}'
 node musehub-agent.mjs upload --file /tmp/video.mp4    # arm file di HP…
 node musehub-agent.mjs click '{"text":"Upload"}'       # …klik tombol upload: chooser terisi otomatis
+# aksi semantik (peran + nama, hemat token, tidak asal klik bila ambigu):
+node musehub-agent.mjs semantic_snapshot
+node musehub-agent.mjs semantic_find '{"role":"button","name":"Simpan"}'
+node musehub-agent.mjs semantic_act '{"action":"click","role":"button","name":"Simpan"}'
+node musehub-agent.mjs semantic_act '{"action":"fill","role":"textbox","name":"Email","value":"a@b.id"}'
+node musehub-agent.mjs semantic_act '{"action":"click","role":"button","name":"Hapus","context":"Produk B"}' 
 node musehub-agent.mjs upload --file /tmp/foto.jpg --mode input --selector 'input[type=file]'
 node musehub-agent.mjs release   # selesai: lepas lock + slot kerja + pill di HP
 ```
@@ -60,11 +66,52 @@ Alternatif config lewat env: `MUSEHUB_RELAY_URL`, `MUSEHUB_DEVICE_ID`,
 
 Perintah yang didukung: `status`, `list_accounts`, `switch_account`,
 `release`, `navigate`, `back`, `forward`, `reload`, `read_text`, `dom`,
-`click`, `type`, `scroll`, `screenshot`, `popup_list`, `popup_close`,
+`click`, `type`, `semantic_snapshot`, `semantic_find`, `semantic_act`,
+`scroll`, `screenshot`, `popup_list`, `popup_close`,
 dan jembatan file `download_file`, `download_status`, `downloads`,
 `upload_begin`, `upload_chunk`, `upload_commit`, `upload_status`,
 `upload_cancel` (CLI `upload`/`download` membungkusnya). Nama di luar
 daftar ditolak client sebelum dikirim.
+
+## Aksi semantik (peran + nama)
+
+Cara utama yang disarankan untuk berinteraksi dengan halaman, mengikuti
+praktik Playwright (`getByRole`/`getByLabel`): agent menyebut **peran +
+nama aksesibilitas**, app yang mencari elemennya. Lebih hemat token
+daripada membaca DOM mentah dan lebih tahan perubahan tampilan situs
+daripada selector/koordinat (yang tetap tersedia sebagai fallback).
+
+- `semantic_snapshot {role?, name?, context?, limit?}` — daftar ringkas
+  elemen interaktif halaman browser kerja: `{ref, role, name, nameSource,
+  context, enabled, checked, selected, expanded, options, ...}`.
+  `ref` (mis. `e12`) stabil selama halaman yang sama hidup dan bisa
+  dipakai langsung di `semantic_act`. Default maks 120 elemen (maks 200);
+  hasil memuat `total`/`returned`/`truncated` agar pemotongan jelas.
+- `semantic_find {name, role?, context?, exact?, limit?}` — kandidat
+  terurut skor tanpa mengklik apa pun, lengkap dengan `score`,
+  `matchedName`, `matchSource`, dan flag `ambiguous`.
+- `semantic_act {action, role?, name?, context?, ref?, selector?, x?, y?,
+  value?, submit?, exact?}` — `action`: `click`, `fill`, `select`
+  (dropdown), `check`, `uncheck`. Library: `semanticSnapshot()`,
+  `semanticFind(name, opts)`, `semanticAct(args)`, `clickByRole()`,
+  `fillByRole()`, `selectByRole()`, `checkByRole()`.
+
+Pencocokan berlapis dan longgar (huruf besar-kecil, spasi, tanda baca,
+substring, sinonim umum ID/EN seperti simpan/save, hapus/delete,
+masuk/login, bayar/pay): teks terlihat → `aria-label`/label form →
+placeholder → `title`/`alt` → `data-testid`/`name`/`id` → teks konteks
+sekitar (baris/item/form yang sama). Bila beberapa kandidat sama kuat,
+perintah gagal dengan error `ambiguous: ...` berisi daftar kandidat dan
+**tidak ada yang diklik** — persempit dengan `context` (mis. nama produk
+di baris yang sama), `role`, atau pakai `ref` dari snapshot. Tidak
+ditemukan juga gagal jelas (`not_found`). Hasil aksi memuat elemen yang
+kena, skor/sumber cocoknya, dan `verification` (URL/judul sebelum-sesudah,
+dialog terlihat) — perubahan teramati, bukan klaim tujuan pasti tercapai.
+
+Semua kebijakan tetap berlaku di jalur semantik: klik semantik
+"Bayar sekarang"/"Checkout" dan mengisi field kartu memicu dialog
+persetujuan pembayaran di HP yang sama, aturan Shopee dan pause sama,
+dan timeout client untuk `semantic_act` otomatis menunggu dialog itu.
 
 ## Jembatan file (upload & download)
 
@@ -153,6 +200,9 @@ await agent.connect(); // auth; pairing -> popup izin di HP, ditunggu di sini
 await agent.command("switch_account", { accountId: 2 }); // slot kerja background
 const res = await agent.command("navigate", { url: "https://example.com" });
 console.log(res.ok, res.data);
+const snap = await agent.semanticSnapshot();          // elemen ringkas + ref
+await agent.clickByRole("button", "Simpan");           // sinonim: Save pun kena
+await agent.fillByRole("textbox", "Email", "a@b.id");
 await agent.downloadFile("https://example.com/laporan.pdf"); // -> Downloads HP
 await agent.uploadFile("/tmp/video.mp4"); // arm; lalu click tombol upload halaman
 // atau langsung ke input: await agent.uploadFile("/tmp/foto.jpg", {mode:"input", selector:'input[type=file]'});

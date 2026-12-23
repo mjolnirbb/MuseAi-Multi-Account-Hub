@@ -1129,8 +1129,9 @@ object RemoteControl {
                 try {
                     val cmdDeadline = started + when (cmd) {
                         "upload_commit" -> 120_000L
-                        // Klik/type bisa menunggu approval pembayaran di HP (120 dtk).
-                        "click", "type" -> 180_000L
+                        // Klik/type/aksi semantik bisa menunggu approval
+                        // pembayaran di HP (120 dtk).
+                        "click", "type", "semantic_act" -> 180_000L
                         else -> CMD_TIMEOUT_MS
                     }
                     val data = executeCommand(agent, cmd, args, cmdDeadline)
@@ -1332,6 +1333,7 @@ object RemoteControl {
             "popup_list" -> popupList(agent, args, deadline)
             "navigate", "back", "forward", "reload", "read_text", "dom",
             "click", "type", "scroll", "screenshot", "popup_close",
+            "semantic_snapshot", "semantic_find", "semantic_act",
             "download_file", "download_status", "downloads",
             "upload_begin", "upload_chunk", "upload_commit",
             "upload_status", "upload_cancel" -> {
@@ -1375,6 +1377,62 @@ object RemoteControl {
                         sleepUntil(deadline, 600)
                         checkShopeeAfter(agent, t, deadline)
                         data.put("url", pageInfo(agent, t, deadline).optString("url"))
+                    }
+                    "semantic_snapshot", "semantic_find" -> {
+                        val payload = JSONObject().put("cmd", cmd)
+                        listOf("role", "name", "context").forEach { key ->
+                            if (args.has(key)) payload.put(key, args.optString(key))
+                        }
+                        if (args.has("limit")) payload.put("limit", args.optInt("limit"))
+                        if (args.has("exact")) payload.put("exact", args.optBoolean("exact"))
+                        val data = evalRemoteJs(agent, t, payload, deadline)
+                        data.put("accountId", t.accountId).put("target", t.target)
+                        // URL dari JS diganti versi tersamar bila perlu.
+                        data.put("url", pageInfo(agent, t, deadline).optString("url"))
+                        data
+                    }
+                    "semantic_act" -> {
+                        val payload = JSONObject().put("cmd", "semantic_act")
+                        listOf("action", "role", "name", "context", "ref", "selector")
+                            .forEach { key ->
+                                if (args.has(key)) payload.put(key, args.optString(key))
+                            }
+                        if (args.has("value")) payload.put("value", args.optString("value"))
+                        if (args.has("text")) payload.put("value", args.optString("text"))
+                        if (args.has("x")) payload.put("x", args.optDouble("x"))
+                        if (args.has("y")) payload.put("y", args.optDouble("y"))
+                        if (args.has("exact")) payload.put("exact", args.optBoolean("exact"))
+                        if (args.has("submit")) payload.put("submit", args.optBoolean("submit"))
+                        val before = pageInfo(agent, t, deadline)
+                        // Jalur approval pembayaran yang sama persis dengan
+                        // click/type: JS mengembalikan approval_required
+                        // sebelum aksi jalan, native minta persetujuan HP.
+                        val data = evalWithPaymentApproval(agent, t, payload, deadline)
+                        sleepUntil(deadline, 600)
+                        checkShopeeAfter(agent, t, deadline)
+                        val after = pageInfo(agent, t, deadline)
+                        // Verifikasi jujur: laporkan perubahan teramati,
+                        // bukan mengklaim tujuan agent pasti tercapai.
+                        val probe = try {
+                            evalRemoteJs(
+                                agent, t,
+                                JSONObject().put("cmd", "semantic_probe"), deadline
+                            )
+                        } catch (e: Exception) { JSONObject() }
+                        data.put("accountId", t.accountId).put("target", t.target)
+                        data.put("url", after.optString("url"))
+                        data.put(
+                            "verification", JSONObject()
+                                .put("beforeUrl", before.optString("url"))
+                                .put("afterUrl", after.optString("url"))
+                                .put("urlChanged", before.optString("url") != after.optString("url"))
+                                .put("beforeTitle", before.optString("title"))
+                                .put("afterTitle", after.optString("title"))
+                                .put("titleChanged", before.optString("title") != after.optString("title"))
+                                .put("dialogVisible", probe.optInt("dialogs", 0) > 0)
+                                .put("dialogs", probe.optInt("dialogs", 0))
+                        )
+                        data
                     }
                     "scroll" -> {
                         val payload = JSONObject().put("cmd", "scroll")
@@ -2162,7 +2220,620 @@ object RemoteControl {
     try { el.dispatchEvent(new PointerEvent('pointerdown', {bubbles:true, cancelable:true})); } catch(e){}
     try { el.dispatchEvent(new Event('touchstart', {bubbles:true, cancelable:true})); } catch(e){}
   }
+  // ---------------------------------------------------------- semantik
+  // Snapshot/find/act berdasarkan peran + nama aksesibilitas, berlapis:
+  // teks terlihat/aria-label/label form -> placeholder -> title/alt ->
+  // data-testid/name/id -> teks konteks sekitar. Ambigu/tidak ditemukan
+  // tidak asal klik: error berisi daftar kandidat.
+  var SEM_SYNONYMS = [
+    ['simpan','save','simpan perubahan','save changes'],
+    ['hapus','delete','remove','buang'],
+    ['cari','search','temukan','find'],
+    ['masuk','login','log in','sign in','signin'],
+    ['keluar','logout','log out','sign out'],
+    ['daftar','register','sign up','signup','buat akun','create account'],
+    ['bayar','pay','pembayaran','payment'],
+    ['bayar sekarang','pay now'],
+    ['checkout','check out','lanjut pembayaran','proceed to checkout'],
+    ['kirim','send','submit','kirimkan'],
+    ['batal','cancel','batalkan'],
+    ['tutup','close','dismiss'],
+    ['buka','open'],
+    ['lanjut','continue','next','berikutnya','selanjutnya'],
+    ['kembali','back','sebelumnya','previous'],
+    ['setuju','agree','accept','terima','izinkan','allow'],
+    ['tolak','decline','reject','deny'],
+    ['unggah','upload','upload file','unggah file'],
+    ['unduh','download'],
+    ['tambah','add','tambahkan','buat baru','create','new'],
+    ['edit','ubah','editkan','perbarui','update'],
+    ['lihat','view','tampilkan','show','detail','details'],
+    ['beli','buy','beli sekarang','buy now'],
+    ['keranjang','cart','tambah ke keranjang','add to cart'],
+    ['pesan','order','buat pesanan','place order'],
+    ['konfirmasi','confirm','ya','yes','oke','ok'],
+    ['tidak','no'],
+    ['pilih','select','choose'],
+    ['email','e-mail','surel'],
+    ['kata sandi','password','sandi'],
+    ['nama pengguna','username','user name'],
+    ['telepon','phone','nomor telepon','phone number','hp'],
+    ['alamat','address'],
+    ['jumlah','quantity','qty'],
+    ['harga','price'],
+    ['pengaturan','settings','setting'],
+    ['beranda','home'],
+    ['profil','profile','akun','account'],
+    ['notifikasi','notifications','notification'],
+    ['pesan masuk','inbox','messages']
+  ];
+  var SEM_ROLE_ALIASES = {
+    dropdown:['combobox','listbox'], select:['combobox','listbox'],
+    input:['textbox','searchbox','spinbutton'],
+    textfield:['textbox','searchbox'],
+    field:['textbox','searchbox','combobox','spinbutton'],
+    toggle:['switch','checkbox'], check:['checkbox']
+  };
+  var SEM_SOURCE_WEIGHTS = {visible:100, aria:100, label:100, value:96,
+    alt:92, placeholder:88, title:76, testid:68, name:64, id:60, context:45};
+  function semNorm(v){
+    var s = String(v == null ? '' : v);
+    try { s = s.normalize('NFD').replace(/[\u0300-\u036f]/g, ''); } catch(e){}
+    return s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().replace(/\s+/g, ' ');
+  }
+  function semVariants(query){
+    var q = semNorm(query), out = {}, list = [];
+    function add(v, syn){ if (v && !(v in out)) { out[v] = syn; list.push({value:v, synonym:syn}); } }
+    add(q, false);
+    if (!q) return list;
+    for (var i = 0; i < SEM_SYNONYMS.length; i++) {
+      var group = SEM_SYNONYMS[i].map(semNorm);
+      if (group.indexOf(q) >= 0) {
+        for (var j = 0; j < group.length; j++) add(group[j], true);
+        continue;
+      }
+      for (var k = 0; k < group.length; k++) {
+        var term = group[k];
+        if (!term || (' ' + q + ' ').indexOf(' ' + term + ' ') < 0) continue;
+        for (var m = 0; m < group.length; m++) {
+          add((' ' + q + ' ').replace(' ' + term + ' ', ' ' + group[m] + ' ').trim(), true);
+        }
+      }
+    }
+    return list;
+  }
+  function semRole(el){
+    var explicit = clean(attr(el, 'role')).toLowerCase();
+    if (explicit) return explicit.split(/\s+/)[0];
+    var tag = el.tagName;
+    if (tag === 'A') return el.hasAttribute('href') ? 'link' : '';
+    if (tag === 'BUTTON' || tag === 'SUMMARY') return 'button';
+    if (tag === 'SELECT') return el.multiple ? 'listbox' : 'combobox';
+    if (tag === 'TEXTAREA') return 'textbox';
+    if (el.isContentEditable) return 'textbox';
+    if (tag === 'INPUT') {
+      var type = String(el.type || 'text').toLowerCase();
+      if (type === 'checkbox') return 'checkbox';
+      if (type === 'radio') return 'radio';
+      if (type === 'button' || type === 'submit' || type === 'reset' ||
+          type === 'image' || type === 'file') return 'button';
+      if (type === 'search') return 'searchbox';
+      if (type === 'number' || type === 'range') return 'spinbutton';
+      if (type === 'hidden') return '';
+      return 'textbox';
+    }
+    return '';
+  }
+  var SEM_ROLES = {button:1, link:1, textbox:1, searchbox:1, checkbox:1,
+    radio:1, combobox:1, listbox:1, tab:1, menuitem:1, menuitemcheckbox:1,
+    menuitemradio:1, switch:1, option:1, spinbutton:1, slider:1};
+  function semLabelText(el){
+    var texts = [];
+    var labelledBy = attr(el, 'aria-labelledby');
+    if (labelledBy) {
+      labelledBy.split(/\s+/).forEach(function(id){
+        var n = document.getElementById(id);
+        if (n) texts.push(clean(n.innerText || n.textContent || ''));
+      });
+    }
+    function labelOwnText(label) {
+      // Teks label saja: buang isi kontrol di dalamnya (opsi select,
+      // teks tombol) agar nama tidak dobel/tercemar.
+      try {
+        var clone = label.cloneNode(true);
+        var inner = clone.querySelectorAll('input, select, textarea, button');
+        for (var i = 0; i < inner.length; i++) inner[i].remove();
+        return clean(clone.innerText || clone.textContent || '');
+      } catch(e) {
+        return clean(label.innerText || label.textContent || '');
+      }
+    }
+    if (el.labels) {
+      for (var i = 0; i < el.labels.length; i++) {
+        texts.push(labelOwnText(el.labels[i]));
+      }
+    }
+    var wrap = el.closest ? el.closest('label') : null;
+    if (wrap) texts.push(labelOwnText(wrap));
+    var unique = [];
+    texts.forEach(function(t){
+      if (t && unique.indexOf(t) < 0) unique.push(t);
+    });
+    return clean(unique.join(' '));
+  }
+  function semContext(el){
+    var host = el.closest ? el.closest(
+      'tr, li, [role="row"], [role="listitem"], fieldset, form, article, section') : null;
+    if (!host || host === el) return '';
+    var text = clean(host.innerText || host.textContent || '');
+    if (text.length > 220) text = text.slice(0, 220);
+    return text;
+  }
+  function semNames(el){
+    var names = [];
+    function push(value, source){
+      value = clean(value).slice(0, 160);
+      if (!value) return;
+      for (var i = 0; i < names.length; i++) {
+        if (semNorm(names[i].value) === semNorm(value)) return;
+      }
+      names.push({value:value, source:source});
+    }
+    push(attr(el, 'aria-label'), 'aria');
+    push(semLabelText(el), 'label');
+    var tag = el.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+      var type = String(el.type || '').toLowerCase();
+      if (type === 'button' || type === 'submit' || type === 'reset') {
+        push(el.value, 'value');
+      }
+      if (type === 'image') push(attr(el, 'alt'), 'alt');
+      push(attr(el, 'placeholder'), 'placeholder');
+    } else {
+      push(el.innerText || el.textContent, 'visible');
+      var img = el.querySelector ? el.querySelector('img[alt]') : null;
+      if (img) push(attr(img, 'alt'), 'alt');
+    }
+    push(attr(el, 'title'), 'title');
+    push(attr(el, 'data-testid') || attr(el, 'data-test-id') ||
+         attr(el, 'data-test'), 'testid');
+    push(el.name, 'name');
+    push(el.id, 'id');
+    return names;
+  }
+  function semRegistry(){
+    if (!window.__musehubSemantic) {
+      window.__musehubSemantic = {seq:0, refs:{}};
+    }
+    return window.__musehubSemantic;
+  }
+  function semRef(el, role, name){
+    var reg = semRegistry();
+    var existing = el.__musehubRef;
+    if (existing && reg.refs[existing] && reg.refs[existing].el === el) {
+      reg.refs[existing].selector = uniqueSelector(el);
+      reg.refs[existing].role = role;
+      reg.refs[existing].name = name;
+      return existing;
+    }
+    reg.seq += 1;
+    var ref = 'e' + reg.seq;
+    el.__musehubRef = ref;
+    reg.refs[ref] = {el:el, selector:uniqueSelector(el), role:role, name:name};
+    // Batasi registry agar halaman lama tidak menumpuk referensi.
+    var keys = Object.keys(reg.refs);
+    if (keys.length > 600) {
+      for (var i = 0; i < keys.length - 600; i++) delete reg.refs[keys[i]];
+    }
+    return ref;
+  }
+  function semCandidate(el, index){
+    var role = semRole(el);
+    if (!SEM_ROLES[role]) return null;
+    var isFile = el.tagName === 'INPUT' &&
+      String(el.type || '').toLowerCase() === 'file';
+    var vis = visible(el);
+    if (!vis && !isFile) return null;
+    if (attr(el, 'aria-hidden') === 'true') return null;
+    var names = semNames(el);
+    var primary = names.length ? names[0] : {value:'', source:'visible'};
+    var context = semContext(el);
+    var item = {
+      ref: semRef(el, role, primary.value),
+      role: role,
+      name: primary.value,
+      nameSource: primary.source,
+      names: names,
+      context: context && semNorm(context) !== semNorm(primary.value) ? context : '',
+      enabled: !el.disabled && attr(el, 'aria-disabled') !== 'true',
+      index: index,
+      el: el
+    };
+    if (el.tagName === 'INPUT') item.inputType = String(el.type || 'text').toLowerCase();
+    if (role === 'checkbox' || role === 'radio' || role === 'switch' ||
+        role === 'menuitemcheckbox' || role === 'menuitemradio') {
+      item.checked = typeof el.checked === 'boolean'
+        ? el.checked : attr(el, 'aria-checked') === 'true';
+    }
+    if (role === 'tab' || role === 'option') {
+      item.selected = attr(el, 'aria-selected') === 'true' ||
+        (typeof el.selected === 'boolean' && el.selected);
+    }
+    var expanded = attr(el, 'aria-expanded');
+    if (expanded) item.expanded = expanded === 'true';
+    var pressed = attr(el, 'aria-pressed');
+    if (pressed) item.pressed = pressed === 'true';
+    if (el.required || attr(el, 'aria-required') === 'true') item.required = true;
+    if (el.readOnly) item.readOnly = true;
+    if (!vis) item.hidden = true;
+    if (el.tagName === 'SELECT') {
+      item.options = [];
+      for (var i = 0; i < el.options.length && i < 30; i++) {
+        item.options.push(clean(el.options[i].text).slice(0, 80));
+      }
+      var sel = el.options[el.selectedIndex];
+      if (sel) item.selectedValue = clean(sel.text).slice(0, 80);
+    }
+    if ((role === 'textbox' || role === 'searchbox' || role === 'spinbutton') &&
+        item.inputType !== 'password') {
+      item.hasValue = clean(el.value || el.textContent || '').length > 0;
+    }
+    if (inCaptcha(el)) item.captcha = true;
+    return item;
+  }
+  function semCollect(){
+    var nodes = document.querySelectorAll(
+      'a[href], button, input, select, textarea, summary, ' +
+      '[role="button"], [role="link"], [role="textbox"], [role="searchbox"], ' +
+      '[role="checkbox"], [role="radio"], [role="combobox"], [role="listbox"], ' +
+      '[role="tab"], [role="menuitem"], [role="menuitemcheckbox"], ' +
+      '[role="menuitemradio"], [role="switch"], [role="option"], ' +
+      '[role="spinbutton"], [role="slider"], ' +
+      '[contenteditable="true"], [contenteditable=""]');
+    var out = [], seen = [];
+    for (var i = 0; i < nodes.length; i++) {
+      if (seen.indexOf(nodes[i]) >= 0) continue;
+      seen.push(nodes[i]);
+      var c = semCandidate(nodes[i], out.length);
+      if (c) out.push(c);
+    }
+    return out;
+  }
+  function semPublic(c){
+    var item = {ref:c.ref, role:c.role, name:c.name, nameSource:c.nameSource,
+      enabled:c.enabled};
+    if (c.context) item.context = c.context;
+    if (c.inputType) item.inputType = c.inputType;
+    ['checked','selected','expanded','pressed','required','readOnly',
+     'hidden','captcha','hasValue'].forEach(function(k){
+      if (k in c) item[k] = c[k];
+    });
+    if (c.options) item.options = c.options;
+    if (c.selectedValue) item.selectedValue = c.selectedValue;
+    if (typeof c.score === 'number') {
+      item.score = c.score;
+      item.matchedName = c.matchedName;
+      item.matchSource = c.matchSource;
+      if (c.synonym) item.synonym = true;
+    }
+    return item;
+  }
+  function semScore(c, query, role, context, exact){
+    if (role) {
+      var wanted = semNorm(role).replace(/ /g, '');
+      var aliases = SEM_ROLE_ALIASES[wanted] || [wanted];
+      if (aliases.indexOf(c.role) < 0) return null;
+    }
+    var variants = semVariants(query);
+    var best = null;
+    var entries = c.names.slice();
+    if (c.context) entries.push({value:c.context, source:'context'});
+    entries.forEach(function(entry){
+      var value = semNorm(entry.value);
+      if (!value) return;
+      var weight = SEM_SOURCE_WEIGHTS[entry.source] || 70;
+      variants.forEach(function(variant){
+        if (!variant.value) return;
+        var score = null;
+        if (value === variant.value) score = weight;
+        else if (!exact && value.indexOf(variant.value) === 0) score = weight - 12;
+        else if (!exact && value.indexOf(variant.value) >= 0) score = weight - 18;
+        else if (!exact && variant.value.indexOf(value) >= 0 && value.length >= 3) score = weight - 24;
+        if (score === null) return;
+        if (variant.synonym) score -= 4;
+        if (!best || score > best.score) {
+          best = {score:score, matchedName:entry.value,
+                  matchSource:entry.source, synonym:variant.synonym};
+        }
+      });
+    });
+    if (!best) return null;
+    if (context) {
+      var haystack = semNorm((c.context || '') + ' ' + c.name);
+      var needle = semNorm(context);
+      if (!needle || haystack.indexOf(needle) < 0) return null;
+      best.score += 15;
+      best.contextMatched = true;
+    }
+    return best;
+  }
+  function semRank(candidates, query, role, context, exact){
+    var ranked = [];
+    candidates.forEach(function(c){
+      var match = semScore(c, query, role, context, exact);
+      if (match) {
+        var copy = {};
+        for (var k in c) copy[k] = c[k];
+        copy.score = match.score;
+        copy.matchedName = match.matchedName;
+        copy.matchSource = match.matchSource;
+        copy.synonym = match.synonym;
+        ranked.push(copy);
+      }
+    });
+    ranked.sort(function(a, b){
+      return b.score - a.score || a.index - b.index;
+    });
+    return ranked;
+  }
+  function semDialogCount(){
+    var nodes = document.querySelectorAll(
+      '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog[open]');
+    var count = 0;
+    for (var i = 0; i < nodes.length; i++) if (visible(nodes[i])) count++;
+    return count;
+  }
+  function semSetValue(input, text){
+    var tag = input.tagName;
+    if (input.isContentEditable) {
+      try {
+        document.execCommand('selectAll', false, null);
+        if (!document.execCommand('insertText', false, text)) input.textContent = text;
+      } catch(e){ input.textContent = text; }
+      return;
+    }
+    var proto = tag === 'TEXTAREA'
+      ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+    var setter = Object.getOwnPropertyDescriptor(proto, 'value');
+    if (setter && setter.set) setter.set.call(input, text); else input.value = text;
+  }
+  function semFireInput(input, text){
+    try {
+      input.dispatchEvent(new InputEvent('input',
+        {bubbles:true, inputType:'insertText', data:text}));
+    } catch(e){ input.dispatchEvent(new Event('input', {bubbles:true})); }
+    input.dispatchEvent(new Event('change', {bubbles:true}));
+  }
   try {
+    if (A.cmd === 'semantic_probe') {
+      return ok({url: location.href, title: document.title || '',
+                 dialogs: semDialogCount()});
+    }
+    if (A.cmd === 'semantic_snapshot') {
+      var snapLimit = Math.max(1, Math.min(200,
+        typeof A.limit === 'number' ? A.limit : 120));
+      var all = semCollect();
+      var pool = all;
+      if (A.name) {
+        pool = semRank(all, A.name, A.role, A.context, !!A.exact);
+      } else if (A.role) {
+        var wantedRole = semNorm(A.role).replace(/ /g, '');
+        var roleAliases = SEM_ROLE_ALIASES[wantedRole] || [wantedRole];
+        pool = all.filter(function(c){ return roleAliases.indexOf(c.role) >= 0; });
+      }
+      var elements = pool.slice(0, snapLimit).map(semPublic);
+      return ok({url: location.href, title: document.title || '',
+                 elements: elements, total: pool.length,
+                 returned: elements.length, truncated: pool.length > elements.length});
+    }
+    if (A.cmd === 'semantic_find') {
+      if (!A.name) return err('bad_args: semantic_find butuh name');
+      var findLimit = Math.max(1, Math.min(20,
+        typeof A.limit === 'number' ? A.limit : 10));
+      var ranked = semRank(semCollect(), A.name, A.role, A.context, !!A.exact);
+      var top = ranked.slice(0, findLimit);
+      var ambiguous = ranked.length > 1 && ranked[0].score >= 60 &&
+        ranked[0].score - ranked[1].score <= 5;
+      return ok({url: location.href, title: document.title || '',
+                 query: {role: A.role || null, name: A.name,
+                         context: A.context || null},
+                 candidates: top.map(semPublic), total: ranked.length,
+                 ambiguous: ambiguous});
+    }
+    if (A.cmd === 'semantic_act') {
+      var action = clean(A.action || 'click').toLowerCase();
+      if (['click','fill','type','select','check','uncheck'].indexOf(action) < 0) {
+        return err('bad_args: action harus click/fill/select/check/uncheck');
+      }
+      var chosen = null, via = '';
+      if (A.ref) {
+        var reg = semRegistry();
+        var entry = reg.refs[A.ref];
+        if (!entry) {
+          return err('not_found: ref ' + A.ref +
+            ' tidak dikenal (halaman mungkin sudah berganti); ambil semantic_snapshot lagi');
+        }
+        var refEl = entry.el;
+        if (!refEl || !document.contains(refEl)) {
+          // Elemen lama lepas dari DOM: coba selector tersimpan, tapi hanya
+          // bila unik dan peran+namanya masih cocok.
+          var recovered = null;
+          try {
+            var matches = entry.selector
+              ? document.querySelectorAll(entry.selector) : [];
+            if (matches.length === 1) recovered = matches[0];
+          } catch(e){}
+          if (recovered) {
+            var rec = semCandidate(recovered, 0);
+            if (rec && rec.role === entry.role &&
+                semNorm(rec.name) === semNorm(entry.name)) {
+              chosen = rec; via = 'ref-recovered';
+            }
+          }
+          if (!chosen) {
+            return err('not_found: ref ' + A.ref +
+              ' sudah basi (elemen hilang/berubah); ambil semantic_snapshot lagi');
+          }
+        } else {
+          chosen = semCandidate(refEl, 0);
+          if (!chosen) return err('not_found: ref ' + A.ref + ' tidak lagi interaktif/terlihat');
+          via = 'ref';
+        }
+      } else if (A.selector) {
+        var selEl = document.querySelector(A.selector);
+        if (!selEl) return err('not_found: selector tidak ditemukan');
+        chosen = semCandidate(selEl, 0) ||
+          {el:selEl, role:semRole(selEl) || 'button',
+           name:elText(selEl).slice(0, 120), nameSource:'visible',
+           names:[], context:'', enabled:!selEl.disabled, ref:null};
+        via = 'selector';
+      } else if (typeof A.x === 'number' && typeof A.y === 'number') {
+        var pointEl = document.elementFromPoint(A.x, A.y);
+        if (!pointEl) return err('not_found: tidak ada elemen di koordinat itu');
+        var interactive = (pointEl.closest && pointEl.closest(
+          'a[href], button, input, select, textarea, summary, [role="button"], ' +
+          '[role="link"], [role="tab"], [role="menuitem"], [role="checkbox"], ' +
+          '[role="radio"], [role="switch"]')) || pointEl;
+        chosen = semCandidate(interactive, 0) ||
+          {el:interactive, role:semRole(interactive) || 'button',
+           name:elText(interactive).slice(0, 120), nameSource:'visible',
+           names:[], context:'', enabled:!interactive.disabled, ref:null};
+        via = 'coordinates';
+      } else if (A.name) {
+        var candidates = semRank(semCollect(), A.name, A.role, A.context, !!A.exact);
+        if (!candidates.length) {
+          return err('not_found: tidak ada elemen ' +
+            (A.role ? A.role + ' ' : '') + '"' + A.name + '"' +
+            (A.context ? ' dalam konteks "' + A.context + '"' : '') +
+            '; coba semantic_snapshot');
+        }
+        if (candidates.length > 1 && candidates[0].score >= 60 &&
+            candidates[0].score - candidates[1].score <= 5) {
+          var rivals = candidates.filter(function(c){
+            return candidates[0].score - c.score <= 5;
+          }).slice(0, 10).map(semPublic);
+          return err('ambiguous: ' + rivals.length + ' kandidat sama kuat untuk "' +
+            A.name + '"; tidak ada yang diklik. Persempit dengan context/role ' +
+            'atau pakai ref. Kandidat: ' + JSON.stringify(rivals));
+        }
+        chosen = candidates[0];
+        via = 'semantic';
+      } else {
+        return err('bad_args: semantic_act butuh name (+role), ref, selector, atau x/y');
+      }
+      var el = chosen.el;
+      if (!chosen.enabled || el.disabled) {
+        return err('error: elemen "' + chosen.name + '" nonaktif (disabled)');
+      }
+      var beforeUrl = location.href, beforeTitle = document.title || '';
+      var beforeDialogs = semDialogCount();
+      var value = String(A.value == null ? '' : A.value);
+      // Guard pembayaran/Shopee yang sama dengan click/type lama.
+      if (action === 'click' || action === 'check' || action === 'uncheck') {
+        var clickable = (el.closest && el.closest(
+          'a[href], button, [role="button"], [role="link"], input, label, summary')) || el;
+        var blockedClick = guardClickable(clickable) || guardClickable(el);
+        if (blockedClick) return err(blockedClick);
+      }
+      if (action === 'fill' || action === 'type' || action === 'select') {
+        var card = cardReason(el);
+        if (!A.approved && card) {
+          return err('approval_required: mengisi ' + card + ' (pembayaran)');
+        }
+        if (!A.approved && A.submit) {
+          var payForm = el.form || (el.closest ? el.closest('form') : null);
+          if (payForm && PAY_RE.test(clean(payForm.innerText || ''))) {
+            return err('approval_required: submit form checkout/pembayaran');
+          }
+        }
+      }
+      try { el.scrollIntoView({block:'center', inline:'center'}); } catch(e){}
+      poke(el);
+      var detail = {};
+      if (action === 'click') {
+        el.click();
+      } else if (action === 'check' || action === 'uncheck') {
+        var wantChecked = action === 'check';
+        var isChecked = typeof el.checked === 'boolean'
+          ? el.checked : attr(el, 'aria-checked') === 'true';
+        if (isChecked !== wantChecked) el.click();
+        detail.checked = typeof el.checked === 'boolean'
+          ? el.checked : attr(el, 'aria-checked') === 'true';
+      } else if (action === 'select') {
+        if (el.tagName !== 'SELECT') {
+          return err('bad_args: select hanya untuk dropdown <select>; elemen ini ' +
+            chosen.role);
+        }
+        var optionMatches = [];
+        for (var oi = 0; oi < el.options.length; oi++) {
+          var opt = el.options[oi];
+          var optText = clean(opt.text), optValue = String(opt.value);
+          var score = -1;
+          if (optValue === value || semNorm(optText) === semNorm(value)) score = 100;
+          else if (semNorm(optText).indexOf(semNorm(value)) >= 0 && value) score = 80;
+          if (score >= 0) optionMatches.push({index:oi, text:optText, score:score});
+        }
+        if (!optionMatches.length) {
+          return err('not_found: opsi "' + value + '" tidak ada; opsi: ' +
+            JSON.stringify(Array.prototype.map.call(el.options,
+              function(o){ return clean(o.text).slice(0, 80); }).slice(0, 30)));
+        }
+        optionMatches.sort(function(a, b){ return b.score - a.score; });
+        if (optionMatches.length > 1 &&
+            optionMatches[0].score === optionMatches[1].score) {
+          return err('ambiguous: beberapa opsi cocok dengan "' + value + '": ' +
+            JSON.stringify(optionMatches.map(function(o){ return o.text; })));
+        }
+        try { el.focus(); } catch(e){}
+        el.selectedIndex = optionMatches[0].index;
+        semFireInput(el, value);
+        detail.selectedValue = optionMatches[0].text;
+      } else { // fill / type
+        var tag = el.tagName;
+        var editable = tag === 'INPUT' || tag === 'TEXTAREA' ||
+          tag === 'SELECT' || el.isContentEditable;
+        if (!editable) {
+          return err('bad_args: elemen "' + chosen.name + '" (' + chosen.role +
+            ') bukan kolom isian');
+        }
+        if (el.readOnly) return err('error: kolom read-only');
+        if (tag === 'SELECT') {
+          return err('bad_args: dropdown pakai action "select", bukan "fill"');
+        }
+        var inputType = String(el.type || '').toLowerCase();
+        if (inputType === 'checkbox' || inputType === 'radio' ||
+            inputType === 'file' || inputType === 'button' ||
+            inputType === 'submit') {
+          return err('bad_args: input ' + inputType + ' tidak bisa di-fill; ' +
+            'pakai click/check atau jembatan file untuk upload');
+        }
+        try { el.focus(); } catch(e){}
+        semSetValue(el, value);
+        semFireInput(el, value);
+        detail.length = value.length;
+        if (A.submit) {
+          var form = el.form || (el.closest ? el.closest('form') : null);
+          ['keydown','keypress','keyup'].forEach(function(kind){
+            el.dispatchEvent(new KeyboardEvent(kind,
+              {bubbles:true, cancelable:true, key:'Enter', code:'Enter',
+               keyCode:13, which:13}));
+          });
+          detail.submitted = true;
+          if (form && tag === 'INPUT') {
+            if (form.requestSubmit) form.requestSubmit(); else form.submit();
+          }
+        }
+      }
+      var result = {
+        acted: true, action: action, via: via,
+        matched: semPublic(chosen),
+        before: {url: beforeUrl, title: beforeTitle, dialogs: beforeDialogs},
+        immediate: {url: location.href, title: document.title || '',
+                    dialogs: semDialogCount()}
+      };
+      for (var dk in detail) result[dk] = detail[dk];
+      return ok(result);
+    }
     if (A.cmd === 'read_text') {
       var el = A.selector ? document.querySelector(A.selector) : document.body;
       if (!el) return err('not_found: selector tidak ditemukan');

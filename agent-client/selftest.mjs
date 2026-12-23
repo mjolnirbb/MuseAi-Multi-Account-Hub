@@ -30,7 +30,12 @@ import {
   loadOrCreateKeys,
   planUploadChunks,
   relayWsUrl,
+  normalizeSemanticName,
+  rankSemanticCandidates,
   sanitizeUploadName,
+  scoreSemanticCandidate,
+  semanticAmbiguity,
+  semanticNameVariants,
   signString,
   verifyString,
 } from "./musehub-agent.mjs";
@@ -340,6 +345,63 @@ try {
   assert.equal(guessMime("foto.jpg"), "image/jpeg");
   assert.equal(guessMime("aneh.xyz"), "application/octet-stream");
   ok("jembatan file: chunking, batas 50 MB, nama aman, mime, perintah terdaftar");
+
+  // Aksi semantik: normalisasi, sinonim ID/EN, lapisan sumber nama,
+  // konteks pembeda, dan ambiguitas (tidak asal klik).
+  for (const c of ["semantic_snapshot", "semantic_find", "semantic_act"]) {
+    assert.ok(COMMANDS.includes(c), `COMMANDS harus memuat ${c}`);
+  }
+  assert.equal(normalizeSemanticName("  Simpan   Perubahan! "), "simpan perubahan");
+  assert.equal(normalizeSemanticName("Kata-Sandi"), "kata sandi");
+  assert.ok(semanticNameVariants("simpan").has("save"));
+  assert.ok(semanticNameVariants("save").has("simpan"));
+  assert.ok(semanticNameVariants("simpan draft").has("save draft"));
+  assert.ok(semanticNameVariants("bayar sekarang").has("pay now"));
+  const page = [
+    { ref: "e1", role: "button", name: "Save", nameSource: "visible", context: "Draft artikel" },
+    { ref: "e2", role: "button", name: "Hapus", nameSource: "visible", context: "Produk A Rp10.000" },
+    { ref: "e3", role: "button", name: "Hapus", nameSource: "visible", context: "Produk B Rp20.000" },
+    { ref: "e4", role: "textbox", name: "Email", nameSource: "label", context: "" },
+    { ref: "e5", role: "textbox", name: "Cari produk", nameSource: "placeholder", context: "" },
+    { ref: "e6", role: "button", name: "", nameSource: "visible",
+      names: [{ value: "pengaturan", source: "title" }], context: "" },
+    { ref: "e7", role: "combobox", name: "Kota", nameSource: "label", context: "" },
+    { ref: "e8", role: "button", name: "Bayar sekarang", nameSource: "visible", context: "" },
+  ];
+  // Sinonim lintas bahasa + peran.
+  let ranked = rankSemanticCandidates(page, "simpan", { role: "button" });
+  assert.equal(ranked[0].ref, "e1");
+  assert.equal(ranked[0].synonym, true);
+  // Peran salah tidak cocok.
+  assert.equal(rankSemanticCandidates(page, "email", { role: "button" }).length, 0);
+  assert.equal(rankSemanticCandidates(page, "email", { role: "textbox" })[0].ref, "e4");
+  // Placeholder dan title adalah lapisan bawah tapi tetap ditemukan.
+  assert.equal(rankSemanticCandidates(page, "cari", { role: "input" })[0].ref, "e5");
+  const settings = rankSemanticCandidates(page, "settings", { role: "button" });
+  assert.equal(settings[0].ref, "e6");
+  assert.equal(settings[0].source, "title");
+  // Nama terlihat mengalahkan title untuk query yang sama.
+  const layered = rankSemanticCandidates([
+    { ref: "a", role: "button", name: "Tutup", nameSource: "visible" },
+    { ref: "b", role: "button", name: "", names: [{ value: "Tutup", source: "title" }] },
+  ], "tutup", { role: "button" });
+  assert.equal(layered[0].ref, "a");
+  assert.ok(layered[0].score > layered[1].score);
+  // Ambigu: dua tombol Hapus sama kuat -> terdeteksi, bukan asal pilih.
+  ranked = rankSemanticCandidates(page, "hapus", { role: "button" });
+  assert.equal(ranked.length, 2);
+  assert.equal(semanticAmbiguity(ranked).length, 2);
+  // Konteks membedakan baris yang sama namanya.
+  ranked = rankSemanticCandidates(page, "hapus", { role: "button", context: "Produk B" });
+  assert.equal(ranked.length, 1);
+  assert.equal(ranked[0].ref, "e3");
+  assert.equal(semanticAmbiguity(ranked), null);
+  // Alias peran dropdown -> combobox; exact menolak substring.
+  assert.equal(rankSemanticCandidates(page, "kota", { role: "dropdown" })[0].ref, "e7");
+  assert.equal(scoreSemanticCandidate(page[7], "bayar", { exact: true }), null);
+  assert.ok(scoreSemanticCandidate(page[7], "bayar sekarang", { exact: true }));
+  assert.equal(rankSemanticCandidates(page, "tidak ada tombol ini").length, 0);
+  ok("semantik: sinonim ID/EN, lapisan nama, konteks, ambiguitas, alias peran");
 
   console.log(`\nSELFTEST LULUS (${passed} grup pemeriksaan)`);
 } finally {
