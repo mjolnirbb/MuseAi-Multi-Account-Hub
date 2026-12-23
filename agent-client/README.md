@@ -125,6 +125,12 @@ ditemukan juga gagal jelas (`not_found`). Hasil aksi memuat elemen yang
 kena, skor/sumber cocoknya, dan `verification` (URL/judul sebelum-sesudah,
 dialog terlihat) — perubahan teramati, bukan klaim tujuan pasti tercapai.
 
+Saat user menonton browser kerja, app menggambar **kursor agent**
+berlabel nama agent yang meluncur ke target dan menyorotnya sebelum aksi
+jalan (juga untuk `click`/`type` lama) — animasi lokal di HP, agent tidak
+mengirim perintah tambahan dan tidak ada biaya token; hasil aksi memuat
+`cursorShown`. Kursor bisa dimatikan user di pengaturan Kendali Browser.
+
 Semua kebijakan tetap berlaku di jalur semantik: klik semantik
 "Bayar sekarang"/"Checkout" dan mengisi field kartu memicu dialog
 persetujuan pembayaran di HP yang sama, aturan Shopee dan pause sama,

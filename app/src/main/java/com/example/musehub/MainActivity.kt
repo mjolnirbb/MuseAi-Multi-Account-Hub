@@ -250,6 +250,12 @@ class MainActivity : Activity() {
                 .apply { bottomMargin = dp(18); marginStart = dp(14) }
         )
 
+        agentCursor = AgentCursorView(this)
+        container.addView(
+            agentCursor,
+            FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT)
+        )
+
         root.addView(header, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         root.addView(progress, LinearLayout.LayoutParams(MATCH_PARENT, dp(2)))
         root.addView(container, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
@@ -312,6 +318,10 @@ class MainActivity : Activity() {
             showPaymentApprovalDialog(name, accountId, label, url, respond)
         }
         RemoteControl.onActivityChanged = { updateAgentPill() }
+        RemoteControl.onAgentCursor = { name, accountId, rect, viewport ->
+            showAgentCursor(name, accountId, rect, viewport)
+        }
+        RemoteControl.onAgentCursorHide = { hideAgentCursor() }
         RemoteControl.currentAccountProvider = { currentId }
         updateRemoteUi(RemoteControl.isConnected(), RemoteControl.activeAgent())
 
@@ -863,6 +873,190 @@ class MainActivity : Activity() {
         toast(if (checked) "Kendali on" else "Kendali mati", false)
     }
 
+    /**
+     * Overlay kursor agent: meluncur ke elemen target dan menyorotnya
+     * sebelum aksi dieksekusi. Murni animasi lokal, tidak menyentuh
+     * halaman dan tidak menghalangi sentuhan user (pause tetap bisa).
+     */
+    private inner class AgentCursorView(context: Context) : View(context) {
+        private val highlightPaint = android.graphics.Paint().apply {
+            style = android.graphics.Paint.Style.FILL
+            color = Color.parseColor("#335B5BD6")
+            isAntiAlias = true
+        }
+        private val strokePaint = android.graphics.Paint().apply {
+            style = android.graphics.Paint.Style.STROKE
+            strokeWidth = dp(2).toFloat()
+            color = accent
+            isAntiAlias = true
+        }
+        private val cursorPaint = android.graphics.Paint().apply {
+            style = android.graphics.Paint.Style.FILL
+            color = accent
+            isAntiAlias = true
+        }
+        private val cursorStroke = android.graphics.Paint().apply {
+            style = android.graphics.Paint.Style.STROKE
+            strokeWidth = dp(2).toFloat()
+            color = Color.WHITE
+            isAntiAlias = true
+        }
+        private val labelPaint = android.graphics.Paint().apply {
+            style = android.graphics.Paint.Style.FILL
+            color = Color.parseColor("#1F2430")
+            isAntiAlias = true
+        }
+        private val labelTextPaint = android.graphics.Paint().apply {
+            color = Color.WHITE
+            textSize = dp(12).toFloat()
+            typeface = Typeface.DEFAULT_BOLD
+            isAntiAlias = true
+        }
+        private var targetRect: android.graphics.RectF? = null
+        private var cursorX = 0f
+        private var cursorY = 0f
+        private var hasCursor = false
+        private var label = ""
+        private var animator: android.animation.ValueAnimator? = null
+        private val hideRunnable = Runnable { hide() }
+
+        init {
+            visibility = GONE
+            isClickable = false
+            isFocusable = false
+            elevation = dp(8).toFloat()
+        }
+
+        override fun onTouchEvent(event: android.view.MotionEvent?): Boolean = false
+
+        fun show(agentName: String, rect: android.graphics.RectF) {
+            removeCallbacks(hideRunnable)
+            label = agentName
+            targetRect = rect
+            val destX = rect.centerX()
+            val destY = rect.centerY()
+            if (!hasCursor) {
+                // Mulai dari tepi bawah-tengah layar agar luncurannya terlihat.
+                cursorX = width / 2f
+                cursorY = height.toFloat()
+                hasCursor = true
+            }
+            visibility = VISIBLE
+            bringToFront()
+            animator?.cancel()
+            val startX = cursorX
+            val startY = cursorY
+            animator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 350L
+                interpolator = android.view.animation.DecelerateInterpolator()
+                addUpdateListener { anim ->
+                    val f = anim.animatedValue as Float
+                    cursorX = startX + (destX - startX) * f
+                    cursorY = startY + (destY - startY) * f
+                    invalidate()
+                }
+                start()
+            }
+            invalidate()
+            // Hilang sendiri setelah aksi; idle/release juga menyembunyikan.
+            postDelayed(hideRunnable, 1_600L)
+        }
+
+        fun hide() {
+            removeCallbacks(hideRunnable)
+            animator?.cancel()
+            visibility = GONE
+            targetRect = null
+            hasCursor = false
+        }
+
+        override fun onDraw(canvas: android.graphics.Canvas) {
+            super.onDraw(canvas)
+            val rect = targetRect ?: return
+            val radius = dp(8).toFloat()
+            canvas.drawRoundRect(rect, radius, radius, highlightPaint)
+            canvas.drawRoundRect(rect, radius, radius, strokePaint)
+            // Panah kursor klasik menunjuk ke tengah target.
+            val s = dp(11).toFloat()
+            val path = android.graphics.Path().apply {
+                moveTo(cursorX, cursorY)
+                lineTo(cursorX, cursorY + s * 2.1f)
+                lineTo(cursorX + s * 0.62f, cursorY + s * 1.55f)
+                lineTo(cursorX + s * 1.05f, cursorY + s * 2.35f)
+                lineTo(cursorX + s * 1.45f, cursorY + s * 2.15f)
+                lineTo(cursorX + s * 1.02f, cursorY + s * 1.38f)
+                lineTo(cursorX + s * 1.75f, cursorY + s * 1.38f)
+                close()
+            }
+            canvas.drawPath(path, cursorPaint)
+            canvas.drawPath(path, cursorStroke)
+            if (label.isNotBlank()) {
+                val textWidth = labelTextPaint.measureText(label)
+                val padX = dp(8).toFloat()
+                val padY = dp(4).toFloat()
+                val labelHeight = labelTextPaint.textSize + padY * 2
+                var left = cursorX + dp(16)
+                var top = cursorY + dp(18)
+                if (left + textWidth + padX * 2 > width) {
+                    left = (width - textWidth - padX * 2).coerceAtLeast(0f)
+                }
+                if (top + labelHeight > height) {
+                    top = (cursorY - labelHeight - dp(6)).coerceAtLeast(0f)
+                }
+                val labelRect = android.graphics.RectF(
+                    left, top, left + textWidth + padX * 2, top + labelHeight
+                )
+                canvas.drawRoundRect(labelRect, dp(10).toFloat(), dp(10).toFloat(), labelPaint)
+                canvas.drawText(
+                    label, left + padX,
+                    top + padY + labelTextPaint.textSize * 0.85f, labelTextPaint
+                )
+            }
+        }
+    }
+
+    private lateinit var agentCursor: AgentCursorView
+
+    /**
+     * Dipanggil RemoteControl sebelum aksi: gambar kursor hanya bila user
+     * sedang melihat browser kerja slot itu dan pengaturan kursor menyala.
+     * Mengembalikan true bila animasi ditampilkan (aksi diberi jeda).
+     */
+    private fun showAgentCursor(
+        agentName: String, accountId: Int,
+        rect: org.json.JSONObject, viewport: org.json.JSONObject
+    ): Boolean {
+        if (!prefs.getBoolean("agent_cursor", true)) return false
+        if (viewingWorkId != accountId) return false
+        if (!::agentCursor.isInitialized || !::container.isInitialized) return false
+        val viewW = container.width
+        val viewH = container.height
+        val cssW = viewport.optDouble("w", 0.0)
+        val cssH = viewport.optDouble("h", 0.0)
+        if (viewW <= 0 || viewH <= 0 || cssW <= 0 || cssH <= 0) return false
+        val scaleX = viewW / cssW
+        val scaleY = viewH / cssH
+        val target = android.graphics.RectF(
+            (rect.optDouble("x") * scaleX).toFloat(),
+            (rect.optDouble("y") * scaleY).toFloat(),
+            ((rect.optDouble("x") + rect.optDouble("w")) * scaleX).toFloat(),
+            ((rect.optDouble("y") + rect.optDouble("h")) * scaleY).toFloat()
+        )
+        runOnUiThread {
+            agentCursor.show(agentName, target)
+            container.bringChildToFront(agentCursor)
+            if (::agentPill.isInitialized && agentPill.visibility == View.VISIBLE) {
+                container.bringChildToFront(agentPill)
+            }
+        }
+        return true
+    }
+
+    private fun hideAgentCursor() {
+        if (!::agentCursor.isInitialized) return
+        runOnUiThread { agentCursor.hide() }
+    }
+
     private fun updateRemoteUi(connected: Boolean, agentName: String?) {
         if (!::remoteDot.isInitialized) return
         val color = when {
@@ -879,6 +1073,7 @@ class MainActivity : Activity() {
         if (!::agentPill.isInitialized) return
         val info = RemoteControl.activitySnapshot()
         if (info == null) {
+            hideAgentCursor()
             agentPill.visibility = View.GONE
             pillHandler.removeCallbacks(pillTicker)
             return
@@ -949,6 +1144,7 @@ class MainActivity : Activity() {
 
     /** Sembunyikan browser kerja, kembali ke chat. Halaman agent tetap hidup. */
     private fun hideWorkBrowser() {
+        hideAgentCursor()
         val id = viewingWorkId
         if (id == -1) return
         viewingWorkId = -1
@@ -1088,6 +1284,19 @@ class MainActivity : Activity() {
         codeRow.addView(codeText, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         codeRow.addView(copyBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
         content.addView(codeRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        content.addView(sectionTitle("Kursor agent"))
+        val cursorSwitch = Switch(this).apply {
+            text = "Tampilkan kursor agent di browser kerja"
+            textSize = 13f
+            setTextColor(textMain)
+            isChecked = prefs.getBoolean("agent_cursor", true)
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean("agent_cursor", checked).apply()
+                if (!checked) hideAgentCursor()
+            }
+        }
+        content.addView(cursorSwitch, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         content.addView(sectionTitle("Agent yang diizinkan"))
         val agents = RemoteControl.approvedAgents()

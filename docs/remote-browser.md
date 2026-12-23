@@ -48,7 +48,12 @@ Prinsip yang disetujui user:
   klik/isi/pilih dropdown/centang; ambigu atau tidak ditemukan gagal
   jelas berisi daftar kandidat, tidak asal klik; **auto-wait** menunggu
   elemen siap+halaman stabil dengan `waitMs` yang dapat diatur, timeout
-  melaporkan keadaan terakhir elemen), scroll,
+  melaporkan keadaan terakhir elemen; **kursor agent terlihat** meluncur
+  ke target dan menyorotnya sebelum aksi semantik/klik/isi dieksekusi
+  saat user menonton browser kerja — animasi lokal di HP, tanpa perintah
+  tambahan/biaya token, jeda singkat, pause di tengah animasi membatalkan
+  aksi, kursor hilang setelah aksi/release/idle dan bisa dimatikan di
+  pengaturan Kendali Browser), scroll,
   back/forward/reload, menangani popup, memilih slot kerja
   background-nya sendiri (`switch_account`), melepas sesi (`release`),
   dan **jembatan file dua arah**: mengunduh file dari halaman ke folder
@@ -613,6 +618,10 @@ setelah user update app:
       menunggu elemen yang muncul terlambat dan `timeout_wait`
       melaporkan keadaan terakhir; klik semantik checkout dan isi field
       kartu memicu dialog approval pembayaran.
+- [ ] Kursor agent: saat menonton browser kerja, kursor berlabel nama
+      agent meluncur ke target dan menyorotnya sebelum klik/isi; pause
+      saat kursor bergerak membatalkan aksi; kursor hilang setelah
+      release dan bisa dimatikan di pengaturan Kendali Browser.
 - [ ] Jembatan file: `download` menyimpan file ke Downloads HP dan
       `download_status` mencapai `successful`; unduhan hasil klik di
       halaman muncul di `downloads`; `upload --file` mode chooser mengisi

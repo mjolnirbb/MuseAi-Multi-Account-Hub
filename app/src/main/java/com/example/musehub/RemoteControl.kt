@@ -192,6 +192,15 @@ object RemoteControl {
     @Volatile private var pendingPaymentApproval: PaymentApproval? = null
     /** Dipanggil tiap aktivitas/pause agent berubah; UI memperbarui pill. */
     var onActivityChanged: (() -> Unit)? = null
+    /**
+     * Kursor agent terlihat: UI menggambar kursor meluncur ke target dan
+     * menyorotnya sebelum aksi jalan. Mengembalikan true bila animasi
+     * benar-benar ditampilkan (browser kerja sedang dilihat user dan
+     * pengaturan kursor menyala); false = aksi jalan tanpa jeda animasi.
+     * Argumen: nama agent, slot, rect target (CSS px), viewport (CSS px).
+     */
+    var onAgentCursor: ((String, Int, JSONObject, JSONObject) -> Boolean)? = null
+    var onAgentCursorHide: (() -> Unit)? = null
     var currentAccountProvider: (() -> Int)? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -502,6 +511,8 @@ object RemoteControl {
         workAccounts.remove(agentId)
         pausedAgents.remove(agentId)
         lastActivityMs.remove(agentId)
+        // Kursor hilang bersama pill saat sesi dilepas.
+        try { onAgentCursorHide?.invoke() } catch (e: Exception) { }
         notifyActivity()
     }
 
@@ -1360,11 +1371,13 @@ object RemoteControl {
                         if (args.has("text")) payload.put("text", args.optString("text"))
                         if (args.has("x")) payload.put("x", args.optDouble("x"))
                         if (args.has("y")) payload.put("y", args.optDouble("y"))
-                        val waitedMs = awaitReady(agent, t, "click", args, deadline, 5_000L)
+                        val wait = awaitReady(agent, t, "click", args, deadline, 5_000L)
+                        val cursorShown = showCursorBeforeAction(agent, t, wait, deadline)
                         val data = evalWithPaymentApproval(agent, t, payload, deadline)
                         sleepUntil(deadline, 600)
                         checkShopeeAfter(agent, t, deadline)
-                        data.put("waitedMs", waitedMs)
+                        data.put("waitedMs", wait.waitedMs)
+                        data.put("cursorShown", cursorShown)
                         data.put("url", pageInfo(agent, t, deadline).optString("url"))
                     }
                     "type" -> {
@@ -1375,11 +1388,13 @@ object RemoteControl {
                             .put("selector", selector)
                             .put("text", args.optString("text"))
                             .put("submit", args.optBoolean("submit", false))
-                        val waitedMs = awaitReady(agent, t, "type", args, deadline, 5_000L)
+                        val wait = awaitReady(agent, t, "type", args, deadline, 5_000L)
+                        val cursorShown = showCursorBeforeAction(agent, t, wait, deadline)
                         val data = evalWithPaymentApproval(agent, t, payload, deadline)
                         sleepUntil(deadline, 600)
                         checkShopeeAfter(agent, t, deadline)
-                        data.put("waitedMs", waitedMs)
+                        data.put("waitedMs", wait.waitedMs)
+                        data.put("cursorShown", cursorShown)
                         data.put("url", pageInfo(agent, t, deadline).optString("url"))
                     }
                     "semantic_snapshot", "semantic_find" -> {
@@ -1408,7 +1423,8 @@ object RemoteControl {
                         if (args.has("exact")) payload.put("exact", args.optBoolean("exact"))
                         if (args.has("submit")) payload.put("submit", args.optBoolean("submit"))
                         if (args.has("n")) payload.put("n", args.optInt("n"))
-                        val waitedMs = awaitReady(agent, t, "semantic", args, deadline, 10_000L)
+                        val wait = awaitReady(agent, t, "semantic", args, deadline, 10_000L)
+                        val cursorShown = showCursorBeforeAction(agent, t, wait, deadline)
                         val before = pageInfo(agent, t, deadline)
                         // Jalur approval pembayaran yang sama persis dengan
                         // click/type: JS mengembalikan approval_required
@@ -1426,7 +1442,8 @@ object RemoteControl {
                             )
                         } catch (e: Exception) { JSONObject() }
                         data.put("accountId", t.accountId).put("target", t.target)
-                        data.put("waitedMs", waitedMs)
+                        data.put("waitedMs", wait.waitedMs)
+                        data.put("cursorShown", cursorShown)
                         data.put("url", after.optString("url"))
                         data.put(
                             "verification", JSONObject()
@@ -1690,10 +1707,14 @@ object RemoteControl {
      * dengan keadaan terakhir elemen; ref basi langsung gagal.
      * Mengembalikan lama menunggu (ms).
      */
+    private class WaitResult(
+        val waitedMs: Long, val matched: JSONObject?, val viewport: JSONObject?
+    )
+
     private fun awaitReady(
         agent: AgentRecord, t: Target, mode: String, args: JSONObject,
         deadline: Long, defaultWaitMs: Long
-    ): Long {
+    ): WaitResult {
         val requested = when {
             args.has("waitMs") -> args.optLong("waitMs", defaultWaitMs)
             args.has("waitTimeoutMs") -> args.optLong("waitTimeoutMs", defaultWaitMs)
@@ -1725,7 +1746,10 @@ object RemoteControl {
             if (probe.optBoolean("ready", false)) {
                 val signature = probe.optString("signature")
                 if (waitMs == 0L || signature == lastSignature) {
-                    return System.currentTimeMillis() - started
+                    return WaitResult(
+                        System.currentTimeMillis() - started,
+                        lastMatched, probe.optJSONObject("viewport")
+                    )
                 }
                 lastSignature = signature
             } else {
@@ -1747,6 +1771,42 @@ object RemoteControl {
             }
             sleepUntil(deadline, minOf(250L, waitDeadline - now))
         }
+    }
+
+    /**
+     * Tampilkan kursor agent ke target (animasi lokal di HP, tanpa perintah
+     * tambahan dari agent), beri jeda singkat agar terlihat, lalu periksa
+     * pause SEKALI LAGI: bila user mengambil alih saat kursor bergerak,
+     * aksi tidak boleh terlanjur dieksekusi.
+     */
+    private fun showCursorBeforeAction(
+        agent: AgentRecord, t: Target, wait: WaitResult, deadline: Long
+    ): Boolean {
+        if (pausedAgents.containsKey(agent.agentId)) {
+            fail(
+                "paused_by_user: user sedang mengambil alih browser slot " +
+                    "${pausedAgents[agent.agentId]}; aksi dibatalkan sebelum jalan"
+            )
+        }
+        val matched = wait.matched ?: return false
+        val rect = matched.optJSONObject("rect") ?: return false
+        val viewport = wait.viewport ?: return false
+        if (t.target != "main") return false // popup: overlay tidak sejajar
+        val shown = try {
+            onAgentCursor?.invoke(agent.name, t.accountId, rect, viewport) ?: false
+        } catch (e: Exception) { false }
+        if (!shown) return false
+        // Jeda animasi singkat (kursor meluncur ~350ms + sorotan).
+        sleepUntil(deadline, 500L)
+        if (pausedAgents.containsKey(agent.agentId)) {
+            try { onAgentCursorHide?.invoke() } catch (e: Exception) { }
+            fail(
+                "paused_by_user: user mengambil alih browser slot " +
+                    "${pausedAgents[agent.agentId]} saat kursor agent bergerak; " +
+                    "aksi tidak dieksekusi"
+            )
+        }
+        return true
     }
 
     private fun evalWithPaymentApproval(
@@ -2513,6 +2573,11 @@ object RemoteControl {
     var names = semNames(el);
     var primary = names.length ? names[0] : {value:'', source:'visible'};
     var context = semContext(el);
+    var rectNow = null;
+    try { var rr = el.getBoundingClientRect();
+      rectNow = {x:Math.round(rr.x), y:Math.round(rr.y),
+        w:Math.round(rr.width), h:Math.round(rr.height)};
+    } catch(e){}
     var item = {
       ref: semRef(el, role, primary.value),
       role: role,
@@ -2521,6 +2586,7 @@ object RemoteControl {
       names: names,
       context: context && semNorm(context) !== semNorm(primary.value) ? context : '',
       enabled: !el.disabled && attr(el, 'aria-disabled') !== 'true',
+      rect: rectNow,
       index: index,
       el: el
     };
@@ -2584,6 +2650,7 @@ object RemoteControl {
      'hidden','captcha','hasValue'].forEach(function(k){
       if (k in c) item[k] = c[k];
     });
+    if (c.rect) item.rect = c.rect;
     if (c.options) item.options = c.options;
     if (c.selectedValue) item.selectedValue = c.selectedValue;
     if (typeof c.score === 'number') {
@@ -2771,6 +2838,7 @@ object RemoteControl {
           })() : ''].join('|');
         return ok({ready: ready, state: state, detail: detail || '',
                    signature: sig, url: location.href,
+                   viewport: {w: window.innerWidth, h: window.innerHeight},
                    title: document.title || '', dialogs: semDialogCount(),
                    matched: candidate ? semPublic(candidate) : null});
       }
