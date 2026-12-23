@@ -224,13 +224,14 @@ Mode background tidak mengubah protokol/relay (1.3) maupun keamanan
   kembali melihat browser; bolak-balik chat <-> browser bisa berkali-kali
   tanpa kehilangan halaman. Pill hanya hilang saat idle 60 detik tanpa
   perintah/interaksi, `release`, atau Kendali off.
-- **Tombol "Browser".** Selama halaman kerja slot yang sedang dibuka
-  masih hidup (pernah dibuat dan belum ditutup), chat slot itu
-  menampilkan tombol melayang "Browser" di kanan bawah — tidak
+- **Ikon Browser di header.** Selama halaman kerja slot yang sedang dibuka
+  masih hidup (pernah dibuat dan belum ditutup), header atas chat slot
+  itu menampilkan ikon globe kecil di sebelah area Kendali/call,
+  mengikuti tema terang/gelap aplikasi — tidak
   tergantung sesi agent aktif, jadi tetap ada setelah `release` dan
   pill hilang. Tap → membuka browser kerja slot itu dalam mode nonton
-  yang sama seperti tap pill; tombol "← Chat" untuk kembali. Tombol
-  "Browser" hilang saat browser kerja sedang dibuka atau halaman
+  yang sama seperti tap pill; tombol "← Chat" untuk kembali. Ikon
+  Browser hilang saat browser kerja sedang dibuka atau halaman
   kerjanya sudah tidak ada/ditutup. Aturan pill tidak berubah: pill
   hanya tampil selama browser dioperasikan agent.
 - **Selama pause:** perintah browser dan `switch_account` ditolak dengan

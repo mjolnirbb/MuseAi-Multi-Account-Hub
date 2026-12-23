@@ -37,6 +37,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -79,7 +80,7 @@ class MainActivity : Activity() {
     private lateinit var remoteLabel: TextView
     private lateinit var agentPill: TextView
     private lateinit var backToChatButton: TextView
-    private lateinit var browserButton: TextView
+    private lateinit var browserButton: ImageButton
     private val pillHandler = Handler(Looper.getMainLooper())
     private val pillTicker = object : Runnable {
         override fun run() {
@@ -190,7 +191,21 @@ class MainActivity : Activity() {
         }
         remoteSwitch.setOnLongClickListener { showRemoteSettings(); true }
 
+        // Ikon Browser kecil di header atas, sebelah area Kendali/call:
+        // jalan balik ke halaman kerja slot ini selama halaman itu masih
+        // hidup, tidak tergantung sesi agent/pill. Warna mengikuti tema
+        // header (textMain terang/gelap), tanpa latar melayang.
+        browserButton = ImageButton(this).apply {
+            visibility = View.GONE
+            setImageResource(R.drawable.ic_browser_globe)
+            imageTintList = ColorStateList.valueOf(textMain)
+            background = null
+            contentDescription = "Buka browser kerja slot ini"
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            setOnClickListener { onBrowserButtonClicked() }
+        }
         header.addView(stripScroll, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        header.addView(browserButton, LinearLayout.LayoutParams(dp(36), dp(36)))
         header.addView(remoteHolder, LinearLayout.LayoutParams(dp(58), WRAP_CONTENT))
         header.addView(switchHolder, LinearLayout.LayoutParams(dp(48), dp(36)))
 
@@ -250,32 +265,6 @@ class MainActivity : Activity() {
             FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.START)
                 .apply { bottomMargin = dp(18); marginStart = dp(14) }
         )
-        // Tombol "Browser": jalan balik ke halaman kerja slot ini selama
-        // halaman itu masih hidup, tidak tergantung sesi agent/pill.
-        // Pill tetap hanya tampil selama browser dioperasikan agent.
-        browserButton = TextView(this).apply {
-            visibility = View.GONE
-            text = "Browser"
-            contentDescription = "Buka browser kerja slot ini"
-            textSize = 14f
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            setPadding(dp(18), dp(11), dp(18), dp(11))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(24).toFloat()
-                setColor(Color.parseColor("#1F2430"))
-                setStroke(dp(1), Color.parseColor("#3A4152"))
-            }
-            elevation = dp(6).toFloat()
-            setOnClickListener { onBrowserButtonClicked() }
-        }
-        container.addView(
-            browserButton,
-            FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.END)
-                .apply { bottomMargin = dp(18); marginEnd = dp(14) }
-        )
-
         agentCursor = AgentCursorView(this)
         container.addView(
             agentCursor,
@@ -1119,18 +1108,13 @@ class MainActivity : Activity() {
         agentPill.visibility = View.VISIBLE
         // Pill naik ke atas tombol Chat bila tombol itu tampil: tidak tumpang tindih.
         (agentPill.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
-            lp.bottomMargin = if ((::backToChatButton.isInitialized &&
-                backToChatButton.visibility == View.VISIBLE) ||
-                (::browserButton.isInitialized &&
-                browserButton.visibility == View.VISIBLE)) dp(76) else dp(18)
+            lp.bottomMargin = if (::backToChatButton.isInitialized &&
+                backToChatButton.visibility == View.VISIBLE) dp(76) else dp(18)
             agentPill.layoutParams = lp
         }
         container.bringChildToFront(agentPill)
         if (::backToChatButton.isInitialized && backToChatButton.visibility == View.VISIBLE) {
             container.bringChildToFront(backToChatButton)
-        }
-        if (::browserButton.isInitialized && browserButton.visibility == View.VISIBLE) {
-            container.bringChildToFront(browserButton)
         }
         pillHandler.removeCallbacks(pillTicker)
         pillHandler.postDelayed(pillTicker, 5_000L)
@@ -1203,7 +1187,7 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Tombol "Browser" tampil di chat slot yang halaman kerjanya masih
+     * Ikon Browser di header tampil di chat slot yang halaman kerjanya masih
      * hidup (pernah dibuat dan belum ditutup), walau agent sudah release
      * dan pill hilang. Sembunyi saat browser kerja sedang dibuka, saat
      * chat slot ini bukan tampilan chat, atau halaman kerja tidak ada.
@@ -1215,9 +1199,6 @@ class MainActivity : Activity() {
         val show = currentId != -1 && viewingWorkId == -1 && inChat &&
             Hub.hasWorkView(currentId)
         browserButton.visibility = if (show) View.VISIBLE else View.GONE
-        if (show) container.bringChildToFront(browserButton)
-        // Pill tidak tumpang tindih tombol Browser/Chat.
-        if (::agentPill.isInitialized && agentPill.visibility == View.VISIBLE) updateAgentPill()
     }
 
     private fun onBrowserButtonClicked() {
