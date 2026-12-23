@@ -79,6 +79,7 @@ class MainActivity : Activity() {
     private lateinit var remoteLabel: TextView
     private lateinit var agentPill: TextView
     private lateinit var backToChatButton: TextView
+    private lateinit var browserButton: TextView
     private val pillHandler = Handler(Looper.getMainLooper())
     private val pillTicker = object : Runnable {
         override fun run() {
@@ -249,6 +250,31 @@ class MainActivity : Activity() {
             FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.START)
                 .apply { bottomMargin = dp(18); marginStart = dp(14) }
         )
+        // Tombol "Browser": jalan balik ke halaman kerja slot ini selama
+        // halaman itu masih hidup, tidak tergantung sesi agent/pill.
+        // Pill tetap hanya tampil selama browser dioperasikan agent.
+        browserButton = TextView(this).apply {
+            visibility = View.GONE
+            text = "Browser"
+            contentDescription = "Buka browser kerja slot ini"
+            textSize = 14f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(dp(18), dp(11), dp(18), dp(11))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(24).toFloat()
+                setColor(Color.parseColor("#1F2430"))
+                setStroke(dp(1), Color.parseColor("#3A4152"))
+            }
+            elevation = dp(6).toFloat()
+            setOnClickListener { onBrowserButtonClicked() }
+        }
+        container.addView(
+            browserButton,
+            FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.END)
+                .apply { bottomMargin = dp(18); marginEnd = dp(14) }
+        )
 
         agentCursor = AgentCursorView(this)
         container.addView(
@@ -290,7 +316,7 @@ class MainActivity : Activity() {
         }
         Hub.onPermissionRequest = { req -> handleWebPermission(req) }
         Hub.onGeolocationRequest = { origin, callback -> handleGeolocation(origin, callback) }
-        Hub.onUrlChanged = { id -> if (id == currentId) runOnUiThread { updateBackToChatButton() } }
+        Hub.onUrlChanged = { id -> if (id == currentId) runOnUiThread { updateBackToChatButton(); updateBrowserButton() } }
         Hub.onUserPageInteraction = { id ->
             // Klik/ketik/scroll user di halaman browser kerja agent = pause.
             // Nonton saja / sentuhan di chat tidak.
@@ -312,12 +338,13 @@ class MainActivity : Activity() {
         RemoteControl.onStateChanged = { connected, agentName ->
             updateRemoteUi(connected, agentName)
             updateAgentPill()
+            updateBrowserButton()
         }
         RemoteControl.onPairRequest = { agentId, name, fingerprint -> showPairDialog(agentId, name, fingerprint) }
         RemoteControl.onPaymentApprovalRequest = { name, accountId, label, url, respond ->
             showPaymentApprovalDialog(name, accountId, label, url, respond)
         }
-        RemoteControl.onActivityChanged = { updateAgentPill() }
+        RemoteControl.onActivityChanged = { updateAgentPill(); updateBrowserButton() }
         RemoteControl.onAgentCursor = { name, accountId, rect, viewport ->
             showAgentCursor(name, accountId, rect, viewport)
         }
@@ -783,6 +810,7 @@ class MainActivity : Activity() {
         updateSelection(true)
         updateBadges()
         updateBackToChatButton()
+        updateBrowserButton()
         updateAgentPill()
     }
 
@@ -1091,13 +1119,18 @@ class MainActivity : Activity() {
         agentPill.visibility = View.VISIBLE
         // Pill naik ke atas tombol Chat bila tombol itu tampil: tidak tumpang tindih.
         (agentPill.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
-            lp.bottomMargin = if (::backToChatButton.isInitialized &&
-                backToChatButton.visibility == View.VISIBLE) dp(76) else dp(18)
+            lp.bottomMargin = if ((::backToChatButton.isInitialized &&
+                backToChatButton.visibility == View.VISIBLE) ||
+                (::browserButton.isInitialized &&
+                browserButton.visibility == View.VISIBLE)) dp(76) else dp(18)
             agentPill.layoutParams = lp
         }
         container.bringChildToFront(agentPill)
         if (::backToChatButton.isInitialized && backToChatButton.visibility == View.VISIBLE) {
             container.bringChildToFront(backToChatButton)
+        }
+        if (::browserButton.isInitialized && browserButton.visibility == View.VISIBLE) {
+            container.bringChildToFront(browserButton)
         }
         pillHandler.removeCallbacks(pillTicker)
         pillHandler.postDelayed(pillTicker, 5_000L)
@@ -1139,6 +1172,7 @@ class MainActivity : Activity() {
         container.bringChildToFront(w)
         RemoteControl.onUserOpenedAccount(accountId)
         updateBackToChatButton()
+        updateBrowserButton()
         updateAgentPill()
     }
 
@@ -1151,6 +1185,7 @@ class MainActivity : Activity() {
         Hub.workBrowserVisibleAccountId = -1
         Hub.workView(id)?.visibility = View.GONE
         updateBackToChatButton()
+        updateBrowserButton()
         updateAgentPill()
     }
 
@@ -1165,6 +1200,37 @@ class MainActivity : Activity() {
         if (backToChatButton.visibility == View.VISIBLE) container.bringChildToFront(backToChatButton)
         // Posisi pill menyesuaikan ada/tidaknya tombol Chat.
         if (::agentPill.isInitialized && agentPill.visibility == View.VISIBLE) updateAgentPill()
+    }
+
+    /**
+     * Tombol "Browser" tampil di chat slot yang halaman kerjanya masih
+     * hidup (pernah dibuat dan belum ditutup), walau agent sudah release
+     * dan pill hilang. Sembunyi saat browser kerja sedang dibuka, saat
+     * chat slot ini bukan tampilan chat, atau halaman kerja tidak ada.
+     */
+    private fun updateBrowserButton() {
+        if (!::browserButton.isInitialized) return
+        val url = if (currentId == -1) null else Hub.currentUrl(currentId)
+        val inChat = url.isNullOrBlank() || Hub.isMuseChatUrl(url)
+        val show = currentId != -1 && viewingWorkId == -1 && inChat &&
+            Hub.hasWorkView(currentId)
+        browserButton.visibility = if (show) View.VISIBLE else View.GONE
+        if (show) container.bringChildToFront(browserButton)
+        // Pill tidak tumpang tindih tombol Browser/Chat.
+        if (::agentPill.isInitialized && agentPill.visibility == View.VISIBLE) updateAgentPill()
+    }
+
+    private fun onBrowserButtonClicked() {
+        val id = currentId
+        if (id == -1 || !Hub.hasWorkView(id)) {
+            updateBrowserButton()
+            return
+        }
+        // Mode nonton yang sama seperti tap pill: agent tetap jalan,
+        // pause hanya bila user berinteraksi dengan halaman.
+        showWorkBrowser(id)
+        toast("Nonton — klik halaman = pause", false)
+        updateBrowserButton()
     }
 
     private fun onBackToChatClicked() {
@@ -1187,6 +1253,7 @@ class MainActivity : Activity() {
             }
         }
         updateBackToChatButton()
+        updateBrowserButton()
         updateAgentPill()
     }
 
@@ -1591,6 +1658,7 @@ class MainActivity : Activity() {
         updateRemoteUi(RemoteControl.isConnected(), RemoteControl.activeAgent())
         updateAgentPill()
         updateBackToChatButton()
+        updateBrowserButton()
     }
 
     override fun onTrimMemory(level: Int) {
