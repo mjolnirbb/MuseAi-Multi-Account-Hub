@@ -295,6 +295,36 @@ export function semanticAmbiguity(ranked) {
     : null;
 }
 
+// Ref snapshot bernomor: "3.12" = snapshot 3 nomor 12; "12"/12/"#12" =
+// nomor 12 pada snapshot terakhir. Ref hanya berlaku di URL yang sama,
+// maks 10 menit, elemen masih ada dan peran+namanya tidak berubah;
+// selain itu app menolak dengan stale_ref (tidak klik elemen lain).
+export function parseSemanticRef(ref) {
+  if (typeof ref === "number" && Number.isInteger(ref) && ref > 0) {
+    return { snapshotId: null, n: ref };
+  }
+  const raw = String(ref ?? "").trim().replace(/^#/, "");
+  let m = raw.match(/^(\d+)\.(\d+)$/);
+  if (m && Number(m[1]) > 0 && Number(m[2]) > 0) {
+    return { snapshotId: Number(m[1]), n: Number(m[2]) };
+  }
+  if (/^\d+$/.test(raw) && Number(raw) > 0) {
+    return { snapshotId: null, n: Number(raw) };
+  }
+  return null;
+}
+
+// Auto-wait: semantic_act menunggu target siap+stabil maks waitMs
+// (default app 10 dtk; click/type 5 dtk), dibatasi 0..30.000 ms.
+export function normalizeWaitMs(waitMs, defaultMs = 10_000) {
+  if (waitMs === undefined || waitMs === null) return defaultMs;
+  const value = Number(waitMs);
+  if (!Number.isFinite(value) || value < 0) {
+    throw new Error("waitMs harus bilangan >= 0 (maks 30000).");
+  }
+  return Math.min(30_000, Math.round(value));
+}
+
 const PROTOCOL_SALT = "musehub-remote-v1";
 const MAX_TS_SKEW_MS = 5 * 60 * 1000;
 const DEFAULT_PAIR_TIMEOUT_MS = 120_000;
@@ -898,7 +928,20 @@ export class MuseHubAgent extends EventEmitter {
   // Ambigu/tidak ditemukan -> error berisi daftar kandidat, tanpa asal klik.
   // Checkout/pembayaran tetap memicu dialog approval di HP.
   async semanticAct(args) {
-    return (await this.command("semantic_act", args)).data;
+    const finalArgs = { ...args };
+    if (finalArgs.waitMs !== undefined) {
+      finalArgs.waitMs = normalizeWaitMs(finalArgs.waitMs);
+    }
+    return (await this.command("semantic_act", finalArgs)).data;
+  }
+
+  // Aksi menyebut nomor snapshot: actByNumber(12, "click") atau
+  // actByNumber("3.12", "fill", { value: "..." }).
+  async actByNumber(ref, action = "click", options = {}) {
+    if (!parseSemanticRef(ref)) {
+      throw new Error(`Ref tidak valid: ${ref}. Pakai nomor (12) atau "<snapshotId>.<n>" (3.12).`);
+    }
+    return this.semanticAct({ action, ref: String(ref), ...options });
   }
 
   async clickByRole(role, name, options = {}) {
@@ -1053,6 +1096,10 @@ export function describeDeviceError(error) {
       );
     case "ambiguous":
       return `${error} — beberapa kandidat sama kuat; persempit dengan role/context atau pakai ref dari semantic_snapshot. Tidak ada yang diklik.`;
+    case "stale_ref":
+      return `${error} — ambil semantic_snapshot baru lalu pakai nomor/ref terbarunya.`;
+    case "timeout_wait":
+      return `${error} — elemen belum siap; naikkan waitMs bila halaman memang lambat.`;
     case "not_found":
       return `${error} — coba semantic_snapshot untuk melihat elemen yang ada, atau longgarkan nama/role.`;
     default:
@@ -1119,7 +1166,9 @@ Contoh (alur background: agent kerja di slotnya sendiri, layar user tidak pindah
   node musehub-agent.mjs semantic_act '{"action":"click","role":"button","name":"Simpan"}'
   node musehub-agent.mjs semantic_act '{"action":"fill","role":"textbox","name":"Email","value":"a@b.id"}'
   node musehub-agent.mjs semantic_act '{"action":"select","name":"Kota","value":"Jakarta"}'
-  node musehub-agent.mjs semantic_act '{"action":"check","name":"Setuju"}' 
+  node musehub-agent.mjs semantic_act '{"action":"check","name":"Setuju"}'
+  node musehub-agent.mjs semantic_act '{"action":"click","ref":"1.3"}'   # nomor dari snapshot
+  node musehub-agent.mjs semantic_act '{"action":"click","role":"button","name":"Simpan","waitMs":15000}' 
   node musehub-agent.mjs download '{"url":"https://example.com/laporan.pdf"}'
   node musehub-agent.mjs downloads                          # status unduhan slot ini
   node musehub-agent.mjs upload --file /tmp/video.mp4       # arm file, lalu click tombol upload halaman

@@ -1360,9 +1360,11 @@ object RemoteControl {
                         if (args.has("text")) payload.put("text", args.optString("text"))
                         if (args.has("x")) payload.put("x", args.optDouble("x"))
                         if (args.has("y")) payload.put("y", args.optDouble("y"))
+                        val waitedMs = awaitReady(agent, t, "click", args, deadline, 5_000L)
                         val data = evalWithPaymentApproval(agent, t, payload, deadline)
                         sleepUntil(deadline, 600)
                         checkShopeeAfter(agent, t, deadline)
+                        data.put("waitedMs", waitedMs)
                         data.put("url", pageInfo(agent, t, deadline).optString("url"))
                     }
                     "type" -> {
@@ -1373,9 +1375,11 @@ object RemoteControl {
                             .put("selector", selector)
                             .put("text", args.optString("text"))
                             .put("submit", args.optBoolean("submit", false))
+                        val waitedMs = awaitReady(agent, t, "type", args, deadline, 5_000L)
                         val data = evalWithPaymentApproval(agent, t, payload, deadline)
                         sleepUntil(deadline, 600)
                         checkShopeeAfter(agent, t, deadline)
+                        data.put("waitedMs", waitedMs)
                         data.put("url", pageInfo(agent, t, deadline).optString("url"))
                     }
                     "semantic_snapshot", "semantic_find" -> {
@@ -1403,6 +1407,8 @@ object RemoteControl {
                         if (args.has("y")) payload.put("y", args.optDouble("y"))
                         if (args.has("exact")) payload.put("exact", args.optBoolean("exact"))
                         if (args.has("submit")) payload.put("submit", args.optBoolean("submit"))
+                        if (args.has("n")) payload.put("n", args.optInt("n"))
+                        val waitedMs = awaitReady(agent, t, "semantic", args, deadline, 10_000L)
                         val before = pageInfo(agent, t, deadline)
                         // Jalur approval pembayaran yang sama persis dengan
                         // click/type: JS mengembalikan approval_required
@@ -1420,6 +1426,7 @@ object RemoteControl {
                             )
                         } catch (e: Exception) { JSONObject() }
                         data.put("accountId", t.accountId).put("target", t.target)
+                        data.put("waitedMs", waitedMs)
                         data.put("url", after.optString("url"))
                         data.put(
                             "verification", JSONObject()
@@ -1674,6 +1681,73 @@ object RemoteControl {
     // lalu app menampilkan dialog persetujuan di HP. Satu persetujuan hanya
     // berlaku untuk satu aksi itu; ditolak/timeout 120 dtk = aksi batal.
     // Password/OTP/CAPTCHA tidak lagi diblokir (kebijakan user).
+
+    /**
+     * Auto-wait: tunggu target benar-benar siap (ada, terlihat, enabled,
+     * editable bila relevan) dan halaman cukup stabil (signature probe
+     * sama pada dua polling berurutan), bukan sleep tetap. waitMs dapat
+     * diatur agent (0..30.000; default per perintah). Timeout gagal
+     * dengan keadaan terakhir elemen; ref basi langsung gagal.
+     * Mengembalikan lama menunggu (ms).
+     */
+    private fun awaitReady(
+        agent: AgentRecord, t: Target, mode: String, args: JSONObject,
+        deadline: Long, defaultWaitMs: Long
+    ): Long {
+        val requested = when {
+            args.has("waitMs") -> args.optLong("waitMs", defaultWaitMs)
+            args.has("waitTimeoutMs") -> args.optLong("waitTimeoutMs", defaultWaitMs)
+            args.has("timeoutMs") -> args.optLong("timeoutMs", defaultWaitMs)
+            else -> defaultWaitMs
+        }
+        val waitMs = requested.coerceIn(0L, 30_000L)
+        val started = System.currentTimeMillis()
+        val waitDeadline = minOf(deadline, started + waitMs)
+        var lastSignature: String? = null
+        var lastState = "not_found"
+        var lastDetail = ""
+        var lastMatched: JSONObject? = null
+        while (true) {
+            val payload = JSONObject().put("cmd", "wait_ready").put("mode", mode)
+            listOf("action", "role", "name", "context", "ref", "selector", "text")
+                .forEach { key -> if (args.has(key)) payload.put(key, args.optString(key)) }
+            if (args.has("n")) payload.put("n", args.optInt("n"))
+            if (args.has("x")) payload.put("x", args.optDouble("x"))
+            if (args.has("y")) payload.put("y", args.optDouble("y"))
+            if (args.has("exact")) payload.put("exact", args.optBoolean("exact"))
+            val probe = evalRemoteJs(agent, t, payload, deadline)
+            lastState = probe.optString("state", "not_found")
+            lastDetail = probe.optString("detail")
+            lastMatched = probe.optJSONObject("matched")
+            if (lastState == "stale_ref" || lastState == "bad_args") {
+                fail(lastDetail.ifBlank { "$lastState: target tidak valid" })
+            }
+            if (probe.optBoolean("ready", false)) {
+                val signature = probe.optString("signature")
+                if (waitMs == 0L || signature == lastSignature) {
+                    return System.currentTimeMillis() - started
+                }
+                lastSignature = signature
+            } else {
+                lastSignature = null
+            }
+            val now = System.currentTimeMillis()
+            if (now >= waitDeadline) {
+                val matchedText = lastMatched?.let {
+                    " Terakhir terlihat: ${it.optString("role")} " +
+                        "\"${it.optString("name")}\" (ref ${it.optString("ref")})."
+                } ?: ""
+                fail(
+                    "timeout_wait: target belum siap setelah ${waitMs}ms " +
+                        "(keadaan terakhir: $lastState" +
+                        (if (lastDetail.isNotBlank()) " — $lastDetail" else "") +
+                        ").$matchedText Naikkan waitMs atau periksa halaman " +
+                        "dengan semantic_snapshot."
+                )
+            }
+            sleepUntil(deadline, minOf(250L, waitDeadline - now))
+        }
+    }
 
     private fun evalWithPaymentApproval(
         agent: AgentRecord, t: Target, payload: JSONObject, deadline: Long
@@ -2403,7 +2477,8 @@ object RemoteControl {
   }
   function semRegistry(){
     if (!window.__musehubSemantic) {
-      window.__musehubSemantic = {seq:0, refs:{}};
+      window.__musehubSemantic = {seq:0, refs:{}, snapshotSeq:0,
+        snapshots:{}, latestSnapshotId:0};
     }
     return window.__musehubSemantic;
   }
@@ -2500,8 +2575,9 @@ object RemoteControl {
     return out;
   }
   function semPublic(c){
-    var item = {ref:c.ref, role:c.role, name:c.name, nameSource:c.nameSource,
-      enabled:c.enabled};
+    var item = {ref:c.publicRef || c.ref, role:c.role, name:c.name,
+      nameSource:c.nameSource, enabled:c.enabled};
+    if (typeof c.n === 'number') item.n = c.n;
     if (c.context) item.context = c.context;
     if (c.inputType) item.inputType = c.inputType;
     ['checked','selected','expanded','pressed','required','readOnly',
@@ -2576,6 +2652,81 @@ object RemoteControl {
     });
     return ranked;
   }
+  var SEM_REF_TTL_MS = 10 * 60 * 1000;
+  // Snapshot bernomor: tiap snapshot/find memberi nomor 1..N pada elemen
+  // yang dikembalikan. Ref publik "<snapshotId>.<nomor>" (mis. "3.12");
+  // nomor polos ("12" / 12 / "#12") berarti snapshot TERAKHIR. Ref hanya
+  // berlaku di URL yang sama, maks 10 menit, elemen masih terhubung dan
+  // peran+namanya tidak berubah — selain itu basi dan gagal jujur.
+  function semAssignNumbers(returned){
+    var reg = semRegistry();
+    reg.snapshotSeq += 1;
+    var snapshotId = reg.snapshotSeq;
+    var byNumber = {};
+    returned.forEach(function(c, i){
+      c.n = i + 1;
+      c.publicRef = snapshotId + '.' + c.n;
+      byNumber[c.n] = {el:c.el, selector:uniqueSelector(c.el), role:c.role,
+        name:c.name, url:location.href, snapshotId:snapshotId, n:c.n,
+        createdAt:Date.now()};
+    });
+    reg.snapshots[snapshotId] = {url:location.href, createdAt:Date.now(),
+      byNumber:byNumber};
+    reg.latestSnapshotId = snapshotId;
+    var ids = Object.keys(reg.snapshots);
+    if (ids.length > 20) {
+      for (var i = 0; i < ids.length - 20; i++) delete reg.snapshots[ids[i]];
+    }
+    return snapshotId;
+  }
+  function semResolveNumberedRef(ref){
+    var reg = semRegistry();
+    var raw = String(ref).trim().replace(/^#/, '');
+    var snapshotId = null, number = null, m;
+    if ((m = raw.match(/^(\d+)\.(\d+)$/))) {
+      snapshotId = parseInt(m[1], 10); number = parseInt(m[2], 10);
+    } else if (/^\d+$/.test(raw)) {
+      snapshotId = reg.latestSnapshotId; number = parseInt(raw, 10);
+      if (!snapshotId) {
+        return {error:'not_found: belum ada snapshot; ambil semantic_snapshot dulu'};
+      }
+    } else {
+      return null; // bukan ref bernomor (mis. ref lama e12)
+    }
+    var snap = reg.snapshots[snapshotId];
+    var entry = snap && snap.byNumber[number];
+    if (!entry) {
+      return {error:'not_found: ref ' + snapshotId + '.' + number +
+        ' tidak dikenal; ambil semantic_snapshot lagi'};
+    }
+    if (Date.now() - entry.createdAt > SEM_REF_TTL_MS) {
+      return {error:'stale_ref: ref ' + snapshotId + '.' + number +
+        ' kedaluwarsa (>10 menit); ambil semantic_snapshot lagi'};
+    }
+    if (entry.url !== location.href) {
+      return {error:'stale_ref: ref ' + snapshotId + '.' + number +
+        ' dari halaman lain (sudah navigasi); ambil semantic_snapshot lagi'};
+    }
+    if (!entry.el || !document.contains(entry.el)) {
+      return {error:'stale_ref: elemen ref ' + snapshotId + '.' + number +
+        ' sudah hilang dari halaman; ambil semantic_snapshot lagi'};
+    }
+    var candidate = semCandidate(entry.el, 0);
+    if (!candidate) {
+      return {error:'stale_ref: elemen ref ' + snapshotId + '.' + number +
+        ' tidak lagi interaktif/terlihat; ambil semantic_snapshot lagi'};
+    }
+    if (candidate.role !== entry.role ||
+        semNorm(candidate.name) !== semNorm(entry.name)) {
+      return {error:'stale_ref: elemen ref ' + snapshotId + '.' + number +
+        ' berubah (dulu ' + entry.role + ' "' + entry.name + '", sekarang ' +
+        candidate.role + ' "' + candidate.name +
+        '"); ambil semantic_snapshot lagi'};
+    }
+    candidate.n = number;
+    candidate.publicRef = snapshotId + '.' + number;
+    return {candidate:candidate, via:'ref'};
+  }
   function semDialogCount(){
     var nodes = document.querySelectorAll(
       '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog[open]');
@@ -2605,6 +2756,119 @@ object RemoteControl {
     input.dispatchEvent(new Event('change', {bubbles:true}));
   }
   try {
+    if (A.cmd === 'wait_ready') {
+      // Probe kesiapan untuk auto-wait native: tidak mengklik/mengisi apa
+      // pun. ready = target ada, terlihat, enabled (dan editable untuk
+      // fill/type). state menjelaskan keadaan terakhir bila belum siap.
+      function waitResult(ready, state, detail, candidate) {
+        var sig = [location.href, document.title || '', state,
+          candidate ? candidate.role + '|' + candidate.name : '',
+          candidate && candidate.el ? (function(){
+            try { var r = candidate.el.getBoundingClientRect();
+              return Math.round(r.x) + ',' + Math.round(r.y) + ',' +
+                Math.round(r.width) + 'x' + Math.round(r.height);
+            } catch(e){ return ''; }
+          })() : ''].join('|');
+        return ok({ready: ready, state: state, detail: detail || '',
+                   signature: sig, url: location.href,
+                   title: document.title || '', dialogs: semDialogCount(),
+                   matched: candidate ? semPublic(candidate) : null});
+      }
+      var mode = clean(A.mode || 'semantic').toLowerCase();
+      if (mode === 'semantic') {
+        if (A.ref || typeof A.n === 'number') {
+          var numberedWait = semResolveNumberedRef(
+            typeof A.n === 'number' ? A.n : A.ref);
+          if (numberedWait) {
+            if (numberedWait.error) {
+              var staleState = numberedWait.error.indexOf('stale_ref') === 0
+                ? 'stale_ref' : 'not_found';
+              return waitResult(false, staleState, numberedWait.error, null);
+            }
+            var refCand = numberedWait.candidate;
+            return refCand.enabled
+              ? waitResult(true, 'ready', '', refCand)
+              : waitResult(false, 'disabled', 'elemen nonaktif', refCand);
+          }
+          return waitResult(false, 'stale_ref',
+            'ref lama tidak dikenal; ambil semantic_snapshot lagi', null);
+        }
+        if (A.selector) {
+          var selWait = document.querySelector(A.selector);
+          if (!selWait) return waitResult(false, 'not_found', 'selector belum ada', null);
+          var selCand = semCandidate(selWait, 0);
+          if (!selCand) return waitResult(false, 'hidden', 'elemen belum terlihat/interaktif', null);
+          return selCand.enabled
+            ? waitResult(true, 'ready', '', selCand)
+            : waitResult(false, 'disabled', 'elemen nonaktif', selCand);
+        }
+        if (typeof A.x === 'number' && typeof A.y === 'number') {
+          var pointWait = document.elementFromPoint(A.x, A.y);
+          return pointWait
+            ? waitResult(true, 'ready', '', semCandidate(pointWait, 0))
+            : waitResult(false, 'not_found', 'tidak ada elemen di koordinat', null);
+        }
+        if (!A.name) return waitResult(false, 'bad_args', 'butuh name/ref/selector/x-y', null);
+        var waitRanked = semRank(semCollect(), A.name, A.role, A.context, !!A.exact);
+        if (!waitRanked.length) {
+          return waitResult(false, 'not_found',
+            'belum ada elemen "' + A.name + '"', null);
+        }
+        if (waitRanked.length > 1 && waitRanked[0].score >= 60 &&
+            waitRanked[0].score - waitRanked[1].score <= 5) {
+          return waitResult(false, 'ambiguous',
+            waitRanked.length + ' kandidat sama kuat untuk "' + A.name + '"',
+            waitRanked[0]);
+        }
+        var topWait = waitRanked[0];
+        if (!topWait.enabled) {
+          return waitResult(false, 'disabled', 'elemen nonaktif', topWait);
+        }
+        if ((A.action === 'fill' || A.action === 'type') && topWait.readOnly) {
+          return waitResult(false, 'read_only', 'kolom read-only', topWait);
+        }
+        return waitResult(true, 'ready', '', topWait);
+      }
+      if (mode === 'click') {
+        var clickEl = null;
+        if (A.selector) {
+          clickEl = document.querySelector(A.selector);
+          if (!clickEl) return waitResult(false, 'not_found', 'selector belum ada', null);
+        } else if (A.text) {
+          var wantText = clean(A.text).toLowerCase();
+          var clickCands = document.querySelectorAll(
+            'a[href], button, input[type="button"], input[type="submit"], summary, label, [role="button"], [role="link"], [role="tab"]');
+          for (var ci = 0; ci < clickCands.length; ci++) {
+            var cc = clickCands[ci];
+            if (!visible(cc)) continue;
+            var ct = clean(elText(cc) + ' ' + attr(cc, 'aria-label')).toLowerCase();
+            if (ct && ct.indexOf(wantText) >= 0) { clickEl = cc; break; }
+          }
+          if (!clickEl) {
+            return waitResult(false, 'not_found',
+              'belum ada elemen berteks "' + A.text + '"', null);
+          }
+        } else if (typeof A.x === 'number' && typeof A.y === 'number') {
+          clickEl = document.elementFromPoint(A.x, A.y);
+          if (!clickEl) return waitResult(false, 'not_found', 'tidak ada elemen di koordinat', null);
+        } else {
+          return waitResult(false, 'bad_args', 'click butuh selector/text/x-y', null);
+        }
+        if (!visible(clickEl)) return waitResult(false, 'hidden', 'elemen belum terlihat', semCandidate(clickEl, 0));
+        if (clickEl.disabled) return waitResult(false, 'disabled', 'elemen nonaktif', semCandidate(clickEl, 0));
+        return waitResult(true, 'ready', '', semCandidate(clickEl, 0));
+      }
+      if (mode === 'type') {
+        if (!A.selector) return waitResult(false, 'bad_args', 'type butuh selector', null);
+        var typeEl = document.querySelector(A.selector);
+        if (!typeEl) return waitResult(false, 'not_found', 'selector belum ada', null);
+        if (!visible(typeEl)) return waitResult(false, 'hidden', 'kolom belum terlihat', semCandidate(typeEl, 0));
+        if (typeEl.disabled) return waitResult(false, 'disabled', 'kolom nonaktif', semCandidate(typeEl, 0));
+        if (typeEl.readOnly) return waitResult(false, 'read_only', 'kolom read-only', semCandidate(typeEl, 0));
+        return waitResult(true, 'ready', '', semCandidate(typeEl, 0));
+      }
+      return waitResult(false, 'bad_args', 'mode wait tidak dikenal: ' + mode, null);
+    }
     if (A.cmd === 'semantic_probe') {
       return ok({url: location.href, title: document.title || '',
                  dialogs: semDialogCount()});
@@ -2621,8 +2885,12 @@ object RemoteControl {
         var roleAliases = SEM_ROLE_ALIASES[wantedRole] || [wantedRole];
         pool = all.filter(function(c){ return roleAliases.indexOf(c.role) >= 0; });
       }
-      var elements = pool.slice(0, snapLimit).map(semPublic);
+      var returned = pool.slice(0, snapLimit);
+      var snapshotId = semAssignNumbers(returned);
+      var elements = returned.map(semPublic);
       return ok({url: location.href, title: document.title || '',
+                 snapshotId: snapshotId,
+                 refHint: 'aksi dengan ref "<snapshotId>.<n>" atau nomor n saja (snapshot terakhir); ref basi setelah navigasi/perubahan besar/>10 menit',
                  elements: elements, total: pool.length,
                  returned: elements.length, truncated: pool.length > elements.length});
     }
@@ -2634,7 +2902,9 @@ object RemoteControl {
       var top = ranked.slice(0, findLimit);
       var ambiguous = ranked.length > 1 && ranked[0].score >= 60 &&
         ranked[0].score - ranked[1].score <= 5;
+      var findSnapshotId = semAssignNumbers(top);
       return ok({url: location.href, title: document.title || '',
+                 snapshotId: findSnapshotId,
                  query: {role: A.role || null, name: A.name,
                          context: A.context || null},
                  candidates: top.map(semPublic), total: ranked.length,
@@ -2646,37 +2916,26 @@ object RemoteControl {
         return err('bad_args: action harus click/fill/select/check/uncheck');
       }
       var chosen = null, via = '';
-      if (A.ref) {
-        var reg = semRegistry();
-        var entry = reg.refs[A.ref];
-        if (!entry) {
-          return err('not_found: ref ' + A.ref +
-            ' tidak dikenal (halaman mungkin sudah berganti); ambil semantic_snapshot lagi');
-        }
-        var refEl = entry.el;
-        if (!refEl || !document.contains(refEl)) {
-          // Elemen lama lepas dari DOM: coba selector tersimpan, tapi hanya
-          // bila unik dan peran+namanya masih cocok.
-          var recovered = null;
-          try {
-            var matches = entry.selector
-              ? document.querySelectorAll(entry.selector) : [];
-            if (matches.length === 1) recovered = matches[0];
-          } catch(e){}
-          if (recovered) {
-            var rec = semCandidate(recovered, 0);
-            if (rec && rec.role === entry.role &&
-                semNorm(rec.name) === semNorm(entry.name)) {
-              chosen = rec; via = 'ref-recovered';
-            }
-          }
-          if (!chosen) {
-            return err('not_found: ref ' + A.ref +
-              ' sudah basi (elemen hilang/berubah); ambil semantic_snapshot lagi');
-          }
+      if (A.ref || typeof A.n === 'number') {
+        var numbered = semResolveNumberedRef(
+          typeof A.n === 'number' ? A.n : A.ref);
+        if (numbered) {
+          if (numbered.error) return err(numbered.error);
+          chosen = numbered.candidate; via = 'ref';
         } else {
-          chosen = semCandidate(refEl, 0);
-          if (!chosen) return err('not_found: ref ' + A.ref + ' tidak lagi interaktif/terlihat');
+          // Ref lama e12 dari snapshot versi sebelumnya.
+          var reg = semRegistry();
+          var entry = reg.refs[A.ref];
+          if (!entry || !entry.el || !document.contains(entry.el)) {
+            return err('stale_ref: ref ' + A.ref +
+              ' tidak dikenal/sudah basi; ambil semantic_snapshot lagi');
+          }
+          chosen = semCandidate(entry.el, 0);
+          if (!chosen || chosen.role !== entry.role ||
+              semNorm(chosen.name) !== semNorm(entry.name)) {
+            return err('stale_ref: elemen ref ' + A.ref +
+              ' berubah; ambil semantic_snapshot lagi');
+          }
           via = 'ref';
         }
       } else if (A.selector) {
@@ -2719,7 +2978,7 @@ object RemoteControl {
         chosen = candidates[0];
         via = 'semantic';
       } else {
-        return err('bad_args: semantic_act butuh name (+role), ref, selector, atau x/y');
+        return err('bad_args: semantic_act butuh name (+role), ref/n, selector, atau x/y');
       }
       var el = chosen.el;
       if (!chosen.enabled || el.disabled) {

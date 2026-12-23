@@ -31,6 +31,8 @@ import {
   planUploadChunks,
   relayWsUrl,
   normalizeSemanticName,
+  normalizeWaitMs,
+  parseSemanticRef,
   rankSemanticCandidates,
   sanitizeUploadName,
   scoreSemanticCandidate,
@@ -402,6 +404,23 @@ try {
   assert.ok(scoreSemanticCandidate(page[7], "bayar sekarang", { exact: true }));
   assert.equal(rankSemanticCandidates(page, "tidak ada tombol ini").length, 0);
   ok("semantik: sinonim ID/EN, lapisan nama, konteks, ambiguitas, alias peran");
+
+  // Snapshot bernomor + auto-wait: parsing ref dan batas waitMs.
+  assert.deepEqual(parseSemanticRef("3.12"), { snapshotId: 3, n: 12 });
+  assert.deepEqual(parseSemanticRef("12"), { snapshotId: null, n: 12 });
+  assert.deepEqual(parseSemanticRef(12), { snapshotId: null, n: 12 });
+  assert.deepEqual(parseSemanticRef("#7"), { snapshotId: null, n: 7 });
+  assert.equal(parseSemanticRef("e12"), null);
+  assert.equal(parseSemanticRef(""), null);
+  assert.equal(parseSemanticRef(0), null);
+  assert.equal(normalizeWaitMs(undefined), 10_000);
+  assert.equal(normalizeWaitMs(0), 0);
+  assert.equal(normalizeWaitMs(15_000), 15_000);
+  assert.equal(normalizeWaitMs(999_999), 30_000);
+  assert.throws(() => normalizeWaitMs(-1), /waitMs/);
+  assert.match(describeDeviceError("stale_ref: ref 1.3 basi"), /semantic_snapshot/);
+  assert.match(describeDeviceError("timeout_wait: belum siap"), /waitMs/);
+  ok("snapshot bernomor: parsing ref + batas auto-wait waitMs");
 
   console.log(`\nSELFTEST LULUS (${passed} grup pemeriksaan)`);
 } finally {

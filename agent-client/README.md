@@ -53,7 +53,9 @@ node musehub-agent.mjs semantic_snapshot
 node musehub-agent.mjs semantic_find '{"role":"button","name":"Simpan"}'
 node musehub-agent.mjs semantic_act '{"action":"click","role":"button","name":"Simpan"}'
 node musehub-agent.mjs semantic_act '{"action":"fill","role":"textbox","name":"Email","value":"a@b.id"}'
-node musehub-agent.mjs semantic_act '{"action":"click","role":"button","name":"Hapus","context":"Produk B"}' 
+node musehub-agent.mjs semantic_act '{"action":"click","role":"button","name":"Hapus","context":"Produk B"}'
+node musehub-agent.mjs semantic_act '{"action":"click","ref":"1.3"}'   # nomor 3 dari snapshot 1
+node musehub-agent.mjs semantic_act '{"action":"click","n":3}'         # nomor snapshot terakhir 
 node musehub-agent.mjs upload --file /tmp/foto.jpg --mode input --selector 'input[type=file]'
 node musehub-agent.mjs release   # selesai: lepas lock + slot kerja + pill di HP
 ```
@@ -82,19 +84,34 @@ daripada membaca DOM mentah dan lebih tahan perubahan tampilan situs
 daripada selector/koordinat (yang tetap tersedia sebagai fallback).
 
 - `semantic_snapshot {role?, name?, context?, limit?}` — daftar ringkas
-  elemen interaktif halaman browser kerja: `{ref, role, name, nameSource,
-  context, enabled, checked, selected, expanded, options, ...}`.
-  `ref` (mis. `e12`) stabil selama halaman yang sama hidup dan bisa
-  dipakai langsung di `semantic_act`. Default maks 120 elemen (maks 200);
-  hasil memuat `total`/`returned`/`truncated` agar pemotongan jelas.
+  **bernomor** elemen interaktif halaman browser kerja: tiap elemen punya
+  `n` (1..N) dan `ref` `"<snapshotId>.<n>"` (mis. `3.12`), plus
+  `{role, name, nameSource, context, enabled, checked, selected,
+  expanded, options, ...}`. Beraksi cukup menyebut nomornya:
+  `semantic_act {"action":"click","ref":"3.12"}` atau `{"n":12}` (nomor
+  snapshot terakhir; library `actByNumber(12)` / `actByNumber("3.12")`).
+  **Masa berlaku ref:** hanya di URL yang sama, maks 10 menit, elemen
+  masih terhubung dan peran+namanya tidak berubah. Setelah navigasi atau
+  perubahan besar ref ditolak dengan `stale_ref` — tidak pernah klik
+  elemen lain diam-diam; ambil snapshot baru. Default maks 120 elemen
+  (maks 200); hasil memuat `snapshotId`, `total`/`returned`/`truncated`
+  agar pemotongan jelas.
 - `semantic_find {name, role?, context?, exact?, limit?}` — kandidat
   terurut skor tanpa mengklik apa pun, lengkap dengan `score`,
   `matchedName`, `matchSource`, dan flag `ambiguous`.
-- `semantic_act {action, role?, name?, context?, ref?, selector?, x?, y?,
-  value?, submit?, exact?}` — `action`: `click`, `fill`, `select`
-  (dropdown), `check`, `uncheck`. Library: `semanticSnapshot()`,
-  `semanticFind(name, opts)`, `semanticAct(args)`, `clickByRole()`,
-  `fillByRole()`, `selectByRole()`, `checkByRole()`.
+- `semantic_act {action, role?, name?, context?, ref?, n?, selector?, x?,
+  y?, value?, submit?, exact?, waitMs?}` — `action`: `click`, `fill`,
+  `select` (dropdown), `check`, `uncheck`. Library: `semanticSnapshot()`,
+  `semanticFind(name, opts)`, `semanticAct(args)`, `actByNumber()`,
+  `clickByRole()`, `fillByRole()`, `selectByRole()`, `checkByRole()`.
+- **Auto-wait:** `semantic_act` (default maks 10 detik) serta `click`/
+  `type` lama (default 5 detik) menunggu target benar-benar siap — ada,
+  terlihat, enabled, editable bila relevan — dan halaman cukup stabil
+  (signature probe sama pada dua polling berurutan), bukan sleep tetap.
+  Atur dengan `waitMs` (0..30.000; 0 = tanpa menunggu). Hasil memuat
+  `waitedMs`. Bila timeout, error `timeout_wait` melaporkan keadaan
+  terakhir elemen (`not_found`/`hidden`/`disabled`/`ambiguous`/…).
+  Ref basi langsung gagal tanpa menunggu.
 
 Pencocokan berlapis dan longgar (huruf besar-kecil, spasi, tanda baca,
 substring, sinonim umum ID/EN seperti simpan/save, hapus/delete,

@@ -41,9 +41,14 @@ Prinsip yang disetujui user:
 - Kemampuan agent: buka URL, baca teks/DOM, screenshot, klik, ketik teks
   biasa, **aksi semantik berdasarkan peran + nama aksesibilitas**
   (`semantic_snapshot`/`semantic_find`/`semantic_act`: snapshot ringkas
-  elemen interaktif dengan `ref` stabil, pencarian berlapis dengan sinonim
-  ID/EN, klik/isi/pilih dropdown/centang; ambigu atau tidak ditemukan
-  gagal jelas berisi daftar kandidat, tidak asal klik), scroll,
+  **bernomor** elemen interaktif — agent beraksi menyebut nomor/ref
+  `"<snapshotId>.<n>"`, ref hanya berlaku di URL yang sama maks 10 menit
+  dan ditolak `stale_ref` setelah navigasi/perubahan besar, tidak klik
+  elemen lain; pencarian berlapis dengan sinonim ID/EN,
+  klik/isi/pilih dropdown/centang; ambigu atau tidak ditemukan gagal
+  jelas berisi daftar kandidat, tidak asal klik; **auto-wait** menunggu
+  elemen siap+halaman stabil dengan `waitMs` yang dapat diatur, timeout
+  melaporkan keadaan terakhir elemen), scroll,
   back/forward/reload, menangani popup, memilih slot kerja
   background-nya sendiri (`switch_account`), melepas sesi (`release`),
   dan **jembatan file dua arah**: mengunduh file dari halaman ke folder
@@ -600,11 +605,14 @@ setelah user update app:
 - [ ] Sisa perintah dasar jalan di slot kerja: DOM, klik, ketik teks
       biasa, scroll, forward/reload, popup halaman.
 - [ ] Aksi semantik: `semantic_snapshot` mengembalikan elemen ringkas
-      dengan ref; `semantic_act` klik/isi/select/centang berdasarkan
-      peran+nama (termasuk sinonim ID/EN) jalan; nama ambigu ditolak
-      dengan daftar kandidat tanpa mengklik; konteks membedakan tombol
-      bernama sama; klik semantik checkout dan isi field kartu memicu
-      dialog approval pembayaran.
+      bernomor; `semantic_act` klik/isi/select/centang berdasarkan
+      peran+nama (termasuk sinonim ID/EN) dan berdasarkan nomor/ref
+      jalan; ref setelah navigasi ditolak `stale_ref` tanpa mengklik
+      elemen lain; nama ambigu ditolak dengan daftar kandidat tanpa
+      mengklik; konteks membedakan tombol bernama sama; auto-wait
+      menunggu elemen yang muncul terlambat dan `timeout_wait`
+      melaporkan keadaan terakhir; klik semantik checkout dan isi field
+      kartu memicu dialog approval pembayaran.
 - [ ] Jembatan file: `download` menyimpan file ke Downloads HP dan
       `download_status` mencapai `successful`; unduhan hasil klik di
       halaman muncul di `downloads`; `upload --file` mode chooser mengisi
