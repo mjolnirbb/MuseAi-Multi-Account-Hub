@@ -319,6 +319,129 @@ private val COMPOSER_FIX_JS = """
 })();
 """.trimIndent()
 
+// Crop gambar ringan: BUKAN setelah pilih gambar. User pilih gambar ->
+// thumbnail masuk typing box -> klik thumbnail -> crop native -> hasil
+// mengganti lampiran. Thumbnail tidak diklik = alur kirim biasa utuh.
+// Pendeteksi ini rapuh terhadap perubahan layout chat muse.ai: bila
+// thumbnail/composer tidak dikenali, klik dibiarkan apa adanya (gagal
+// diam-diam), tidak ada yang dirusak.
+private val CROP_JS = """
+(function(){
+  try {
+    if (!/(^|\.)muse\.ai$/.test(location.hostname)) return;
+    if (window.__mhCrop) return;
+    window.__mhCrop = true;
+    var lastGestureAt = 0;
+    ['pointerdown','touchstart'].forEach(function(ev){
+      document.addEventListener(ev, function(e){ if (e.isTrusted) lastGestureAt = Date.now(); }, true);
+    });
+    function send(o){
+      o.g = Date.now() - lastGestureAt < 10000;
+      try { MuseToolsNative.postMessage(JSON.stringify(o)); return true; } catch(e){}
+      try { MuseToolsBridge.postMessage(JSON.stringify(o)); return true; } catch(e){}
+      return false;
+    }
+    function composerOf(el){
+      var n = el;
+      for (var i = 0; i < 8 && n; i++, n = n.parentElement) {
+        if (n.querySelector && n.querySelector('textarea,[contenteditable="true"],[contenteditable=""]')) return n;
+      }
+      return null;
+    }
+    function isThumb(img){
+      if (!img || img.tagName !== 'IMG') return false;
+      var r = img.getBoundingClientRect();
+      if (r.width < 24 || r.width > 160 || r.height < 24 || r.height > 160) return false;
+      // Thumbnail lampiran ada di typing box bawah, bukan avatar/header/chat.
+      if (r.top < window.innerHeight - 460) return false;
+      if (!composerOf(img)) return false;
+      var src = img.currentSrc || img.src || '';
+      return /^(blob:|data:image\/|https?:)/.test(src);
+    }
+    function thumbs(){
+      return Array.prototype.filter.call(document.querySelectorAll('img'), isThumb);
+    }
+    function b64(buf){
+      var bytes = new Uint8Array(buf), out = '', chunk = 0x8000;
+      for (var i = 0; i < bytes.length; i += chunk) {
+        out += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+      }
+      return btoa(out);
+    }
+    document.addEventListener('click', function(e){
+      try {
+        if (!e.isTrusted) return;
+        var img = e.target && e.target.closest ? e.target.closest('img') : null;
+        if (!isThumb(img)) return;
+        var list = thumbs();
+        var index = list.indexOf(img);
+        if (index < 0) return;
+        e.preventDefault(); e.stopPropagation();
+        var src = img.currentSrc || img.src;
+        fetch(src).then(function(r){ return r.blob(); }).then(function(blob){
+          if (!blob || (blob.type && blob.type.indexOf('image/') !== 0)) throw new Error('bukan gambar');
+          return blob.arrayBuffer().then(function(buf){
+            send({t:'cropImage', index:index, mime:blob.type || 'image/jpeg', data:b64(buf)});
+          });
+        }).catch(function(){ send({t:'toast', text:'Gagal membaca gambar untuk crop.'}); });
+      } catch(err) {}
+    }, true);
+    function findFileInput(){
+      var inputs = Array.prototype.slice.call(document.querySelectorAll('input[type="file"]'));
+      for (var i = 0; i < inputs.length; i++) {
+        var acc = (inputs[i].getAttribute('accept') || '').toLowerCase();
+        if (!acc || acc.indexOf('image') >= 0 || acc.indexOf('*/*') >= 0) return inputs[i];
+      }
+      return inputs[0] || null;
+    }
+    function findRemove(img){
+      var n = img;
+      for (var i = 0; i < 6 && n; i++, n = n.parentElement) {
+        if (!n.querySelectorAll) continue;
+        var btns = n.querySelectorAll('button,[role="button"]');
+        for (var j = 0; j < btns.length; j++) {
+          var label = ((btns[j].getAttribute('aria-label') || '') + ' ' +
+            (btns[j].getAttribute('title') || '') + ' ' + (btns[j].textContent || '')).toLowerCase();
+          if (/remove|delete|hapus|close|tutup|×|✕/.test(label)) return btns[j];
+        }
+        // Jangan naik sampai composer utuh: tombol kirim bukan tombol hapus.
+        if (n.querySelector && n.querySelector('textarea,[contenteditable="true"]')) break;
+      }
+      return null;
+    }
+    // Dipanggil native setelah crop selesai. Gagal aman: input file dan
+    // tombol hapus dicek DULU sebelum lampiran asli disentuh, jadi bila
+    // layout berubah lampiran asli tetap utuh dan tidak ada duplikat.
+    window.__mhReplaceAttachment = function(index, dataB64, mime, name){
+      try {
+        var list = thumbs();
+        var img = list[index] || list[0];
+        if (!img) return 'no_thumb';
+        var input = findFileInput();
+        if (!input) return 'no_input';
+        var remove = findRemove(img);
+        if (!remove) return 'no_remove';
+        var bin = atob(dataB64), bytes = new Uint8Array(bin.length);
+        for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        var file = new File([bytes], name || 'crop.jpg', {type: mime || 'image/jpeg'});
+        remove.click();
+        setTimeout(function(){
+          try {
+            var dt = new DataTransfer();
+            dt.items.add(file);
+            input.files = dt.files;
+            input.dispatchEvent(new Event('input', {bubbles:true}));
+            input.dispatchEvent(new Event('change', {bubbles:true}));
+          } catch(e) { send({t:'toast', text:'Gagal memasang hasil crop.'}); }
+        }, 350);
+        return 'ok';
+      } catch(e) { return 'error'; }
+    };
+    window.__mhCropTest = { isThumb: isThumb, composerOf: composerOf };
+  } catch(e) {}
+})();
+""".trimIndent()
+
 private val BRIDGE_JS = """
 (function(){
   if (window.__museHub) return;
@@ -661,6 +784,9 @@ object Hub {
     var onUserPageInteraction: ((Int) -> Unit)? = null
     /** Popup browser kerja tap "← Chat": UI kembali ke chat, halaman agent tetap hidup. */
     var onWorkPopupBackToChat: ((Int) -> Unit)? = null
+    /** User klik thumbnail gambar di typing box chat: buka crop native.
+     *  (accountId, webView chat, bytes gambar, mime, index thumbnail) */
+    var onCropImageRequest: ((Int, WebView, ByteArray, String, Int) -> Unit)? = null
     /** Akun yang browser kerjanya sedang dilihat user (-1 = sedang di chat). */
     @Volatile var workBrowserVisibleAccountId: Int = -1
     var visibleAccountId: Int = -1
@@ -991,6 +1117,7 @@ object Hub {
                     view.evaluateJavascript(LAYOUT_FIX_JS, null)
                     view.evaluateJavascript(FOCUS_GUARD_JS, null)
                     view.evaluateJavascript(COMPOSER_FIX_JS, null)
+                    view.evaluateJavascript(CROP_JS, null)
                 }
             }
         }
@@ -1898,6 +2025,21 @@ object Hub {
         lastUserGestureAt = System.currentTimeMillis()
     }
 
+    /** Ganti lampiran thumbnail [index] di typing box dengan hasil crop.
+     *  JS gagal aman (lampiran asli utuh) bila layout chat berubah. */
+    fun replaceAttachment(webView: WebView, index: Int, jpeg: ByteArray, onResult: (String) -> Unit) {
+        val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
+        val js = "window.__mhReplaceAttachment ? " +
+            "window.__mhReplaceAttachment($index, '$b64', 'image/jpeg', 'crop.jpg') : 'no_hook'"
+        mainHandler.post {
+            try {
+                webView.evaluateJavascript(js) { v ->
+                    onResult(v?.trim('"') ?: "error")
+                }
+            } catch (_: Exception) { onResult("error") }
+        }
+    }
+
     /**
      * Jalur cadangan bridge: JavascriptInterface terdeliver ke semua frame,
      * termasuk iframe artifact sandbox blob: berorigin opaque yang mungkin
@@ -2017,6 +2159,24 @@ object Hub {
                             toast(app, "Gagal membuka menu cetak: ${e.message ?: ""}")
                         }
                     }
+                }
+                "cropImage" -> {
+                    // Hanya thumbnail typing box chat muse.ai yang diklik
+                    // user sendiri; browser kerja agent tidak ikut.
+                    val pageHost = try { Uri.parse(webView.url ?: "").host?.lowercase() } catch (_: Exception) { null }
+                    val chatId = chatViews.entries.firstOrNull { it.value === webView }?.key
+                    if (!gesture || chatId == null ||
+                        !(pageHost == "muse.ai" || pageHost?.endsWith(".muse.ai") == true)) return
+                    if (!toolsRateOk("$originKey|cropImage", 12)) return
+                    val mime = o.optString("mime").lowercase()
+                    if (!mime.startsWith("image/")) return
+                    val bytes = Base64.decode(o.optString("data"), Base64.DEFAULT)
+                    if (bytes.isEmpty() || bytes.size > 25_000_000) {
+                        toast(app, "Gambar terlalu besar untuk crop.")
+                        return
+                    }
+                    val index = o.optInt("index", 0).coerceAtLeast(0)
+                    mainHandler.post { onCropImageRequest?.invoke(chatId, webView, bytes, mime, index) }
                 }
                 "toast" -> {
                     if (!toolsRateOk("$originKey|toast", 6)) return

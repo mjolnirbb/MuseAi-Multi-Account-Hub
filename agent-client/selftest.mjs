@@ -587,6 +587,61 @@ try {
   assert.equal(fileInput.clicked, 1);
   ok("hook chooser: klik input file tertangkap, label dicegah, uninstall pulih");
 
+  // --- crop thumbnail + kalibrasi ikon globe (batch Build berikutnya) ---
+  {
+    const hubKt = fs.readFileSync(
+      new URL("../app/src/main/java/com/example/musehub/Hub.kt", import.meta.url), "utf8");
+    const mainKt = fs.readFileSync(
+      new URL("../app/src/main/java/com/example/musehub/MainActivity.kt", import.meta.url), "utf8");
+    // Ikon globe: kalibrasi screenshot (turun 4dp, kiri 6dp, glyph kecil).
+    assert.ok(mainKt.includes("topMargin = dp(12); marginEnd = dp(98)"), "posisi ikon globe terkalibrasi");
+    assert.ok(mainKt.includes("setPadding(dp(10), dp(10), dp(10), dp(10))"), "glyph globe diperkecil");
+    // Crop hanya dari klik thumbnail, bukan dari file chooser.
+    assert.ok(hubKt.includes("cropImage"), "aksi cropImage ada");
+    const m = hubKt.match(/private val CROP_JS = """([\s\S]*?)"""\.trimIndent\(\)/);
+    assert.ok(m, "CROP_JS ditemukan di Hub.kt");
+    const listeners = {};
+    const composer = {
+      parentElement: null,
+      querySelector: (sel) => (sel.includes("textarea") ? {} : null),
+      querySelectorAll: () => [],
+    };
+    function fakeImg(top, width, src, parent) {
+      return {
+        tagName: "IMG", src, currentSrc: src, parentElement: parent,
+        getBoundingClientRect: () => ({ top, width, height: width }),
+        closest: () => null,
+      };
+    }
+    const thumb = fakeImg(700, 64, "blob:https://muse.ai/x", composer);
+    const avatar = fakeImg(40, 64, "blob:https://muse.ai/y", composer);
+    const big = fakeImg(700, 300, "blob:https://muse.ai/z", composer);
+    const sandbox = {
+      location: { hostname: "muse.ai" },
+      innerHeight: 800,
+      document: {
+        addEventListener: (type, fn, capture) => { listeners[type + ":" + capture] = fn; },
+        querySelectorAll: (sel) => (sel === "img" ? [thumb] : []),
+      },
+      fetch: () => Promise.reject(new Error("no")),
+      MuseToolsNative: { postMessage: () => {} },
+      console, setTimeout, Promise, Array, RegExp, Error, Date, Uint8Array, File: class {}, DataTransfer: class {}, Event: class {},
+      atob: (s) => Buffer.from(s, "base64").toString("binary"),
+      btoa: (s) => Buffer.from(s, "binary").toString("base64"),
+    };
+    sandbox.window = sandbox;
+    vm.createContext(sandbox);
+    vm.runInContext(m[1], sandbox);
+    assert.equal(sandbox.__mhCropTest.isThumb(thumb), true, "thumbnail typing box dikenali");
+    assert.equal(sandbox.__mhCropTest.isThumb(avatar), false, "avatar header tidak ikut crop");
+    assert.equal(sandbox.__mhCropTest.isThumb(big), false, "gambar besar chat tidak ikut crop");
+    // Gagal aman: tanpa tombol hapus/input, lampiran asli tidak disentuh.
+    assert.equal(
+      sandbox.__mhReplaceAttachment(0, Buffer.from("x").toString("base64"), "image/jpeg", "crop.jpg"),
+      "no_input");
+    ok("crop thumbnail: deteksi typing box, avatar/gambar chat aman, gagal tanpa merusak");
+  }
+
   console.log(`\nSELFTEST LULUS (${passed} grup pemeriksaan)`);
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });

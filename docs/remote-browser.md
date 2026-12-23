@@ -236,6 +236,16 @@ Mode background tidak mengubah protokol/relay (1.3) maupun keamanan
   Browser hilang saat browser kerja sedang dibuka atau halaman
   kerjanya sudah tidak ada/ditutup. Aturan pill tidak berubah: pill
   hanya tampil selama browser dioperasikan agent.
+- **Crop gambar dari thumbnail typing box.** Pilih gambar seperti biasa
+  (bisa langsung kirim tanpa crop). Bila thumbnail gambar di kotak ketik
+  diklik, muncul layar crop native ringan: geser kotak/sudut, pinch,
+  mode Bebas atau 1:1, Batal/Selesai. Hasil crop (JPEG maks sisi 2048)
+  menggantikan lampiran di typing box, lalu kirim seperti biasa.
+  Pendeteksi thumbnail disisipkan di halaman chat muse.ai dan rapuh
+  terhadap perubahan layout chat: bila thumbnail/composer/tombol hapus/
+  input file tidak dikenali, klik dibiarkan atau penggantian dibatalkan
+  dengan lampiran asli tetap utuh, tanpa duplikat. Lampiran non-gambar
+  dan browser kerja agent tidak ikut.
 - **Selama pause:** perintah browser dan `switch_account` ditolak dengan
   error **`paused_by_user: ...`**; `status`, `list_accounts`, dan
   `release` tetap boleh. Agent yang kena `paused_by_user` harus berhenti

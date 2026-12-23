@@ -260,6 +260,9 @@ class MainActivity : Activity() {
         // (lingkaran putih telepon di kanan atas area chat, gift di kanannya).
         // Diikat ke kanan container dengan margin tetap selebar gift+call+
         // celahnya, sejajar baris ikon itu, jadi tidak menggeser deretan
+        // Kalibrasi dari screenshot HP Jasa (Build #67): ikon digeser
+        // turun 4dp dan kiri 6dp, glyph diperkecil (padding 10dp),
+        // agar lingkaran/glyph/jarak globe->call sama dengan call->gift.
         // slot/header MuseHub. Ukuran, lingkaran latar, dan tema sama
         // dengan ikon call (terang/gelap mengikuti tema aplikasi).
         browserButton = ImageButton(this).apply {
@@ -272,13 +275,13 @@ class MainActivity : Activity() {
             }
             elevation = dp(3).toFloat()
             contentDescription = "Buka browser kerja slot ini"
-            setPadding(dp(7), dp(7), dp(7), dp(7))
+            setPadding(dp(10), dp(10), dp(10), dp(10))
             setOnClickListener { onBrowserButtonClicked() }
         }
         container.addView(
             browserButton,
             FrameLayout.LayoutParams(dp(36), dp(36), Gravity.TOP or Gravity.END)
-                .apply { topMargin = dp(8); marginEnd = dp(92) }
+                .apply { topMargin = dp(12); marginEnd = dp(98) }
         )
 
         root.addView(header, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
@@ -312,6 +315,9 @@ class MainActivity : Activity() {
                 }
                 else -> launchFileChooser(callback, params)
             }
+        }
+        Hub.onCropImageRequest = { _, webView, bytes, _, index ->
+            runOnUiThread { showCropDialog(webView, bytes, index) }
         }
         Hub.onPermissionRequest = { req -> handleWebPermission(req) }
         Hub.onGeolocationRequest = { origin, callback -> handleGeolocation(origin, callback) }
@@ -367,6 +373,217 @@ class MainActivity : Activity() {
         }
         handleIntent(intent)
         AppUpdater.checkInBackground(this)
+    }
+
+    // --- Crop gambar ringan -------------------------------------------------
+    // Alur: pilih gambar -> thumbnail di typing box -> klik thumbnail ->
+    // dialog crop ini -> hasil mengganti lampiran. Tidak diklik = kirim
+    // biasa tanpa perubahan. Tanpa library: Canvas + sentuhan bawaan.
+
+    private inner class CropView(context: Context, val bitmap: android.graphics.Bitmap) : View(context) {
+        var square = false
+            set(v) { field = v; if (v) makeSquare(); invalidate() }
+        private val imgRect = android.graphics.RectF()
+        private val crop = android.graphics.RectF()
+        private var dragCorner = -1 // 0 TL 1 TR 2 BL 3 BR, 4 = geser kotak
+        private var lastX = 0f; private var lastY = 0f
+        private val dimPaint = android.graphics.Paint().apply { color = Color.argb(140, 0, 0, 0) }
+        private val linePaint = android.graphics.Paint().apply {
+            color = Color.WHITE; style = android.graphics.Paint.Style.STROKE; strokeWidth = dp(2).toFloat()
+        }
+        private val handlePaint = android.graphics.Paint().apply { color = Color.WHITE }
+        private val scaleDetector = android.view.ScaleGestureDetector(context,
+            object : android.view.ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(d: android.view.ScaleGestureDetector): Boolean {
+                    val cx = crop.centerX(); val cy = crop.centerY()
+                    var w = crop.width() * d.scaleFactor
+                    var h = crop.height() * d.scaleFactor
+                    w = w.coerceIn(dp(48).toFloat(), imgRect.width())
+                    h = if (square) w else h.coerceIn(dp(48).toFloat(), imgRect.height())
+                    crop.set(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
+                    clampCrop(); invalidate(); return true
+                }
+            })
+
+        override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+            super.onSizeChanged(w, h, ow, oh)
+            val scale = minOf(w.toFloat() / bitmap.width, h.toFloat() / bitmap.height)
+            val dw = bitmap.width * scale; val dh = bitmap.height * scale
+            imgRect.set((w - dw) / 2, (h - dh) / 2, (w + dw) / 2, (h + dh) / 2)
+            if (crop.isEmpty) {
+                val ix = imgRect.width() * 0.08f; val iy = imgRect.height() * 0.08f
+                crop.set(imgRect.left + ix, imgRect.top + iy, imgRect.right - ix, imgRect.bottom - iy)
+                if (square) makeSquare()
+            }
+        }
+
+        private fun makeSquare() {
+            if (crop.isEmpty) return
+            val side = minOf(crop.width(), crop.height())
+            val cx = crop.centerX(); val cy = crop.centerY()
+            crop.set(cx - side / 2, cy - side / 2, cx + side / 2, cy + side / 2)
+            clampCrop()
+        }
+
+        private fun clampCrop() {
+            val min = dp(48).toFloat()
+            if (crop.width() < min) crop.right = crop.left + min
+            if (crop.height() < min) crop.bottom = crop.top + min
+            if (crop.left < imgRect.left) crop.offset(imgRect.left - crop.left, 0f)
+            if (crop.top < imgRect.top) crop.offset(0f, imgRect.top - crop.top)
+            if (crop.right > imgRect.right) crop.offset(imgRect.right - crop.right, 0f)
+            if (crop.bottom > imgRect.bottom) crop.offset(0f, imgRect.bottom - crop.bottom)
+            crop.left = maxOf(crop.left, imgRect.left); crop.top = maxOf(crop.top, imgRect.top)
+            crop.right = minOf(crop.right, imgRect.right); crop.bottom = minOf(crop.bottom, imgRect.bottom)
+        }
+
+        override fun onDraw(canvas: android.graphics.Canvas) {
+            super.onDraw(canvas)
+            canvas.drawColor(Color.BLACK)
+            canvas.drawBitmap(bitmap, null, imgRect, null)
+            // Gelapkan area di luar kotak crop.
+            canvas.drawRect(imgRect.left, imgRect.top, imgRect.right, crop.top, dimPaint)
+            canvas.drawRect(imgRect.left, crop.bottom, imgRect.right, imgRect.bottom, dimPaint)
+            canvas.drawRect(imgRect.left, crop.top, crop.left, crop.bottom, dimPaint)
+            canvas.drawRect(crop.right, crop.top, imgRect.right, crop.bottom, dimPaint)
+            canvas.drawRect(crop, linePaint)
+            val r = dp(7).toFloat()
+            listOf(crop.left to crop.top, crop.right to crop.top,
+                crop.left to crop.bottom, crop.right to crop.bottom)
+                .forEach { (x, y) -> canvas.drawCircle(x, y, r, handlePaint) }
+        }
+
+        override fun onTouchEvent(e: android.view.MotionEvent): Boolean {
+            scaleDetector.onTouchEvent(e)
+            when (e.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    lastX = e.x; lastY = e.y
+                    val corners = listOf(crop.left to crop.top, crop.right to crop.top,
+                        crop.left to crop.bottom, crop.right to crop.bottom)
+                    dragCorner = corners.indexOfFirst {
+                        kotlin.math.hypot(e.x - it.first, e.y - it.second) < dp(36)
+                    }
+                    if (dragCorner < 0 && crop.contains(e.x, e.y)) dragCorner = 4
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                }
+                android.view.MotionEvent.ACTION_MOVE -> {
+                    if (e.pointerCount > 1) return true // pinch ditangani detector
+                    val dx = e.x - lastX; val dy = e.y - lastY
+                    lastX = e.x; lastY = e.y
+                    when (dragCorner) {
+                        0 -> { crop.left += dx; crop.top += dy }
+                        1 -> { crop.right += dx; crop.top += dy }
+                        2 -> { crop.left += dx; crop.bottom += dy }
+                        3 -> { crop.right += dx; crop.bottom += dy }
+                        4 -> crop.offset(dx, dy)
+                    }
+                    if (square && dragCorner in 0..3) {
+                        val side = maxOf(crop.width(), crop.height())
+                        if (dragCorner == 0 || dragCorner == 2) crop.left = crop.right - side
+                        else crop.right = crop.left + side
+                        if (dragCorner == 0 || dragCorner == 1) crop.top = crop.bottom - side
+                        else crop.bottom = crop.top + side
+                    }
+                    clampCrop(); invalidate()
+                }
+                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> dragCorner = -1
+            }
+            return true
+        }
+
+        /** Hasil crop sebagai JPEG terkompres seperlunya (maks sisi 2048). */
+        fun croppedJpeg(): ByteArray? {
+            if (imgRect.width() <= 0 || crop.isEmpty) return null
+            val sx = bitmap.width / imgRect.width(); val sy = bitmap.height / imgRect.height()
+            val x = ((crop.left - imgRect.left) * sx).toInt().coerceIn(0, bitmap.width - 1)
+            val y = ((crop.top - imgRect.top) * sy).toInt().coerceIn(0, bitmap.height - 1)
+            val w = (crop.width() * sx).toInt().coerceIn(1, bitmap.width - x)
+            val h = (crop.height() * sy).toInt().coerceIn(1, bitmap.height - y)
+            var out = android.graphics.Bitmap.createBitmap(bitmap, x, y, w, h)
+            val maxSide = maxOf(out.width, out.height)
+            if (maxSide > 2048) {
+                val f = 2048f / maxSide
+                out = android.graphics.Bitmap.createScaledBitmap(
+                    out, (out.width * f).toInt().coerceAtLeast(1),
+                    (out.height * f).toInt().coerceAtLeast(1), true)
+            }
+            val bos = java.io.ByteArrayOutputStream()
+            out.compress(android.graphics.Bitmap.CompressFormat.JPEG, 88, bos)
+            return bos.toByteArray()
+        }
+    }
+
+    private fun decodeForCrop(bytes: ByteArray): android.graphics.Bitmap? {
+        return try {
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            var sample = 1
+            while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 2048) sample *= 2
+            val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+            var bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                ?: return null
+            // Hormati orientasi EXIF foto kamera.
+            try {
+                val exif = android.media.ExifInterface(java.io.ByteArrayInputStream(bytes))
+                val deg = when (exif.getAttributeInt(
+                    android.media.ExifInterface.TAG_ORIENTATION,
+                    android.media.ExifInterface.ORIENTATION_NORMAL)) {
+                    android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                    android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                    android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                    else -> 0f
+                }
+                if (deg != 0f) {
+                    val m = android.graphics.Matrix().apply { postRotate(deg) }
+                    bmp = android.graphics.Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+                }
+            } catch (_: Exception) { }
+            bmp
+        } catch (_: Exception) { null }
+    }
+
+    private fun showCropDialog(webView: android.webkit.WebView, bytes: ByteArray, index: Int) {
+        if (isFinishing || isDestroyed) return
+        val bmp = decodeForCrop(bytes)
+        if (bmp == null) { toast("Gambar tidak bisa dibaca untuk crop.", false); return }
+        val cropView = CropView(this, bmp)
+        val modeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(6), dp(8), dp(2))
+        }
+        val freeBtn = Button(this).apply { text = "Bebas" }
+        val squareBtn = Button(this).apply { text = "1:1" }
+        fun markMode() {
+            freeBtn.alpha = if (cropView.square) 0.5f else 1f
+            squareBtn.alpha = if (cropView.square) 1f else 0.5f
+        }
+        freeBtn.setOnClickListener { cropView.square = false; markMode() }
+        squareBtn.setOnClickListener { cropView.square = true; markMode() }
+        modeRow.addView(freeBtn); modeRow.addView(squareBtn); markMode()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(cropView, LinearLayout.LayoutParams(MATCH_PARENT, dp(420)))
+            addView(modeRow)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Crop gambar")
+            .setView(box)
+            .setNegativeButton("Batal", null)
+            .setPositiveButton("Selesai") { _, _ ->
+                val jpeg = cropView.croppedJpeg()
+                if (jpeg == null) toast("Crop gagal.", false)
+                else Hub.replaceAttachment(webView, index, jpeg) { result ->
+                    runOnUiThread {
+                        toast(
+                            if (result == "ok") "Hasil crop terpasang, tinggal kirim."
+                            else "Hasil crop gagal dipasang, lampiran asli tetap utuh.",
+                            false
+                        )
+                    }
+                }
+            }
+            .show()
     }
 
     private fun launchFileChooser(
