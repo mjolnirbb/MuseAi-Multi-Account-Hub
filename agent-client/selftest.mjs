@@ -609,7 +609,7 @@ try {
     function fakeImg(top, width, src, parent) {
       return {
         tagName: "IMG", src, currentSrc: src, parentElement: parent,
-        getBoundingClientRect: () => ({ top, width, height: width }),
+        getBoundingClientRect: () => ({ top, left: 20, right: 20 + width, bottom: top + width, width, height: width }),
         closest: () => null,
       };
     }
@@ -635,6 +635,18 @@ try {
     assert.equal(sandbox.__mhCropTest.isThumb(thumb), true, "thumbnail typing box dikenali");
     assert.equal(sandbox.__mhCropTest.isThumb(avatar), false, "avatar header tidak ikut crop");
     assert.equal(sandbox.__mhCropTest.isThumb(big), false, "gambar besar chat tidak ikut crop");
+    // Klik nyata mengenai overlay di atas img: deteksi dari titik klik.
+    const overlay = { tagName: "DIV", parentElement: composer, closest: () => null,
+      getAttribute: () => null, textContent: "" };
+    assert.equal(sandbox.__mhCropTest.thumbAtPoint(50, 730, overlay), thumb,
+      "klik overlay di atas thumbnail membuka crop");
+    assert.equal(sandbox.__mhCropTest.thumbAtPoint(300, 730, overlay), null,
+      "klik di luar thumbnail tidak membuka crop");
+    const removeBtn = { tagName: "BUTTON", parentElement: composer, closest: () => null,
+      getAttribute: (k) => (k === "aria-label" ? "Remove attachment" : null), textContent: "",
+      getBoundingClientRect: () => ({ top: 700, left: 70, right: 94, bottom: 724, width: 24, height: 24 }) };
+    assert.equal(sandbox.__mhCropTest.thumbAtPoint(80, 710, removeBtn), null,
+      "tombol hapus lampiran tidak direbut crop");
     // Gagal aman: tanpa tombol hapus/input, lampiran asli tidak disentuh.
     assert.equal(
       sandbox.__mhReplaceAttachment(0, Buffer.from("x").toString("base64"), "image/jpeg", "crop.jpg"),

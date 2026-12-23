@@ -343,23 +343,64 @@ private val CROP_JS = """
     }
     function composerOf(el){
       var n = el;
-      for (var i = 0; i < 8 && n; i++, n = n.parentElement) {
-        if (n.querySelector && n.querySelector('textarea,[contenteditable="true"],[contenteditable=""]')) return n;
+      for (var i = 0; i < 12 && n; i++, n = n.parentElement) {
+        if (n.querySelector && n.querySelector(
+          'textarea,[contenteditable="true"],[contenteditable=""],[role="textbox"],input[type="text"]')) return n;
       }
       return null;
     }
+    function srcOf(el){
+      if (!el) return '';
+      if (el.tagName === 'IMG') return el.currentSrc || el.src || '';
+      try {
+        var bg = (window.getComputedStyle ? getComputedStyle(el).backgroundImage : '') || '';
+        var m = bg.match(/url\(["']?((?:blob:|data:image\/|https?:)[^"')]+)["']?\)/);
+        return m ? m[1] : '';
+      } catch(e) { return ''; }
+    }
     function isThumb(img){
-      if (!img || img.tagName !== 'IMG') return false;
+      if (!img || !img.getBoundingClientRect) return false;
       var r = img.getBoundingClientRect();
-      if (r.width < 24 || r.width > 160 || r.height < 24 || r.height > 160) return false;
+      if (r.width < 24 || r.width > 240 || r.height < 24 || r.height > 240) return false;
       // Thumbnail lampiran ada di typing box bawah, bukan avatar/header/chat.
-      if (r.top < window.innerHeight - 460) return false;
+      if (r.top < window.innerHeight - 620) return false;
       if (!composerOf(img)) return false;
-      var src = img.currentSrc || img.src || '';
-      return /^(blob:|data:image\/|https?:)/.test(src);
+      return /^(blob:|data:image\/|https?:)/.test(srcOf(img));
     }
     function thumbs(){
-      return Array.prototype.filter.call(document.querySelectorAll('img'), isThumb);
+      var imgs = Array.prototype.filter.call(document.querySelectorAll('img'), isThumb);
+      if (imgs.length) return imgs;
+      // Fallback: thumbnail dirender sebagai background-image, bukan <img>.
+      return Array.prototype.filter.call(
+        document.querySelectorAll('div,span,button,[role="button"]'), isThumb);
+    }
+    function isRemoveTarget(el){
+      var n = el;
+      for (var i = 0; i < 4 && n; i++, n = n.parentElement) {
+        var label = ((n.getAttribute && (n.getAttribute('aria-label') || '')) + ' ' +
+          (n.getAttribute && (n.getAttribute('title') || '')) + ' ' +
+          (n.tagName === 'BUTTON' || (n.getAttribute && n.getAttribute('role') === 'button')
+            ? (n.textContent || '') : '')).toLowerCase();
+        if (/remove|delete|hapus|close|tutup|×|✕/.test(label)) return true;
+        if (n.tagName === 'BUTTON' || (n.getAttribute && n.getAttribute('role') === 'button')) {
+          // Tombol kecil di pojok thumbnail = hapus; jangan rebut kliknya.
+          var r = n.getBoundingClientRect ? n.getBoundingClientRect() : null;
+          if (r && r.width <= 44 && r.height <= 44) return true;
+        }
+      }
+      return false;
+    }
+    // Klik nyata sering mengenai overlay/div di atas <img>, jadi
+    // e.target.closest('img') kosong. Cari thumbnail dari titik klik.
+    function thumbAtPoint(x, y, target){
+      if (isRemoveTarget(target)) return null;
+      var list = thumbs();
+      for (var i = 0; i < list.length; i++) {
+        var r = list[i].getBoundingClientRect();
+        if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return list[i];
+      }
+      var img = target && target.closest ? target.closest('img') : null;
+      return isThumb(img) ? img : null;
     }
     function b64(buf){
       var bytes = new Uint8Array(buf), out = '', chunk = 0x8000;
@@ -371,13 +412,13 @@ private val CROP_JS = """
     document.addEventListener('click', function(e){
       try {
         if (!e.isTrusted) return;
-        var img = e.target && e.target.closest ? e.target.closest('img') : null;
-        if (!isThumb(img)) return;
+        var img = thumbAtPoint(e.clientX, e.clientY, e.target);
+        if (!img) return;
         var list = thumbs();
         var index = list.indexOf(img);
         if (index < 0) return;
         e.preventDefault(); e.stopPropagation();
-        var src = img.currentSrc || img.src;
+        var src = srcOf(img);
         fetch(src).then(function(r){ return r.blob(); }).then(function(blob){
           if (!blob || (blob.type && blob.type.indexOf('image/') !== 0)) throw new Error('bukan gambar');
           return blob.arrayBuffer().then(function(buf){
@@ -437,7 +478,7 @@ private val CROP_JS = """
         return 'ok';
       } catch(e) { return 'error'; }
     };
-    window.__mhCropTest = { isThumb: isThumb, composerOf: composerOf };
+    window.__mhCropTest = { isThumb: isThumb, composerOf: composerOf, thumbAtPoint: thumbAtPoint, isRemoveTarget: isRemoveTarget };
   } catch(e) {}
 })();
 """.trimIndent()
