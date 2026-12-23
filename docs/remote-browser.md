@@ -61,8 +61,10 @@ Prinsip yang disetujui user:
   hasil klik di halaman juga tercatat) serta meng-upload file dari mesin
   agent ke input file halaman (`upload_begin`/`upload_chunk`/
   `upload_commit`, chunk 512 KB, maks 50 MB, verifikasi SHA-256; mode
-  chooser mengisi file-chooser halaman otomatis, mode input memasang
-  langsung ke `input[type=file]` maks 25 MB). Perintah file tunduk pada
+  chooser menangkap klik agent menuju input file dan memasang file armed
+  otomatis tanpa picker manual — klik JS tidak membuka chooser WebView
+  background — mode input memasang langsung ke `input[type=file]` maks
+  25 MB). Perintah file tunduk pada
   pause, lock slot, dan batas keras yang sama.
 - Kebijakan ditegakkan di app (lihat 4.5): agent boleh mengisi
   password/OTP dan menyelesaikan CAPTCHA langsung; checkout/pembayaran
@@ -623,7 +625,8 @@ setelah user update app:
       peran+nama (termasuk sinonim ID/EN) dan berdasarkan nomor/ref
       jalan; ref setelah navigasi ditolak `stale_ref` tanpa mengklik
       elemen lain; nama ambigu ditolak dengan daftar kandidat tanpa
-      mengklik; konteks membedakan tombol bernama sama; auto-wait
+      mengklik; konteks kartu/baris (judul/link + harga) membedakan tombol
+      bernama sama, mis. "Add to cart" per produk; auto-wait
       menunggu elemen yang muncul terlambat dan `timeout_wait`
       melaporkan keadaan terakhir; klik semantik checkout dan isi field
       kartu memicu dialog approval pembayaran.
@@ -633,8 +636,9 @@ setelah user update app:
       release dan bisa dimatikan di pengaturan Kendali Browser.
 - [ ] Jembatan file: `download` menyimpan file ke Downloads HP dan
       `download_status` mencapai `successful`; unduhan hasil klik di
-      halaman muncul di `downloads`; `upload --file` mode chooser mengisi
-      file-chooser halaman tanpa picker manual; mode input memasang ke
+      halaman muncul di `downloads`; `upload --file` mode chooser lalu klik
+      tombol upload/input file memasang file tanpa picker manual (hasil
+      klik memuat `upload.state:"consumed"`); mode input memasang ke
       `input[type=file]` yang benar dan gagal jelas bila ambigu; file
       >50 MB dan ekstensi executable ditolak.
 - [ ] Dua agent approved bersamaan: WebView yang dikunci agent A tidak bisa

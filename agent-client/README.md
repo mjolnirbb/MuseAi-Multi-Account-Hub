@@ -117,10 +117,13 @@ Pencocokan berlapis dan longgar (huruf besar-kecil, spasi, tanda baca,
 substring, sinonim umum ID/EN seperti simpan/save, hapus/delete,
 masuk/login, bayar/pay): teks terlihat → `aria-label`/label form →
 placeholder → `title`/`alt` → `data-testid`/`name`/`id` → teks konteks
-sekitar (baris/item/form yang sama). Bila beberapa kandidat sama kuat,
-perintah gagal dengan error `ambiguous: ...` berisi daftar kandidat dan
-**tidak ada yang diklik** — persempit dengan `context` (mis. nama produk
-di baris yang sama), `role`, atau pakai `ref` dari snapshot. Tidak
+sekitar. Konteks diambil dari ancestor bermakna terdekat (kartu produk,
+baris, item daftar, grup form — termasuk kartu `<div>` biasa), berisi
+judul/link + harga + awal teks kartu, maks ~220 char. Bila beberapa
+kandidat sama kuat, perintah gagal dengan error `ambiguous: ...` berisi
+daftar kandidat dan **tidak ada yang diklik** — persempit dengan
+`context` (mis. nama produk atau harga di kartu yang sama; urutan kata
+bebas), `role`, atau pakai `ref` dari snapshot. Tidak
 ditemukan juga gagal jelas (`not_found`). Hasil aksi memuat elemen yang
 kena, skor/sumber cocoknya, dan `verification` (URL/judul sebelum-sesudah,
 dialog terlihat) — perubahan teramati, bukan klaim tujuan pasti tercapai.
@@ -154,10 +157,14 @@ dan timeout client untuk `semantic_act` otomatis menunggu dialog itu.
   dibersihkan (basename aman); ekstensi executable (apk/exe/sh/…)
   ditolak app. Dua mode pasang:
   - `chooser` (default): file di-arm di HP selama 5 menit; klik tombol
-    upload halaman berikutnya membuka file-chooser yang **langsung
-    terisi file agent** — user tidak memilih file manual. Bila `accept`
-    halaman tidak cocok, chooser dijawab kosong dan `upload_status`
-    menunjukkan `state:"error"` + alasannya.
+    upload / label / input file halaman berikutnya (`click` atau
+    `semantic_act`) **langsung memasang file agent** — user tidak memilih
+    file manual. Klik JS pada input file tidak membuka chooser WebView
+    background, jadi app menangkap klik menuju input file itu dan
+    memasang file armed secara otomatis (hasil klik memuat field
+    `upload`); `upload --file X --mode chooser --selector '...'` memicu
+    klik selector itu sekalian. Bila `accept` halaman tidak cocok,
+    `upload_status` menunjukkan `state:"error"` + alasannya.
   - `input`: file dipasang langsung ke `input[type=file]` (maks
     **25 MB**) — sebutkan `--selector`, atau halaman harus punya tepat
     satu input file; bila ambigu/tidak ada, perintah gagal dengan daftar

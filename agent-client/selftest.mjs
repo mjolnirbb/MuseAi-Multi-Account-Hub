@@ -13,11 +13,13 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import vm from "node:vm";
 
 import {
   COMMANDS,
   MuseHubAgent,
   checkSeqTs,
+  contextMatchesSemantic,
   decryptMessage,
   deriveSharedKey,
   describeDeviceError,
@@ -421,6 +423,169 @@ try {
   assert.match(describeDeviceError("stale_ref: ref 1.3 basi"), /semantic_snapshot/);
   assert.match(describeDeviceError("timeout_wait: belum siap"), /waitMs/);
   ok("snapshot bernomor: parsing ref + batas auto-wait waitMs");
+
+  // Konteks kartu produk (regresi SauceDemo Build #63): tombol bernama
+  // sama di kartu <div> harus terbedakan oleh nama produk dan harga.
+  // JS semContext yang diuji diekstrak persis dari RemoteControl.kt.
+  const kotlin = fs.readFileSync(
+    new URL("../app/src/main/java/com/example/musehub/RemoteControl.kt", import.meta.url),
+    "utf8",
+  );
+  function extractBetween(begin, end) {
+    const a = kotlin.indexOf(begin);
+    const b = kotlin.indexOf(end);
+    assert.ok(a >= 0 && b > a, `marker ${begin} tidak ditemukan di RemoteControl.kt`);
+    return kotlin.slice(a + begin.length, b);
+  }
+  const semContextJs = extractBetween("// SEM_CONTEXT_BEGIN", "// SEM_CONTEXT_END");
+  const fakeClean = (t) => String(t ?? "").replace(/\s+/g, " ").trim();
+  const fakeNorm = (v) =>
+    String(v ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().replace(/\s+/g, " ");
+  const semCtx = vm.runInNewContext(
+    `${semContextJs}\n({ semContext, semContextMatches })`,
+    {
+      clean: fakeClean,
+      semNorm: fakeNorm,
+      classStr: (el) => String(el.className || ""),
+      WeakMap,
+    },
+  );
+  function fakeEl({ tag = "DIV", cls = "", text = "", parent = null, headings = [], links = [], interactive = [] }) {
+    return {
+      tagName: tag,
+      id: "",
+      className: cls,
+      innerText: text,
+      textContent: text,
+      parentElement: parent,
+      querySelectorAll(sel) {
+        if (sel.includes("h1")) return headings;
+        if (sel === "a[href]") return links;
+        return interactive;
+      },
+    };
+  }
+  function sauceCard(name, price) {
+    const list = fakeEl({ cls: "inventory_list", text: "x".repeat(500) });
+    const card = fakeEl({
+      cls: "inventory_item",
+      text: `${name} carry.allTheThings() with the sleek, streamlined Sly Pack ` +
+        `that melds uncompromising style with unequaled laptop and tablet protection. ${price} Add to cart`,
+      parent: list,
+      links: [fakeEl({ tag: "A", text: name })],
+      interactive: [1, 2],
+    });
+    const desc = fakeEl({
+      cls: "inventory_item_description",
+      text: card.innerText,
+      parent: card,
+      links: [fakeEl({ tag: "A", text: name })],
+      interactive: [1, 2],
+    });
+    const pricebar = fakeEl({
+      cls: "pricebar",
+      text: `${price} Add to cart`,
+      parent: desc,
+      interactive: [1],
+    });
+    return fakeEl({ tag: "BUTTON", text: "Add to cart", parent: pricebar });
+  }
+  const backpackBtn = sauceCard("Sauce Labs Backpack", "$29.99");
+  const bikeBtn = sauceCard("Sauce Labs Bike Light", "$9.99");
+  const backpackCtx = semCtx.semContext(backpackBtn, new WeakMap());
+  const bikeCtx = semCtx.semContext(bikeBtn, new WeakMap());
+  assert.ok(backpackCtx.includes("Sauce Labs Backpack"), `konteks backpack: ${backpackCtx}`);
+  assert.ok(backpackCtx.includes("$29.99"), `konteks backpack tanpa harga: ${backpackCtx}`);
+  assert.ok(bikeCtx.includes("Sauce Labs Bike Light"));
+  assert.ok(backpackCtx.length <= 220 && bikeCtx.length <= 220);
+  assert.equal(semCtx.semContextMatches(fakeNorm(backpackCtx), fakeNorm("Sauce Labs Backpack")), true);
+  assert.equal(semCtx.semContextMatches(fakeNorm(backpackCtx), fakeNorm("$29.99")), true);
+  assert.equal(semCtx.semContextMatches(fakeNorm(backpackCtx), fakeNorm("Backpack Sauce Labs")), true);
+  assert.equal(semCtx.semContextMatches(fakeNorm(bikeCtx), fakeNorm("Sauce Labs Backpack")), false);
+  // Mirror client: ambiguitas tanpa konteks, tepat satu dengan konteks.
+  const saucePage = [
+    { ref: "1.6", role: "button", name: "Add to cart", nameSource: "visible", context: backpackCtx },
+    { ref: "1.7", role: "button", name: "Add to cart", nameSource: "visible", context: bikeCtx },
+  ];
+  assert.equal(semanticAmbiguity(rankSemanticCandidates(saucePage, "add to cart", { role: "button" })).length, 2);
+  let sauceRanked = rankSemanticCandidates(saucePage, "add to cart",
+    { role: "button", context: "Sauce Labs Backpack" });
+  assert.equal(sauceRanked.length, 1);
+  assert.equal(sauceRanked[0].ref, "1.6");
+  sauceRanked = rankSemanticCandidates(saucePage, "add to cart",
+    { role: "button", context: "$29.99" });
+  assert.equal(sauceRanked.length, 1);
+  assert.equal(sauceRanked[0].ref, "1.6");
+  assert.equal(contextMatchesSemantic("sauce labs backpack 29 99", "backpack sauce labs"), true);
+  ok("konteks kartu produk: nama+harga tertangkap, ambiguitas terbedakan");
+
+  // Hook chooser (regresi upload Build #63): JS install/uninstall persis
+  // dari RemoteControl.kt dijalankan di DOM palsu minimal.
+  const hookInstallJs = extractBetween(
+    "// CHOOSER_HOOK_INSTALL_BEGIN", "// CHOOSER_HOOK_INSTALL_END");
+  const hookUninstallJs = extractBetween(
+    "// CHOOSER_HOOK_UNINSTALL_BEGIN", "// CHOOSER_HOOK_UNINSTALL_END");
+  class FakeInput {
+    constructor(type) {
+      this.tagName = "INPUT";
+      this.type = type;
+      this.name = "";
+      this.id = "";
+      this.multiple = false;
+      this.disabled = false;
+      this.clicked = 0;
+    }
+    getAttribute(name) { return name === "accept" ? ".txt" : ""; }
+    click() { this.clicked++; }
+  }
+  const docListeners = new Map();
+  const hookSandbox = {
+    window: {},
+    HTMLInputElement: FakeInput,
+    document: {
+      addEventListener(type, fn, capture) {
+        docListeners.set(`${type}:${capture}`, fn);
+      },
+      removeEventListener(type, fn, capture) {
+        if (docListeners.get(`${type}:${capture}`) === fn) {
+          docListeners.delete(`${type}:${capture}`);
+        }
+      },
+      contains: () => true,
+    },
+  };
+  hookSandbox.window = hookSandbox; // window.__mhChooserHook di sandbox ini
+  vm.createContext(hookSandbox);
+  assert.equal(vm.runInContext(hookInstallJs, hookSandbox), "installed");
+  assert.equal(vm.runInContext(hookInstallJs, hookSandbox), "already");
+  const fileInput = new FakeInput("file");
+  fileInput.click(); // handler tombol upload memanggil input.click()
+  assert.equal(fileInput.clicked, 0, "klik file input harus ditangkap, bukan chooser");
+  assert.equal(hookSandbox.__mhChooserHook.capture.el, fileInput);
+  assert.equal(hookSandbox.__mhChooserHook.capture.accept, ".txt");
+  // Klik label/input langsung: listener capture mencegah chooser.
+  hookSandbox.__mhChooserHook.capture = null;
+  let prevented = false;
+  let stopped = false;
+  docListeners.get("click:true")({
+    target: fileInput,
+    preventDefault: () => { prevented = true; },
+    stopPropagation: () => { stopped = true; },
+  });
+  assert.equal(prevented, true);
+  assert.equal(stopped, true);
+  assert.equal(hookSandbox.__mhChooserHook.capture.el, fileInput);
+  // Input non-file tidak diganggu.
+  const textInput = new FakeInput("text");
+  textInput.click();
+  assert.equal(textInput.clicked, 1);
+  // Uninstall memulihkan perilaku asli.
+  assert.equal(vm.runInContext(hookUninstallJs, hookSandbox), "removed");
+  assert.equal(hookSandbox.__mhChooserHook, null);
+  assert.equal(docListeners.size, 0);
+  fileInput.click();
+  assert.equal(fileInput.clicked, 1);
+  ok("hook chooser: klik input file tertangkap, label dicegah, uninstall pulih");
 
   console.log(`\nSELFTEST LULUS (${passed} grup pemeriksaan)`);
 } finally {

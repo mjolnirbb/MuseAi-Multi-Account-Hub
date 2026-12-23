@@ -235,6 +235,18 @@ const SEMANTIC_SOURCE_WEIGHTS = {
   placeholder: 88, title: 76, testid: 68, name: 64, id: 60, context: 45,
 };
 
+// Konteks cocok bila frasanya muncul apa adanya, atau semua katanya
+// muncul dengan urutan bebas (mis. "Backpack Sauce Labs" / "$29.99"
+// terhadap konteks kartu "Sauce Labs Backpack ... $29.99").
+export function contextMatchesSemantic(haystack, needle) {
+  if (!needle) return false;
+  if (haystack.includes(needle)) return true;
+  const tokens = needle.split(" ");
+  if (tokens.length < 2) return false;
+  const hay = ` ${haystack} `;
+  return tokens.every((token) => hay.includes(` ${token} `));
+}
+
 export function scoreSemanticCandidate(candidate, query, { role, context, exact = false } = {}) {
   if (role) {
     const wanted = normalizeSemanticName(role).replace(/ /g, "");
@@ -270,7 +282,7 @@ export function scoreSemanticCandidate(candidate, query, { role, context, exact 
       `${candidate.context || ""} ${candidate.name || ""}`,
     );
     const needle = normalizeSemanticName(context);
-    if (!needle || !haystack.includes(needle)) return null;
+    if (!contextMatchesSemantic(haystack, needle)) return null;
     best = { ...best, score: best.score + 15, contextMatched: true };
   }
   return best;
@@ -981,7 +993,9 @@ export class MuseHubAgent extends EventEmitter {
 
   // Upload file lokal ke halaman browser kerja slot ini.
   //   mode "chooser" (default): file di-arm di HP; setelah ini klik tombol
-  //     upload halaman (command "click") dan file-chooser terisi otomatis.
+  //     upload/label/input file halaman ("click"/"semantic_act") dan file
+  //     langsung terpasang otomatis tanpa picker manual. Dengan selector,
+  //     klik pemicunya dilakukan sekalian saat commit.
   //   mode "input": pasang langsung ke input[type=file] (selector, atau
   //     satu-satunya input file di halaman; maks 25 MB).
   // Mengembalikan data upload_commit {uploadId, state, fileName, size, ...}.

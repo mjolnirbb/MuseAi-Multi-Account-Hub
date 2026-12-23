@@ -242,6 +242,11 @@ object RemoteControl {
     // yang menunggu file-chooser halaman berikutnya di browser kerja akun itu.
     private val uploads = ConcurrentHashMap<String, UploadSession>()
     private val armedUploads = ConcurrentHashMap<Int, String>()
+    // WebView tempat hook penangkap klik file-chooser terpasang per akun
+    // (browser kerja utama dan/atau popup), untuk dilepas saat upload
+    // selesai/dibatalkan/release agar halaman kembali normal.
+    private val chooserHookViews =
+        ConcurrentHashMap<Int, MutableSet<WeakReference<WebView>>>()
 
     // Kunci device (dimuat/dibuat malas di thread koneksi, bukan main thread).
     @Volatile private var signPriv: PrivateKey? = null
@@ -499,7 +504,10 @@ object RemoteControl {
         // File upload agent ini dibersihkan, kecuali yang baru saja terpasang
         // ke halaman (WebView masih membacanya; dihapus terjadwal).
         uploads.values.filter { it.agentId == agentId }.forEach { up ->
-            armedUploads.entries.removeAll { it.value == up.uploadId }
+            if (armedUploads[up.accountId] == up.uploadId) {
+                armedUploads.remove(up.accountId)
+                uninstallChooserHooks(up.accountId)
+            }
             if (up.state == "consumed" || up.state == "attached") {
                 scheduleUploadCleanup(up)
             } else {
@@ -1373,9 +1381,18 @@ object RemoteControl {
                         if (args.has("y")) payload.put("y", args.optDouble("y"))
                         val wait = awaitReady(agent, t, "click", args, deadline, 5_000L)
                         val cursorShown = showCursorBeforeAction(agent, t, wait, deadline)
+                        // Upload armed: pastikan penangkap klik file-chooser
+                        // terpasang di halaman ini sebelum klik (navigasi
+                        // sebelumnya bisa membuangnya).
+                        val armedBefore = armedUploadFor(t.accountId)
+                        if (armedBefore != null) installChooserHook(t, deadline)
                         val data = evalWithPaymentApproval(agent, t, payload, deadline)
                         sleepUntil(deadline, 600)
                         checkShopeeAfter(agent, t, deadline)
+                        if (armedBefore != null) {
+                            tryConsumeChooserCapture(agent, t, deadline)
+                                ?.let { data.put("upload", it) }
+                        }
                         data.put("waitedMs", wait.waitedMs)
                         data.put("cursorShown", cursorShown)
                         data.put("url", pageInfo(agent, t, deadline).optString("url"))
@@ -1426,12 +1443,21 @@ object RemoteControl {
                         val wait = awaitReady(agent, t, "semantic", args, deadline, 10_000L)
                         val cursorShown = showCursorBeforeAction(agent, t, wait, deadline)
                         val before = pageInfo(agent, t, deadline)
+                        val armedBefore =
+                            if (args.optString("action", "click") == "click") {
+                                armedUploadFor(t.accountId)
+                            } else null
+                        if (armedBefore != null) installChooserHook(t, deadline)
                         // Jalur approval pembayaran yang sama persis dengan
                         // click/type: JS mengembalikan approval_required
                         // sebelum aksi jalan, native minta persetujuan HP.
                         val data = evalWithPaymentApproval(agent, t, payload, deadline)
                         sleepUntil(deadline, 600)
                         checkShopeeAfter(agent, t, deadline)
+                        if (armedBefore != null) {
+                            tryConsumeChooserCapture(agent, t, deadline)
+                                ?.let { data.put("upload", it) }
+                        }
                         val after = pageInfo(agent, t, deadline)
                         // Verifikasi jujur: laporkan perubahan teramati,
                         // bukan mengklaim tujuan agent pasti tercapai.
@@ -1475,7 +1501,18 @@ object RemoteControl {
                     "upload_begin" -> uploadBegin(agent, t, args)
                     "upload_chunk" -> uploadChunk(agent, t, args)
                     "upload_commit" -> uploadCommit(agent, t, args, deadline)
-                    "upload_status" -> uploadJson(ownUpload(agent, args))
+                    "upload_status" -> {
+                        val up = ownUpload(agent, args)
+                        // Klik upload manual user saat file armed tertangkap
+                        // hook; status memasangnya sekarang (pause tetap
+                        // menahan: tryConsume tidak jalan saat paused).
+                        if (up.state == "armed" &&
+                            armedUploads[t.accountId] == up.uploadId) {
+                            installChooserHook(t, deadline)
+                            tryConsumeChooserCapture(agent, t, deadline)
+                        }
+                        uploadJson(up)
+                    }
                     "upload_cancel" -> {
                         val up = ownUpload(agent, args)
                         dropUpload(up)
@@ -1973,7 +2010,10 @@ object RemoteControl {
 
     private fun dropUpload(up: UploadSession) {
         uploads.remove(up.uploadId)
-        armedUploads.entries.removeAll { it.value == up.uploadId }
+        if (armedUploads[up.accountId] == up.uploadId) {
+            armedUploads.remove(up.accountId)
+            uninstallChooserHooks(up.accountId)
+        }
         try { up.file.parentFile?.deleteRecursively() } catch (_: Exception) { }
     }
 
@@ -2086,10 +2126,36 @@ object RemoteControl {
                 }
                 up.state = "armed"
                 up.armedAtMs = System.currentTimeMillis()
-                up.detail = "klik tombol upload di halaman; file-chooser akan langsung diisi file ini"
+                up.detail = "klik tombol upload/input file di halaman; " +
+                    "file ini langsung terpasang tanpa picker manual"
                 armedUploads[t.accountId] = up.uploadId
-                uploadJson(up).put("mode", "chooser")
+                // Pasang penangkap klik file-chooser sekarang juga: klik
+                // JS agent pada input file tidak membuka chooser WebView
+                // background (bukan aktivasi user), jadi app menangkap
+                // klik itu dan memasang file armed secara otomatis.
+                installChooserHook(t, deadline)
+                val result = uploadJson(up).put("mode", "chooser")
                     .put("armedForMs", UPLOAD_ARMED_TTL_MS)
+                if (selector.isNotEmpty()) {
+                    // Selector diberikan: picu kliknya sekarang (tombol
+                    // upload / label / input file), lalu pasang file bila
+                    // klik itu menuju input file.
+                    try {
+                        evalWithPaymentApproval(agent, t,
+                            JSONObject().put("cmd", "click")
+                                .put("selector", selector), deadline)
+                        sleepUntil(deadline, 400)
+                        checkShopeeAfter(agent, t, deadline)
+                        tryConsumeChooserCapture(agent, t, deadline)
+                            ?.let { result.put("upload", it) }
+                        result.put("state", up.state).put("detail", up.detail)
+                            .put("triggered", true)
+                    } catch (e: CmdException) {
+                        result.put("triggered", false)
+                            .put("triggerError", e.message ?: "klik pemicu gagal")
+                    }
+                }
+                result
             }
             "input" -> {
                 if (up.size > MAX_INPUT_ATTACH_BYTES) {
@@ -2117,6 +2183,7 @@ object RemoteControl {
     ): Pair<Uri?, Boolean> {
         sweepUploads()
         val uploadId = armedUploads.remove(accountId) ?: return null to false
+        uninstallChooserHooks(accountId)
         val up = uploads[uploadId] ?: return null to false
         if (up.state != "armed") return null to false
         if (!acceptMatches(acceptTypes, up.fileName, up.mime)) {
@@ -2146,6 +2213,112 @@ object RemoteControl {
         return accepts.any { a ->
             a == "*/*" || a == ext || a == mime ||
                 (a.endsWith("/*") && mime.startsWith(a.dropLast(1)))
+        }
+    }
+
+    // ------------------------------------------------- chooser tertangkap
+    //
+    // Klik JS agent pada input[type=file] (atau tombol/label yang memanggil
+    // input.click()) tidak membuka file-chooser WebView background karena
+    // bukan aktivasi user — itu kegagalan mode chooser Build #63. Selama
+    // file di-arm, app memasang hook di halaman yang menangkap klik menuju
+    // input file (prototype click + listener capture, jadi label dan
+    // handler tombol ikut tertangkap), lalu memasang file armed ke input
+    // itu secara otomatis (DataTransfer, mekanisme yang sama dengan mode
+    // input yang terbukti jalan) tanpa picker manual. Chooser asli tetap
+    // ditangani consumeArmedUpload bila user mengetuk sendiri sebelum hook
+    // terpasang ulang. Hook dilepas saat file terpasang/gagal/dibatalkan/
+    // kedaluwarsa/release.
+
+    private fun armedUploadFor(accountId: Int): UploadSession? {
+        sweepUploads()
+        val uploadId = armedUploads[accountId] ?: return null
+        val up = uploads[uploadId]
+        return if (up != null && up.state == "armed") up else null
+    }
+
+    private fun installChooserHook(t: Target, deadline: Long) {
+        val views = chooserHookViews.getOrPut(t.accountId) {
+            java.util.Collections.synchronizedSet(mutableSetOf())
+        }
+        synchronized(views) {
+            views.removeAll { it.get() == null }
+            if (views.none { it.get() === t.view }) views.add(WeakReference(t.view))
+        }
+        try {
+            evalJsRaw(t, CHOOSER_HOOK_INSTALL_JS, deadline)
+        } catch (e: Exception) {
+            Log.w(TAG, "pasang hook chooser gagal: ${e.message}")
+        }
+    }
+
+    /** Lepas hook chooser di semua WebView akun ini (best effort, async). */
+    private fun uninstallChooserHooks(accountId: Int) {
+        val views = chooserHookViews.remove(accountId) ?: return
+        val targets = synchronized(views) { views.mapNotNull { it.get() } }
+        if (targets.isEmpty()) return
+        mainHandler.post {
+            targets.forEach { view ->
+                try {
+                    view.evaluateJavascript(CHOOSER_HOOK_UNINSTALL_JS, null)
+                } catch (e: Exception) { }
+            }
+        }
+    }
+
+    /**
+     * Bila klik terakhir tertangkap hook menuju input file dan ada upload
+     * armed untuk akun ini, pasang file-nya sekarang. Mengembalikan status
+     * upload bila capture ditangani (berhasil/gagal), null bila belum ada
+     * capture (file tetap armed menunggu klik berikutnya).
+     */
+    private fun tryConsumeChooserCapture(
+        agent: AgentRecord, t: Target, deadline: Long
+    ): JSONObject? {
+        val up = armedUploadFor(t.accountId) ?: return null
+        if (up.agentId != agent.agentId) return null
+        // Pause user menahan pemasangan juga: file tetap armed.
+        if (pausedAgents.containsKey(agent.agentId)) return null
+        val probe = try {
+            JSONObject(evalJsRaw(t, CHOOSER_HOOK_PROBE_JS, deadline))
+        } catch (e: Exception) {
+            return null
+        }
+        if (!probe.optBoolean("captured", false)) return null
+        fun finish(state: String, detail: String): JSONObject {
+            up.state = state
+            up.detail = detail
+            armedUploads.remove(t.accountId)
+            uninstallChooserHooks(t.accountId)
+            if (state == "consumed") {
+                up.consumedAtMs = System.currentTimeMillis()
+                scheduleUploadCleanup(up)
+            }
+            return uploadJson(up).put("mode", "chooser")
+        }
+        if (!probe.optBoolean("connected", false)) {
+            return finish("error",
+                "input file tujuan sudah hilang dari halaman; upload dibatalkan")
+        }
+        if (probe.optBoolean("disabled", false)) {
+            return finish("error", "input file tujuan nonaktif (disabled)")
+        }
+        val accept = probe.optString("accept")
+        if (accept.isNotBlank() &&
+            !acceptMatches(accept.split(","), up.fileName, up.mime)) {
+            Log.w(TAG, "upload chooser ditolak accept: $accept vs ${up.fileName}")
+            return finish("error",
+                "accept halaman ($accept) tidak cocok untuk ${up.fileName} (${up.mime})")
+        }
+        return try {
+            checkShopeeBefore(agent, "upload_commit", t, deadline)
+            attachBytesToInput(t, up, selector = "", deadline, useCaptured = true)
+            Log.i(TAG, "upload terpasang via chooser tertangkap slot " +
+                "${t.accountId}: ${up.fileName}")
+            finish("consumed",
+                "terpasang lewat klik upload halaman (ditangkap app, tanpa picker manual)")
+        } catch (e: CmdException) {
+            finish("error", e.message ?: "gagal memasang file ke input")
         }
     }
 
@@ -2186,30 +2359,67 @@ object RemoteControl {
             fail("forbidden: accept input ($accept) tidak cocok untuk ${up.fileName} (${up.mime})")
         }
         val sel = chosen.optString("selector").ifBlank { selector }
-        // Kirim base64 per potong ke halaman, lalu rakit File + DataTransfer.
-        val bytes = up.file.readBytes()
-        val b64 = Base64.getEncoder().encodeToString(bytes)
-        evalJsRaw(t, "window.__mhUp={parts:[],name:${JSONObject.quote(up.fileName)}," +
-            "mime:${JSONObject.quote(up.mime)},sel:${JSONObject.quote(sel)}}; 'ok'", deadline)
-        var i = 0
-        while (i < b64.length) {
-            val slice = b64.substring(i, minOf(i + 262_144, b64.length))
-            evalJsRaw(t, "window.__mhUp.parts.push(${JSONObject.quote(slice)}); 'ok'", deadline)
-            i += slice.length
+        attachBytesToInput(t, up, sel, deadline, useCaptured = false)
+    }
+
+    /**
+     * Kirim byte file ke halaman per potong (streaming dari disk, decode
+     * base64 per potong di JS ke Uint8Array yang sudah dialokasikan) lalu
+     * pasang sebagai File ke input tujuan via DataTransfer. Streaming ini
+     * yang membuat batas chooser 50 MB tetap layak, bukan hanya 25 MB
+     * mode input. Tujuan: selector, atau elemen tertangkap hook chooser.
+     */
+    private fun attachBytesToInput(
+        t: Target, up: UploadSession, selector: String,
+        deadline: Long, useCaptured: Boolean
+    ) {
+        evalJsRaw(t, """
+            window.__mhUp={arr:new Uint8Array(${up.size}),off:0,
+              name:${JSONObject.quote(up.fileName)},
+              mime:${JSONObject.quote(up.mime)},
+              sel:${JSONObject.quote(selector)},
+              useCaptured:$useCaptured};
+            window.__mhUpAdd=function(s){
+              var bin=atob(s), up=window.__mhUp;
+              for(var j=0;j<bin.length;j++) up.arr[up.off+j]=bin.charCodeAt(j);
+              up.off+=bin.length; return String(up.off);
+            };
+            'ok'
+        """.trimIndent(), deadline)
+        // Blok kelipatan 3 byte agar base64 tiap potong utuh tanpa padding.
+        val block = ByteArray(196_608)
+        up.file.inputStream().use { input ->
+            while (true) {
+                var filled = 0
+                while (filled < block.size) {
+                    val n = input.read(block, filled, block.size - filled)
+                    if (n < 0) break
+                    filled += n
+                }
+                if (filled == 0) break
+                val slice = Base64.getEncoder()
+                    .encodeToString(block.copyOf(filled))
+                evalJsRaw(t, "window.__mhUpAdd(${JSONObject.quote(slice)})", deadline)
+                if (filled < block.size) break
+            }
         }
         val result = evalJsRaw(t, """
             (function(){
               try {
-                var up = window.__mhUp; window.__mhUp = null;
-                var el = document.querySelector(up.sel);
-                if (!el) return JSON.stringify({ok:false,error:'not_found: selector input tidak ditemukan'});
+                var up = window.__mhUp; window.__mhUp = null; window.__mhUpAdd = null;
+                if (!up || up.off !== up.arr.length)
+                  return JSON.stringify({ok:false,error:'error: byte file tidak lengkap di halaman'});
+                var el = null;
+                if (up.useCaptured && window.__mhChooserHook &&
+                    window.__mhChooserHook.capture) {
+                  el = window.__mhChooserHook.capture.el;
+                }
+                if (!el && up.sel) el = document.querySelector(up.sel);
+                if (!el) return JSON.stringify({ok:false,error:'not_found: input file tujuan tidak ditemukan'});
                 if (el.tagName !== 'INPUT' || String(el.type||'').toLowerCase() !== 'file')
                   return JSON.stringify({ok:false,error:'bad_args: elemen bukan input[type=file]'});
                 if (el.disabled) return JSON.stringify({ok:false,error:'error: input file nonaktif (disabled)'});
-                var bin = atob(up.parts.join(''));
-                var arr = new Uint8Array(bin.length);
-                for (var j = 0; j < bin.length; j++) arr[j] = bin.charCodeAt(j);
-                var file = new File([arr], up.name, {type: up.mime});
+                var file = new File([up.arr], up.name, {type: up.mime});
                 var dt = new DataTransfer();
                 dt.items.add(file);
                 el.files = dt.files;
@@ -2254,6 +2464,83 @@ object RemoteControl {
         return try { JSONArray("[$value]").getString(0) }
             catch (e: Exception) { fail("error: hasil JS tidak valid") }
     }
+
+    // Hook penangkap klik file-chooser (lihat tryConsumeChooserCapture).
+    // Marker BEGIN/END dipakai selftest agent-client untuk menguji JS yang
+    // persis dikirim ke halaman ini.
+    private val CHOOSER_HOOK_INSTALL_JS = """
+        // CHOOSER_HOOK_INSTALL_BEGIN
+        (function(){
+          if (window.__mhChooserHook) return 'already';
+          var origClick = HTMLInputElement.prototype.click;
+          var hook = {origClick: origClick, capture: null, listener: null};
+          function record(el){
+            hook.capture = {
+              el: el,
+              accept: el.getAttribute('accept') || '',
+              name: el.name || '',
+              id: el.id || '',
+              multiple: !!el.multiple,
+              disabled: !!el.disabled,
+              at: Date.now()
+            };
+          }
+          function isFileInput(el){
+            return !!el && el.tagName === 'INPUT' &&
+              String(el.type || '').toLowerCase() === 'file';
+          }
+          // Handler tombol upload biasanya memanggil input.click().
+          HTMLInputElement.prototype.click = function(){
+            if (isFileInput(this)) { record(this); return; }
+            return origClick.apply(this, arguments);
+          };
+          // Klik langsung pada input / label-nya: event klik mencapai
+          // input tanpa lewat prototype click. Tangkap + cegah chooser.
+          hook.listener = function(e){
+            if (isFileInput(e.target)) {
+              record(e.target);
+              e.preventDefault();
+              e.stopPropagation();
+            }
+          };
+          document.addEventListener('click', hook.listener, true);
+          window.__mhChooserHook = hook;
+          return 'installed';
+        })()
+        // CHOOSER_HOOK_INSTALL_END
+    """.trimIndent()
+
+    private val CHOOSER_HOOK_PROBE_JS = """
+        (function(){
+          var hook = window.__mhChooserHook;
+          var cap = hook && hook.capture;
+          if (!cap) return JSON.stringify({captured:false});
+          return JSON.stringify({
+            captured: true,
+            accept: cap.accept || '',
+            name: cap.name || '',
+            id: cap.id || '',
+            multiple: !!cap.multiple,
+            disabled: !!cap.el.disabled,
+            connected: !!(cap.el && document.contains(cap.el))
+          });
+        })()
+    """.trimIndent()
+
+    private val CHOOSER_HOOK_UNINSTALL_JS = """
+        // CHOOSER_HOOK_UNINSTALL_BEGIN
+        (function(){
+          var hook = window.__mhChooserHook;
+          if (!hook) return 'none';
+          try { HTMLInputElement.prototype.click = hook.origClick; } catch(e){}
+          try {
+            document.removeEventListener('click', hook.listener, true);
+          } catch(e){}
+          window.__mhChooserHook = null;
+          return 'removed';
+        })()
+        // CHOOSER_HOOK_UNINSTALL_END
+    """.trimIndent()
 
     // ------------------------------------------------------------ JS di halaman
     //
@@ -2495,14 +2782,110 @@ object RemoteControl {
     });
     return clean(unique.join(' '));
   }
-  function semContext(el){
-    var host = el.closest ? el.closest(
-      'tr, li, [role="row"], [role="listitem"], fieldset, form, article, section') : null;
-    if (!host || host === el) return '';
-    var text = clean(host.innerText || host.textContent || '');
-    if (text.length > 220) text = text.slice(0, 220);
-    return text;
+  // SEM_CONTEXT_BEGIN
+  // Konteks pembeda: ancestor terdekat yang bermakna (kartu produk,
+  // baris tabel, item daftar, grup form), bukan hanya elemen semantik
+  // tr/li/article — kartu produk umumnya <div class="..._item"> biasa
+  // (mis. SauceDemo: tombol "Add to cart" di dalam div.inventory_item,
+  // nama produk + harga ada di ancestor itu). Ancestor dinilai dari
+  // judul/link, petunjuk class kartu/item, harga, ukuran teks, dan
+  // jumlah elemen interaktif; yang terlalu besar (daftar/form utuh)
+  // ditolak agar konteks tetap membedakan, bukan menyamaratakan.
+  function semAncestorInfo(node, cache){
+    if (cache && cache.has(node)) return cache.get(node);
+    var info = null;
+    var raw = String(node.textContent || '');
+    if (raw.length <= 900) {
+      var text = clean(node.innerText || raw);
+      if (text.length >= 10 && text.length <= 340) {
+        var interactive = node.querySelectorAll ?
+          node.querySelectorAll('a[href],button,input,select,textarea,summary,' +
+            '[role="button"],[role="link"],[role="checkbox"],[role="radio"],' +
+            '[role="tab"],[role="menuitem"]') : [];
+        if (interactive.length <= 10) {
+          var score = 0;
+          var cls = ((node.id || '') + ' ' + classStr(node)).toLowerCase();
+          if (/(card|item|product|row|tile|entry|result|listing)/.test(cls)) score += 35;
+          if (/^(tr|li|article|section|fieldset)$/i.test(node.tagName || '')) score += 25;
+          var headings = node.querySelectorAll ?
+            node.querySelectorAll('h1,h2,h3,h4,h5,h6,[role="heading"]') : [];
+          var links = node.querySelectorAll ?
+            node.querySelectorAll('a[href]') : [];
+          var titles = [];
+          var i, t;
+          for (i = 0; i < headings.length && titles.length < 2; i++) {
+            t = clean(headings[i].innerText || headings[i].textContent || '');
+            if (t && titles.indexOf(t) < 0) titles.push(t.slice(0, 90));
+          }
+          for (i = 0; i < links.length && titles.length < 2; i++) {
+            t = clean(links[i].innerText || links[i].textContent || '');
+            if (t && t.length >= 3 && titles.indexOf(t) < 0) {
+              titles.push(t.slice(0, 90));
+            }
+          }
+          if (headings.length) score += 35;
+          if (titles.length) score += 30;
+          var price = text.match(/(?:[$€£¥]|Rp\.?|IDR)\s?[0-9][0-9.,]*/i);
+          if (price) score += 20;
+          score -= text.length / 12;
+          score -= interactive.length * 4;
+          info = {text:text, titles:titles,
+                  price:price ? clean(price[0]) : '', score:score};
+        }
+      }
+    }
+    if (cache) cache.set(node, info);
+    return info;
   }
+  function semContext(el, cache){
+    var own = clean(el.innerText || el.textContent || '');
+    var best = null, bestScore = -1000000;
+    var node = el.parentElement, depth = 0;
+    while (node && depth < 8 &&
+           node.tagName !== 'BODY' && node.tagName !== 'HTML') {
+      depth += 1;
+      var info = semAncestorInfo(node, cache);
+      if (info && semNorm(info.text) !== semNorm(own)) {
+        var score = info.score - depth * 2;
+        if (score > bestScore) { bestScore = score; best = info; }
+      }
+      // Form sudah dinilai sebagai ancestor; jangan naik ke luar form
+      // (konteks di luar form bukan pembeda elemen di dalamnya).
+      if (node.tagName === 'FORM') break;
+      node = node.parentElement;
+    }
+    if (!best) return '';
+    // Susun konteks ringkas: judul/link + harga dulu (pembeda terkuat),
+    // lalu awal teks ancestor. Maks ~220 char agar snapshot tidak bengkak.
+    var parts = [];
+    function addPart(value){
+      value = clean(value).slice(0, 170);
+      if (!value) return;
+      var norm = semNorm(value);
+      for (var i = 0; i < parts.length; i++) {
+        if (semNorm(parts[i]).indexOf(norm) >= 0) return;
+      }
+      parts.push(value);
+    }
+    best.titles.forEach(addPart);
+    if (best.price) addPart(best.price);
+    addPart(best.text.slice(0, 170));
+    return parts.join(' | ').slice(0, 220);
+  }
+  function semContextMatches(haystack, needle){
+    if (!needle) return false;
+    if (haystack.indexOf(needle) >= 0) return true;
+    // Urutan kata bebas: "Backpack Sauce Labs" cocok dengan konteks
+    // "Sauce Labs Backpack ... $29.99" (token harga "29 99" juga).
+    var tokens = needle.split(' ');
+    if (tokens.length < 2) return false;
+    var hay = ' ' + haystack + ' ';
+    for (var i = 0; i < tokens.length; i++) {
+      if (hay.indexOf(' ' + tokens[i] + ' ') < 0) return false;
+    }
+    return true;
+  }
+  // SEM_CONTEXT_END
   function semNames(el){
     var names = [];
     function push(value, source){
@@ -2562,7 +2945,7 @@ object RemoteControl {
     }
     return ref;
   }
-  function semCandidate(el, index){
+  function semCandidate(el, index, contextCache){
     var role = semRole(el);
     if (!SEM_ROLES[role]) return null;
     var isFile = el.tagName === 'INPUT' &&
@@ -2572,7 +2955,7 @@ object RemoteControl {
     if (attr(el, 'aria-hidden') === 'true') return null;
     var names = semNames(el);
     var primary = names.length ? names[0] : {value:'', source:'visible'};
-    var context = semContext(el);
+    var context = semContext(el, contextCache);
     var rectNow = null;
     try { var rr = el.getBoundingClientRect();
       rectNow = {x:Math.round(rr.x), y:Math.round(rr.y),
@@ -2632,10 +3015,13 @@ object RemoteControl {
       '[role="spinbutton"], [role="slider"], ' +
       '[contenteditable="true"], [contenteditable=""]');
     var out = [], seen = [];
+    // Cache penilaian ancestor per collect: banyak elemen berbagi kartu/
+    // baris yang sama, konteksnya tidak dihitung ulang tiap elemen.
+    var contextCache = (typeof WeakMap === 'function') ? new WeakMap() : null;
     for (var i = 0; i < nodes.length; i++) {
       if (seen.indexOf(nodes[i]) >= 0) continue;
       seen.push(nodes[i]);
-      var c = semCandidate(nodes[i], out.length);
+      var c = semCandidate(nodes[i], out.length, contextCache);
       if (c) out.push(c);
     }
     return out;
@@ -2694,7 +3080,7 @@ object RemoteControl {
     if (context) {
       var haystack = semNorm((c.context || '') + ' ' + c.name);
       var needle = semNorm(context);
-      if (!needle || haystack.indexOf(needle) < 0) return null;
+      if (!semContextMatches(haystack, needle)) return null;
       best.score += 15;
       best.contextMatched = true;
     }
