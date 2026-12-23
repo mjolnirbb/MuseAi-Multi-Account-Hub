@@ -61,6 +61,8 @@ export const COMMANDS = [
   "list_accounts",
   "switch_account",
   "release",
+  "pin_work",
+  "unpin_work",
   "navigate",
   "back",
   "forward",
@@ -921,6 +923,20 @@ export class MuseHubAgent extends EventEmitter {
     return result;
   }
 
+  // --- Pin jendela kerja --------------------------------------------------
+  // Jendela browser kerja ditutup otomatis setelah 20 menit nganggur
+  // (tanpa aktivitas agent/user) dan ikon globe-nya hilang. Bila halaman
+  // sengaja ditinggal untuk dilanjutkan, pin dulu sebelum release;
+  // lepas pin saat pekerjaan benar-benar selesai (timer 20 menit mulai
+  // dari unpin). Pin hanya untuk slot kerja agent ini sendiri.
+  async pinWork() {
+    return (await this.command("pin_work")).data;
+  }
+
+  async unpinWork() {
+    return (await this.command("unpin_work")).data;
+  }
+
   // --- Aksi semantik -----------------------------------------------------
   // Snapshot ringkas elemen interaktif: [{ref, role, name, nameSource,
   // context, enabled, checked, selected, ...}], jauh lebih hemat token
@@ -1187,6 +1203,8 @@ Contoh (alur background: agent kerja di slotnya sendiri, layar user tidak pindah
   node musehub-agent.mjs downloads                          # status unduhan slot ini
   node musehub-agent.mjs upload --file /tmp/video.mp4       # arm file, lalu click tombol upload halaman
   node musehub-agent.mjs upload --file /tmp/foto.jpg --mode input --selector 'input[type=file]'
+  node musehub-agent.mjs pin_work                           # tahan jendela kerja (tidak ditutup otomatis 20 mnt)
+  node musehub-agent.mjs unpin_work                         # lepas pin (timer tutup otomatis mulai)
   node musehub-agent.mjs release                            # selesai: lepas lock+slot+pill
 
 Catatan background/pause:
@@ -1195,7 +1213,10 @@ Catatan background/pause:
   - Saat agent aktif, pill melayang muncul di MuseHub. User tap pill (atau
     manual membuka slot agent) -> agent PAUSE: perintah browser/
     switch_account ditolak paused_by_user sampai user tap tombol balikin
-    di pill. status/list_accounts/release tetap boleh selama pause.
+    di pill. status/list_accounts/release/pin_work/unpin_work tetap boleh
+    selama pause. Jendela kerja yang nganggur 20 menit ditutup otomatis
+    kecuali ter-pin (pin_work) atau masih ada sesi/pause/tontonan/
+    approval/upload/download berjalan.
 
 Hasil JSON dicetak ke stdout; progres/pairing ke stderr.`;
 

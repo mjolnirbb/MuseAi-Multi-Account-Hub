@@ -699,6 +699,34 @@ try {
     ok("tema chat: kelas dark + luminansi latar, gagal deteksi fallback sistem");
   }
 
+  // Tutup otomatis jendela kerja 20 menit + pin agent/user.
+  {
+    const remoteKt = fs.readFileSync(
+      new URL("../app/src/main/java/com/example/musehub/RemoteControl.kt", import.meta.url), "utf8");
+    const hubKt2 = fs.readFileSync(
+      new URL("../app/src/main/java/com/example/musehub/Hub.kt", import.meta.url), "utf8");
+    const mainKt2 = fs.readFileSync(
+      new URL("../app/src/main/java/com/example/musehub/MainActivity.kt", import.meta.url), "utf8");
+    assert.ok(remoteKt.includes("WORK_AUTO_CLOSE_MS = 20 * 60_000L"), "timer 20 menit");
+    for (const guard of [
+      "isWorkPinned(accountId)", "workAccounts.values.contains(accountId)",
+      "pausedAgents.values.contains(accountId)",
+      "Hub.workBrowserVisibleAccountId == accountId",
+      "pendingPaymentApproval?.accountId == accountId",
+      "armedUploads.containsKey(accountId)",
+      'it.status == "pending" || it.status == "running"',
+    ]) assert.ok(remoteKt.includes(guard), `penghalang tutup: ${guard}`);
+    assert.ok(remoteKt.includes('"pin_work" -> pinWork(agent, args, pin = true)'));
+    assert.ok(remoteKt.includes("agent hanya bisa pin slot kerjanya sendiri"),
+      "pin tidak bocor antar slot");
+    assert.ok(remoteKt.includes('setOf("status", "list_accounts", "release", "pin_work", "unpin_work")'),
+      "pin/unpin boleh selama pause");
+    assert.ok(hubKt2.includes("fun closeWorkView(id: Int): Boolean"), "Hub bisa tutup jendela kerja saja");
+    assert.ok(mainKt2.includes("toggleUserWorkPin"), "tekan lama globe pin manual");
+    assert.ok(COMMANDS.includes("pin_work") && COMMANDS.includes("unpin_work"));
+    ok("tutup otomatis 20 menit: timer, penghalang, pin agent/user");
+  }
+
   console.log(`\nSELFTEST LULUS (${passed} grup pemeriksaan)`);
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });

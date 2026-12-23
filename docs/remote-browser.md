@@ -258,6 +258,25 @@ Mode background tidak mengubah protokol/relay (1.3) maupun keamanan
 - **`release`** (perintah baru): agent melepas lock WebView + slot kerja +
   sesi aktivitasnya; pill hilang. Perintah browser berikutnya butuh
   `switch_account` lagi.
+- **Tutup otomatis jendela kerja + pin.** Jendela browser kerja slot
+  ditutup otomatis setelah **20 menit nganggur** (tanpa aktivitas agent
+  dan tanpa user menontonnya); ikon globe ikut hilang, dan perintah
+  agent berikutnya membuka ulang jendela seperti biasa. Tidak ditutup
+  selama: sesi agent aktif/belum `release`, user menonton browser kerja,
+  `paused_by_user`, dialog approval pembayaran menunggu, upload
+  armed/berlangsung, atau download pending/running/paused. Aktivitas
+  agent/user me-reset timer 20 menit. Agent yang sengaja meninggalkan
+  halaman untuk dilanjutkan mengirim **`pin_work`** sebelum `release`
+  (pin bertahan melewati `release`; hanya untuk slot kerjanya sendiri,
+  `accountId` lain ditolak) dan **`unpin_work`** saat pekerjaan selesai
+  (timer mulai dari unpin; untuk unpin agent harus memilih slot kerja
+  itu lagi lewat `switch_account`). User bisa pin/lepas manual dengan
+  **tekan lama ikon globe** (ring aksen = ter-pin, toast singkat).
+  Pin tidak bocor antar slot/agent; pin agent hilang saat agent
+  di-revoke/kedaluwarsa atau Kendali dimatikan. `status` memuat
+  `workPinned` dan `workAutoCloseMs` (1200000). Library agent-client:
+  `agent.pinWork()` / `agent.unpinWork()`; CLI: `pin_work`/`unpin_work`.
+  Selama pause, `pin_work`/`unpin_work` tetap boleh seperti `release`.
 - **Toast singkat (seri 1.3).** Notifikasi Kendali tiap tap dipersingkat
   ("Nonton — klik halaman = pause", "Pause — tap pill buat lanjut",
   "Lanjut", "Chat — agent pause", "Kendali on/mati") dan toast yang sama

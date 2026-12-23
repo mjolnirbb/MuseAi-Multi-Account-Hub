@@ -112,6 +112,11 @@ object RemoteControl {
     private const val LOCK_IDLE_MS = 5 * 60_000L
     /** Pill aktivitas hilang setelah sekian lama tanpa perintah browser. */
     const val ACTIVITY_PILL_MS = 60_000L
+    /** Jendela browser kerja ditutup otomatis setelah nganggur sekian lama
+     *  (keputusan Jasa: 20 menit), kecuali ter-pin agent/user atau masih
+     *  ada sesi/pause/tontonan/approval/upload/download yang berjalan. */
+    const val WORK_AUTO_CLOSE_MS = 20 * 60_000L
+    private const val WORK_IDLE_CHECK_MS = 60_000L
     private const val CMD_TIMEOUT_MS = 30_000L
     /** Shopee Affiliate hanya untuk Milo di slot 1; agent/slot lain tetap
      *  diblokir. Nama saja tidak cukup: agentId (sidik jari kunci agent
@@ -247,6 +252,22 @@ object RemoteControl {
     // selesai/dibatalkan/release agar halaman kembali normal.
     private val chooserHookViews =
         ConcurrentHashMap<Int, MutableSet<WeakReference<WebView>>>()
+    // Tutup otomatis jendela kerja: aktivitas terakhir per slot (perintah
+    // agent, release, user menonton/berinteraksi) dan pin penahan tutup.
+    // Pin agent per slot (agentId pemilik pin; hanya slot kerjanya sendiri),
+    // pin user per slot (tekan lama ikon globe). Pin bertahan melewati
+    // release agent -- itu gunanya -- dan hilang saat unpin/revoke/tutup.
+    private val workLastActivityMs = ConcurrentHashMap<Int, Long>()
+    private val workAgentPins = ConcurrentHashMap<Int, MutableSet<String>>()
+    private val workUserPins = ConcurrentHashMap.newKeySet<Int>()
+    private val workIdleCheck = object : Runnable {
+        override fun run() {
+            try { closeIdleWorkViews() } catch (e: Exception) {
+                Log.w(TAG, "cek tutup otomatis gagal: ${e.message}")
+            }
+            mainHandler.postDelayed(this, WORK_IDLE_CHECK_MS)
+        }
+    }
 
     // Kunci device (dimuat/dibuat malas di thread koneksi, bukan main thread).
     @Volatile private var signPriv: PrivateKey? = null
@@ -276,6 +297,7 @@ object RemoteControl {
         for (i in 0 until revokes.length()) pendingRevokes[revokes.optString(i)] = true
         enabled = p.getBoolean("remote_enabled", false) && relayUrl().isNotBlank()
         if (enabled) startLoop()
+        mainHandler.postDelayed(workIdleCheck, WORK_IDLE_CHECK_MS)
     }
 
     fun deviceId(): String = deviceIdValue
@@ -334,6 +356,7 @@ object RemoteControl {
             connected = false
             activeAgentName = null
             locks.clear()
+            workAgentPins.clear()
             workAccounts.clear()
             pausedAgents.clear()
             lastActivityMs.clear()
@@ -390,6 +413,7 @@ object RemoteControl {
             val expired = !e.value.always && e.value.expiresAt in 1..now
             if (expired) {
                 sessionKeys.remove(e.key)
+                workAgentPins.values.forEach { it.remove(e.key) }
                 clearAgentSession(e.key)
             }
             expired
@@ -476,6 +500,7 @@ object RemoteControl {
 
     fun revokeAgent(agentId: String) {
         agents.remove(agentId)
+        workAgentPins.values.forEach { it.remove(agentId) }
         sessionKeys.remove(agentId)
         clearAgentSession(agentId)
         persistAgents()
@@ -516,6 +541,10 @@ object RemoteControl {
             }
         }
         releaseLocks(agentId)
+        // Timer tutup otomatis mulai dari release; pin agent (bila ada)
+        // sengaja TIDAK dilepas di sini agar halaman yang ditinggal
+        // untuk dilanjutkan tidak tertutup.
+        workAccounts[agentId]?.let { touchWork(it) }
         workAccounts.remove(agentId)
         pausedAgents.remove(agentId)
         lastActivityMs.remove(agentId)
@@ -536,6 +565,118 @@ object RemoteControl {
     }
 
     fun isPaused(agentId: String): Boolean = pausedAgents.containsKey(agentId)
+
+    // ------------------------------------------ tutup otomatis + pin kerja
+
+    /** Catat aktivitas slot kerja; me-reset timer tutup otomatisnya. */
+    private fun touchWork(accountId: Int) {
+        workLastActivityMs[accountId] = System.currentTimeMillis()
+    }
+
+    /** Slot kerja ter-pin (agent mana pun atau user) -> tidak ditutup otomatis. */
+    fun isWorkPinned(accountId: Int): Boolean =
+        workUserPins.contains(accountId) ||
+            (workAgentPins[accountId]?.isNotEmpty() == true)
+
+    /** Pin manual user (tekan lama ikon globe). Mengembalikan keadaan baru. */
+    fun toggleUserWorkPin(accountId: Int): Boolean {
+        val pinned = if (workUserPins.contains(accountId)) {
+            workUserPins.remove(accountId); false
+        } else {
+            workUserPins.add(accountId); true
+        }
+        // Lepas pin = timer mulai dari sekarang, bukan langsung tutup.
+        touchWork(accountId)
+        notifyActivity()
+        return pinned
+    }
+
+    /**
+     * Bolehkan jendela kerja [accountId] ditutup otomatis sekarang?
+     * Tidak bila: ter-pin, sesi agent aktif (belum release), user
+     * menonton, paused_by_user, approval pembayaran menunggu, upload
+     * armed/berlangsung, atau download pending/running/paused.
+     */
+    private fun workAutoCloseBlocked(accountId: Int): Boolean {
+        if (isWorkPinned(accountId)) return true
+        if (workAccounts.values.contains(accountId)) return true
+        if (pausedAgents.values.contains(accountId)) return true
+        if (Hub.workBrowserVisibleAccountId == accountId) return true
+        if (pendingPaymentApproval?.accountId == accountId) return true
+        if (armedUploads.containsKey(accountId)) return true
+        if (uploads.values.any {
+                it.accountId == accountId &&
+                    (it.state == "receiving" || it.state == "armed")
+            }) return true
+        val ctx = appCtx
+        if (ctx != null && Hub.downloadsFor(ctx, accountId).any {
+                it.status == "pending" || it.status == "running" || it.status == "paused"
+            }) return true
+        return false
+    }
+
+    /**
+     * Cek berkala (main thread): tutup jendela kerja yang nganggur
+     * >= WORK_AUTO_CLOSE_MS dan tidak terhalang. Slot tanpa catatan
+     * aktivitas (mis. sisa sebelum app restart) mulai dihitung dari
+     * cek pertama, tidak langsung ditutup.
+     */
+    private fun closeIdleWorkViews() {
+        val now = System.currentTimeMillis()
+        Hub.accounts.forEach { acc ->
+            val id = acc.id
+            if (!Hub.hasWorkView(id)) {
+                workLastActivityMs.remove(id)
+                return@forEach
+            }
+            val last = workLastActivityMs[id]
+            if (last == null) {
+                workLastActivityMs[id] = now
+                return@forEach
+            }
+            if (now - last < WORK_AUTO_CLOSE_MS) return@forEach
+            if (workAutoCloseBlocked(id)) {
+                // Terhalang: jangan tutup, dan beri jendela penuh lagi
+                // setelah halangan hilang (timer dari aktivitas terakhir
+                // yang terhalang tidak boleh langsung menutup).
+                workLastActivityMs[id] = now
+                return@forEach
+            }
+            if (Hub.closeWorkView(id)) {
+                workLastActivityMs.remove(id)
+                workUserPins.remove(id)
+                workAgentPins.remove(id)
+                uninstallChooserHooks(id)
+                Log.i(TAG, "browser kerja slot $id ditutup otomatis (nganggur 20 menit)")
+                notifyActivity()
+            }
+        }
+    }
+
+    /** pin_work/unpin_work: agent menahan/melepas jendela slot kerjanya sendiri. */
+    private fun pinWork(agent: AgentRecord, args: JSONObject, pin: Boolean): JSONObject {
+        val workId = workAccounts[agent.agentId]
+            ?: fail("no_work_account: pin_work butuh slot kerja dulu lewat switch_account")
+        if (args.has("accountId") && !args.isNull("accountId") &&
+            args.optInt("accountId", -1) != workId
+        ) {
+            fail("forbidden: agent hanya bisa pin slot kerjanya sendiri ($workId)")
+        }
+        if (pin) {
+            workAgentPins.getOrPut(workId) {
+                ConcurrentHashMap.newKeySet<String>()
+            }.add(agent.agentId)
+        } else {
+            workAgentPins[workId]?.remove(agent.agentId)
+            // Lepas pin = timer 20 menit mulai dari sekarang.
+            touchWork(workId)
+        }
+        notifyActivity()
+        return JSONObject()
+            .put("accountId", workId)
+            .put("pinned", isWorkPinned(workId))
+            .put("autoCloseMs", WORK_AUTO_CLOSE_MS)
+    }
 
     /**
      * Agent paling baru aktif yang pill-nya harus tampil, atau null.
@@ -572,6 +713,7 @@ object RemoteControl {
      * (lihat onUserInteractedWithPage).
      */
     fun onUserOpenedAccount(accountId: Int) {
+        touchWork(accountId)
         // User menonton: segarkan jendela pill supaya setelah balik ke chat
         // pill tetap tampil dan bisa tap lagi buat lihat browser (bolak-balik).
         workAccounts.forEach { (agentId, workId) ->
@@ -588,6 +730,7 @@ object RemoteControl {
      * membawa user kembali melihat browser dalam mode nonton.
      */
     fun onUserReturnedToChat(accountId: Int) {
+        touchWork(accountId)
         workAccounts.forEach { (agentId, workId) ->
             if (workId == accountId && agents.containsKey(agentId)) {
                 lastActivityMs[agentId] = System.currentTimeMillis()
@@ -603,6 +746,7 @@ object RemoteControl {
      * Tap pill/tombol UI MuseHub tidak lewat sini.
      */
     fun onUserInteractedWithPage(accountId: Int) {
+        touchWork(accountId)
         val now = System.currentTimeMillis()
         var changed = false
         workAccounts.forEach { (agentId, workId) ->
@@ -622,6 +766,7 @@ object RemoteControl {
 
     /** User melepas pause lewat pill: agent boleh lanjut di background. */
     fun resumeAgent(agentId: String) {
+        pausedAgents[agentId]?.let { touchWork(it) }
         if (pausedAgents.remove(agentId) != null) {
             // Segarkan jendela pill supaya user melihat agent jalan lagi.
             lastActivityMs[agentId] = System.currentTimeMillis()
@@ -1334,7 +1479,7 @@ object RemoteControl {
     private fun executeCommand(agent: AgentRecord, cmd: String, args: JSONObject, deadline: Long): JSONObject {
         // Pause oleh user: hanya status/list_accounts/release yang boleh lewat.
         if (pausedAgents.containsKey(agent.agentId) &&
-            cmd !in setOf("status", "list_accounts", "release")
+            cmd !in setOf("status", "list_accounts", "release", "pin_work", "unpin_work")
         ) {
             fail(
                 "paused_by_user: user sedang mengambil alih browser slot " +
@@ -1349,6 +1494,8 @@ object RemoteControl {
                 clearAgentSession(agent.agentId)
                 JSONObject().put("released", true).put("background", true)
             }
+            "pin_work" -> pinWork(agent, args, pin = true)
+            "unpin_work" -> pinWork(agent, args, pin = false)
             "popup_list" -> popupList(agent, args, deadline)
             "navigate", "back", "forward", "reload", "read_text", "dom",
             "click", "type", "scroll", "screenshot", "popup_close",
@@ -1360,6 +1507,7 @@ object RemoteControl {
                 val t = resolveTarget(agent, args, deadline)
                 acquireLock(agent, t)
                 workAccounts[agent.agentId] = t.accountId
+                touchWork(t.accountId)
                 markActivity(agent)
                 checkShopeeBefore(agent, cmd, t, deadline)
                 when (cmd) {
@@ -1565,6 +1713,8 @@ object RemoteControl {
             .put("background", true)
             .put("paused", pausedAgents.containsKey(agent.agentId))
             .put("workAccountId", workId ?: JSONObject.NULL)
+            .put("workPinned", workId != null && isWorkPinned(workId))
+            .put("workAutoCloseMs", WORK_AUTO_CLOSE_MS)
             .put("visibleAccountId", Hub.visibleAccountId)
             .put("currentAccountId", currentAccountProvider?.invoke() ?: Hub.visibleAccountId)
             .put("userViewingWorkAccount", workId != null && workId == Hub.workBrowserVisibleAccountId)
@@ -1600,6 +1750,7 @@ object RemoteControl {
         // Pindah slot kerja: lock lama di slot lain dilepas.
         locks.entries.removeAll { it.value.agentId == agent.agentId }
         workAccounts[agent.agentId] = accountId
+        touchWork(accountId)
         markActivity(agent)
         return JSONObject()
             .put("accountId", accountId)

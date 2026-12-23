@@ -1177,6 +1177,23 @@ object Hub {
 
     fun workView(id: Int): WebView? = workViews[id]
     fun hasWorkView(id: Int): Boolean = workViews.containsKey(id)
+
+    /**
+     * Tutup jendela browser kerja akun [id] saja (chat tetap hidup):
+     * popup kerja ditutup, WebView kerja dihancurkan. Perintah agent
+     * berikutnya membuatnya ulang lewat ensureWork. Harus di main thread.
+     * Mengembalikan false bila memang tidak ada jendela kerja.
+     */
+    fun closeWorkView(id: Int): Boolean {
+        val w = workViews.remove(id) ?: return false
+        dismissPopupsFor(id, includeWork = true)
+        if (id == workBrowserVisibleAccountId) workBrowserVisibleAccountId = -1
+        (w.parent as? ViewGroup)?.removeView(w)
+        try { w.stopLoading() } catch (_: Exception) { }
+        w.destroy()
+        onUrlChanged?.invoke(id)
+        return true
+    }
     fun workUrl(id: Int): String? = workViews[id]?.url
     fun workTitle(id: Int): String? = workViews[id]?.title
 

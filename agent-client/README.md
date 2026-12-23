@@ -57,6 +57,8 @@ node musehub-agent.mjs semantic_act '{"action":"click","role":"button","name":"H
 node musehub-agent.mjs semantic_act '{"action":"click","ref":"1.3"}'   # nomor 3 dari snapshot 1
 node musehub-agent.mjs semantic_act '{"action":"click","n":3}'         # nomor snapshot terakhir 
 node musehub-agent.mjs upload --file /tmp/foto.jpg --mode input --selector 'input[type=file]'
+node musehub-agent.mjs pin_work  # tahan jendela kerja agar tidak ditutup otomatis (20 mnt nganggur)
+node musehub-agent.mjs unpin_work # lepas pin; timer tutup otomatis mulai
 node musehub-agent.mjs release   # selesai: lepas lock + slot kerja + pill di HP
 ```
 
@@ -67,7 +69,7 @@ Alternatif config lewat env: `MUSEHUB_RELAY_URL`, `MUSEHUB_DEVICE_ID`,
 `MUSEHUB_AGENT_NAME`. Flag mengalahkan env, env mengalahkan config tersimpan.
 
 Perintah yang didukung: `status`, `list_accounts`, `switch_account`,
-`release`, `navigate`, `back`, `forward`, `reload`, `read_text`, `dom`,
+`release`, `pin_work`, `unpin_work`, `navigate`, `back`, `forward`, `reload`, `read_text`, `dom`,
 `click`, `type`, `semantic_snapshot`, `semantic_find`, `semantic_act`,
 `scroll`, `screenshot`, `popup_list`, `popup_close`,
 dan jembatan file `download_file`, `download_status`, `downloads`,
@@ -202,6 +204,15 @@ dan timeout client untuk `semantic_act` otomatis menunggu dialog itu.
 - `release` mengakhiri sesi aktivitas agent: lock WebView, slot kerja,
   dan pill dilepas. Panggil saat pekerjaan selesai. Setelah `release`,
   perintah browser berikutnya butuh `switch_account` lagi.
+- Jendela browser kerja ditutup otomatis setelah 20 menit nganggur
+  (ikon globe hilang; perintah berikutnya membuka ulang). Bila halaman
+  sengaja ditinggal untuk dilanjutkan, `pin_work` dulu sebelum
+  `release` (library: `agent.pinWork()`), lalu `unpin_work`
+  (`agent.unpinWork()`) saat selesai. Pin hanya slot kerja sendiri dan
+  bertahan melewati `release`; user juga bisa pin/lepas dengan tekan
+  lama ikon globe. Tidak ditutup selama sesi aktif, user menonton,
+  pause, approval pembayaran menunggu, atau upload/download berjalan.
+  `status` memuat `workPinned`/`workAutoCloseMs`.
 - `status` memuat field background: `background:true`, `paused` (bool),
   `workAccountId` (int atau `null`), `visibleAccountId` (slot yang sedang
   dilihat user), `userViewingWorkAccount` (bool). `list_accounts` juga

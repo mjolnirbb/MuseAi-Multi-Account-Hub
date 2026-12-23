@@ -311,6 +311,21 @@ class MainActivity : Activity() {
             contentDescription = "Buka browser kerja slot ini"
             setPadding(dp(10), dp(10), dp(10), dp(10))
             setOnClickListener { onBrowserButtonClicked() }
+            // Tekan lama: pin/lepas halaman kerja slot ini agar tidak
+            // ditutup otomatis setelah 20 menit nganggur.
+            setOnLongClickListener {
+                val id = currentId
+                if (id != -1 && Hub.hasWorkView(id)) {
+                    val pinned = RemoteControl.toggleUserWorkPin(id)
+                    toast(
+                        if (pinned) "Browser kerja di-pin — tidak ditutup otomatis"
+                        else "Pin browser kerja dilepas — tutup otomatis 20 menit nganggur",
+                        false
+                    )
+                    updateBrowserButton()
+                }
+                true
+            }
         }
         container.addView(
             browserButton,
@@ -1466,6 +1481,17 @@ class MainActivity : Activity() {
         val show = currentId != -1 && viewingWorkId == -1 && inChat &&
             Hub.hasWorkView(currentId)
         browserButton.visibility = if (show) View.VISIBLE else View.GONE
+        // Indikasi halus ter-pin: ring aksen di lingkaran ikon globe.
+        val pinned = show && RemoteControl.isWorkPinned(currentId)
+        (browserButton.background as? GradientDrawable)?.setStroke(
+            if (pinned) dp(2) else 0,
+            if (pinned) accent else Color.TRANSPARENT
+        )
+        browserButton.contentDescription = if (pinned) {
+            "Buka browser kerja slot ini (ter-pin, tekan lama untuk lepas)"
+        } else {
+            "Buka browser kerja slot ini (tekan lama untuk pin)"
+        }
         // WebView chat bisa terpasang belakangan dan menutupi overlay.
         if (show && ::container.isInitialized) container.bringChildToFront(browserButton)
     }
