@@ -71,6 +71,8 @@ class MainActivity : Activity() {
     private var pendingWebPermission: PermissionRequest? = null
     private var pendingGeolocation: Pair<String, GeolocationPermissions.Callback>? = null
 
+    private lateinit var rootView: LinearLayout
+    private lateinit var headerView: LinearLayout
     private lateinit var container: FrameLayout
     private lateinit var strip: LinearLayout
     private lateinit var stripScroll: HorizontalScrollView
@@ -99,8 +101,11 @@ class MainActivity : Activity() {
 
     private val prefs by lazy { getSharedPreferences("hub", MODE_PRIVATE) }
     private val multi: Boolean get() = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+    /** Tema chat slot yang sedang dilihat (null = fallback tema sistem). */
+    private var chatDarkOverride: Boolean? = null
     private val dark: Boolean
-        get() = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        get() = chatDarkOverride ?:
+            ((resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES)
     private val bg: Int get() = if (dark) Color.parseColor("#111318") else Color.parseColor("#FFFFFF")
     private val surface: Int get() = if (dark) Color.parseColor("#1B1E25") else Color.parseColor("#F3F4F7")
     private val textMain: Int get() = if (dark) Color.parseColor("#F1F2F4") else Color.parseColor("#14161A")
@@ -112,6 +117,33 @@ class MainActivity : Activity() {
     )
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun dialogThemeRes(): Int =
+        if (dark) android.R.style.Theme_Material_Dialog_Alert
+        else android.R.style.Theme_Material_Light_Dialog_Alert
+
+    /** Terapkan tema chat slot ini ke chrome MuseHub (header, slot, pill,
+     *  ikon, dialog berikutnya). null = kembali ke tema sistem. */
+    private fun applyChatTheme(darkTheme: Boolean?) {
+        if (chatDarkOverride == darkTheme) return
+        chatDarkOverride = darkTheme
+        if (!::rootView.isInitialized) return
+        rootView.setBackgroundColor(bg)
+        headerView.setBackgroundColor(bg)
+        if (::container.isInitialized) container.setBackgroundColor(bg)
+        if (::remoteLabel.isInitialized) remoteLabel.setTextColor(textSub)
+        if (::browserButton.isInitialized) {
+            browserButton.imageTintList = ColorStateList.valueOf(textMain)
+            (browserButton.background as? GradientDrawable)?.setColor(
+                if (dark) Color.parseColor("#262A33") else Color.WHITE)
+        }
+        if (::agentPill.isInitialized) {
+            (agentPill.background as? GradientDrawable)?.setColor(
+                Color.parseColor(if (dark) "#262A33" else "#1F2430"))
+        }
+        styleSystemBars()
+        if (::strip.isInitialized) buildStrip()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -131,9 +163,11 @@ class MainActivity : Activity() {
             // wrap ke baris ke-2. Insets ditangani manual & stabil di bawah.
             fitsSystemWindows = false
         }
+        rootView = root
         applyStableInsets(root)
 
         val header = LinearLayout(this).apply {
+            headerView = this
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(6), dp(6), dp(4), dp(4))
@@ -315,6 +349,9 @@ class MainActivity : Activity() {
                 }
                 else -> launchFileChooser(callback, params)
             }
+        }
+        Hub.onChatTheme = { accountId, darkTheme ->
+            if (accountId == currentId) runOnUiThread { applyChatTheme(darkTheme) }
         }
         Hub.onCropImageRequest = { _, webView, bytes, _, index ->
             runOnUiThread { showCropDialog(webView, bytes, index) }
@@ -566,7 +603,7 @@ class MainActivity : Activity() {
             addView(cropView, LinearLayout.LayoutParams(MATCH_PARENT, dp(420)))
             addView(modeRow)
         }
-        AlertDialog.Builder(this)
+        AlertDialog.Builder(this, dialogThemeRes())
             .setTitle("Crop gambar")
             .setView(box)
             .setNegativeButton("Batal", null)
@@ -888,7 +925,7 @@ class MainActivity : Activity() {
             setPadding(dp(20), dp(8), dp(20), dp(4))
             addView(input, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
-        val builder = AlertDialog.Builder(this)
+        val builder = AlertDialog.Builder(this, dialogThemeRes())
             .setTitle(title)
             .setView(box)
             .setPositiveButton(positiveLabel) { _, _ -> onSubmit(input.text.toString()) }
@@ -921,7 +958,7 @@ class MainActivity : Activity() {
 
     private fun showMenu(acc: Acc) {
         val capture = Hub.captureEnabled(this)
-        AlertDialog.Builder(this)
+        AlertDialog.Builder(this, dialogThemeRes())
             .setTitle(acc.name)
             .setItems(
                 arrayOf(
@@ -938,7 +975,7 @@ class MainActivity : Activity() {
                         Hub.chatView(acc.id)?.reload()
                     }
                     1 -> rename(acc)
-                    2 -> AlertDialog.Builder(this)
+                    2 -> AlertDialog.Builder(this, dialogThemeRes())
                         .setTitle("Info: ${acc.name}")
                         .setMessage(Hub.info(this, acc.id))
                         .setPositiveButton("Tutup", null)
@@ -973,7 +1010,7 @@ class MainActivity : Activity() {
     }
 
     private fun confirmDelete(acc: Acc) {
-        AlertDialog.Builder(this)
+        AlertDialog.Builder(this, dialogThemeRes())
             .setTitle("Hapus ${acc.name}?")
             .setMessage("Sesi login akun ini di aplikasi dihapus. Akun Muse-nya sendiri tidak terhapus.")
             .setPositiveButton("Hapus") { _, _ -> delete(acc) }
@@ -999,6 +1036,7 @@ class MainActivity : Activity() {
         if (viewingWorkId != -1) hideWorkBrowser()
         prefs.edit().putInt("last", id).apply()
         currentId = id
+        applyChatTheme(Hub.chatThemes[id])
         if (resumedFlag) {
             Hub.visibleAccountId = id
             // User membuka slot ini sendiri = nonton saja, agent tetap jalan.
@@ -1477,7 +1515,7 @@ class MainActivity : Activity() {
             decided = true
             RemoteControl.decidePair(agentId, approve, always)
         }
-        AlertDialog.Builder(this)
+        AlertDialog.Builder(this, dialogThemeRes())
             .setTitle("Kendali Browser")
             .setMessage("$name mau kendalikan browser?\n\nSidik jari agent: $fingerprint\n\nNama bisa dipalsukan agent lain. Cocokkan sidik jari ini dengan yang ditampilkan agent yang memang kamu minta, sebelum mengizinkan.")
             .setNegativeButton("Tolak") { _, _ -> decide(false, false) }
@@ -1504,7 +1542,7 @@ class MainActivity : Activity() {
             respond(approve)
         }
         val where = if (url.isNotBlank()) "\n\nHalaman: $url" else ""
-        AlertDialog.Builder(this)
+        AlertDialog.Builder(this, dialogThemeRes())
             .setTitle("Persetujuan pembayaran")
             .setMessage("$name (slot $accountId) minta izin:\n$label$where\n\n" +
                 "Persetujuan ini hanya untuk aksi ini. Tanpa persetujuan, aksi dibatalkan.")
@@ -1614,7 +1652,7 @@ class MainActivity : Activity() {
         }
 
         val scroll = ScrollView(this).apply { addView(content) }
-        dialogRef = AlertDialog.Builder(this)
+        dialogRef = AlertDialog.Builder(this, dialogThemeRes())
             .setTitle("Kendali Browser")
             .setView(scroll)
             .setPositiveButton("Simpan") { _, _ ->
@@ -1637,7 +1675,7 @@ class MainActivity : Activity() {
     }
 
     private fun askBackgroundConsent() {
-        AlertDialog.Builder(this)
+        AlertDialog.Builder(this, dialogThemeRes())
             .setTitle("Jalankan di latar belakang?")
             .setMessage(
                 "Muse Hub bisa tetap berjalan di belakang layar, bahkan setelah dibersihkan dari " +
@@ -1683,7 +1721,7 @@ class MainActivity : Activity() {
             return
         }
         var decided = false
-        AlertDialog.Builder(this)
+        AlertDialog.Builder(this, dialogThemeRes())
             .setTitle("Izin ${what.joinToString(" & ")}")
             .setMessage("$host meminta akses ${what.joinToString(" dan ")}. Izinkan sekali?")
             .setPositiveButton("Izinkan sekali") { _, _ ->
@@ -1725,7 +1763,7 @@ class MainActivity : Activity() {
         }
         val host = uri?.host ?: "situs tidak dikenal"
         var decided = false
-        AlertDialog.Builder(this)
+        AlertDialog.Builder(this, dialogThemeRes())
             .setTitle("Izin lokasi")
             .setMessage("$host meminta lokasi kamu. Izinkan sekali?")
             .setPositiveButton("Izinkan sekali") { _, _ ->

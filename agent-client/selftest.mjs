@@ -642,6 +642,44 @@ try {
     ok("crop thumbnail: deteksi typing box, avatar/gambar chat aman, gagal tanpa merusak");
   }
 
+  // --- tema mengikuti chat ---
+  {
+    const hubKt = fs.readFileSync(
+      new URL("../app/src/main/java/com/example/musehub/Hub.kt", import.meta.url), "utf8");
+    const mainKt = fs.readFileSync(
+      new URL("../app/src/main/java/com/example/musehub/MainActivity.kt", import.meta.url), "utf8");
+    assert.ok(hubKt.includes("chatTheme"), "deteksi tema chat ada");
+    assert.ok(mainKt.includes("chatDarkOverride"), "override tema chat ada");
+    assert.ok(mainKt.includes("applyChatTheme(Hub.chatThemes[id])"), "pindah slot terapkan tema slot itu");
+    const m = hubKt.match(/private val THEME_JS = """([\s\S]*?)"""\.trimIndent\(\)/);
+    assert.ok(m, "THEME_JS ditemukan");
+    function runTheme(className, bg) {
+      const sent = [];
+      const sandbox = {
+        location: { hostname: "muse.ai" },
+        innerWidth: 400, innerHeight: 800,
+        document: {
+          documentElement: { className },
+          body: { className: "" },
+          elementFromPoint: () => null,
+        },
+        getComputedStyle: () => ({ colorScheme: "", backgroundColor: bg }),
+        MuseToolsNative: { postMessage: (d) => sent.push(JSON.parse(d)) },
+        setInterval: () => {}, MutationObserver: class { observe() {} },
+        console,
+      };
+      sandbox.window = sandbox;
+      vm.createContext(sandbox);
+      vm.runInContext(m[1], sandbox);
+      return sent;
+    }
+    assert.equal(runTheme("dark", "rgb(255,255,255)")[0].dark, true);
+    assert.equal(runTheme("", "rgb(17,19,24)")[0].dark, true, "latar gelap terdeteksi");
+    assert.equal(runTheme("", "rgb(255,255,255)")[0].dark, false, "latar terang terdeteksi");
+    assert.equal(runTheme("", "rgba(0,0,0,0)").length, 0, "tidak andal = diam, fallback sistem");
+    ok("tema chat: kelas dark + luminansi latar, gagal deteksi fallback sistem");
+  }
+
   console.log(`\nSELFTEST LULUS (${passed} grup pemeriksaan)`);
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });

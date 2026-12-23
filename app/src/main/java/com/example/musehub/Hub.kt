@@ -442,6 +442,62 @@ private val CROP_JS = """
 })();
 """.trimIndent()
 
+
+// Tema mengikuti chat Muse: deteksi terang/gelap dari halaman chat slot
+// ini (kelas dark, color-scheme, luminansi latar). Gagal deteksi =
+// tidak kirim apa-apa, native fallback tema sistem.
+private val THEME_JS = """
+(function(){
+  try {
+    if (!/(^|\.)muse\.ai$/.test(location.hostname)) return;
+    if (window.__mhTheme) return;
+    window.__mhTheme = true;
+    var last = null;
+    function lum(rgb){
+      var m = /rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/.exec(rgb || '');
+      if (!m) return null;
+      if (m[4] !== undefined && parseFloat(m[4]) < 0.5) return null;
+      return (0.2126*m[1] + 0.7152*m[2] + 0.0722*m[3]) / 255;
+    }
+    function detect(){
+      try {
+        var html = document.documentElement;
+        var cls = ((html.className || '') + ' ' + (document.body ? document.body.className : '')).toLowerCase();
+        if (/(^|\s|-)dark(\s|-|$)/.test(cls)) return true;
+        if (/(^|\s|-)light(\s|-|$)/.test(cls)) return false;
+        var cs = getComputedStyle(html).colorScheme || '';
+        if (cs.indexOf('dark') >= 0 && cs.indexOf('light') < 0) return true;
+        if (cs.indexOf('light') >= 0 && cs.indexOf('dark') < 0) return false;
+        var els = [document.body, html];
+        for (var i = 0; i < els.length; i++) {
+          if (!els[i]) continue;
+          var l = lum(getComputedStyle(els[i]).backgroundColor);
+          if (l !== null) return l < 0.5;
+        }
+        var el = document.elementFromPoint(window.innerWidth/2, window.innerHeight/3);
+        for (var j = 0; j < 6 && el; j++, el = el.parentElement) {
+          var l2 = lum(getComputedStyle(el).backgroundColor);
+          if (l2 !== null) return l2 < 0.5;
+        }
+      } catch(e) {}
+      return null;
+    }
+    function check(){
+      var d = detect();
+      if (d === null || d === last) return;
+      last = d;
+      try { MuseToolsNative.postMessage(JSON.stringify({t:'chatTheme', dark:d})); } catch(e){}
+    }
+    check();
+    setInterval(check, 2000);
+    try {
+      new MutationObserver(check).observe(document.documentElement,
+        { attributes:true, attributeFilter:['class','style','data-theme'] });
+    } catch(e) {}
+  } catch(e) {}
+})();
+""".trimIndent()
+
 private val BRIDGE_JS = """
 (function(){
   if (window.__museHub) return;
@@ -787,6 +843,10 @@ object Hub {
     /** User klik thumbnail gambar di typing box chat: buka crop native.
      *  (accountId, webView chat, bytes gambar, mime, index thumbnail) */
     var onCropImageRequest: ((Int, WebView, ByteArray, String, Int) -> Unit)? = null
+    /** Tema chat slot terdeteksi berubah: (accountId, dark). */
+    var onChatTheme: ((Int, Boolean) -> Unit)? = null
+    /** Tema chat terakhir per slot (null = belum terdeteksi, fallback sistem). */
+    val chatThemes = ConcurrentHashMap<Int, Boolean>()
     /** Akun yang browser kerjanya sedang dilihat user (-1 = sedang di chat). */
     @Volatile var workBrowserVisibleAccountId: Int = -1
     var visibleAccountId: Int = -1
@@ -1118,6 +1178,7 @@ object Hub {
                     view.evaluateJavascript(FOCUS_GUARD_JS, null)
                     view.evaluateJavascript(COMPOSER_FIX_JS, null)
                     view.evaluateJavascript(CROP_JS, null)
+                    view.evaluateJavascript(THEME_JS, null)
                 }
             }
         }
@@ -2177,6 +2238,18 @@ object Hub {
                     }
                     val index = o.optInt("index", 0).coerceAtLeast(0)
                     mainHandler.post { onCropImageRequest?.invoke(chatId, webView, bytes, mime, index) }
+                }
+                "chatTheme" -> {
+                    val pageHost = try { Uri.parse(webView.url ?: "").host?.lowercase() } catch (_: Exception) { null }
+                    val chatId = chatViews.entries.firstOrNull { it.value === webView }?.key
+                    if (chatId == null ||
+                        !(pageHost == "muse.ai" || pageHost?.endsWith(".muse.ai") == true)) return
+                    if (!toolsRateOk("$originKey|chatTheme", 30)) return
+                    val darkTheme = o.optBoolean("dark", false)
+                    if (chatThemes[chatId] != darkTheme) {
+                        chatThemes[chatId] = darkTheme
+                        mainHandler.post { onChatTheme?.invoke(chatId, darkTheme) }
+                    }
                 }
                 "toast" -> {
                     if (!toolsRateOk("$originKey|toast", 6)) return

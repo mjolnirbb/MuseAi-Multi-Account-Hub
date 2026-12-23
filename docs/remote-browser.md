@@ -246,6 +246,11 @@ Mode background tidak mengubah protokol/relay (1.3) maupun keamanan
   input file tidak dikenali, klik dibiarkan atau penggantian dibatalkan
   dengan lampiran asli tetap utuh, tanpa duplikat. Lampiran non-gambar
   dan browser kerja agent tidak ikut.
+- **Tema mengikuti chat Muse.** Chrome MuseHub (header, deretan slot,
+  pill, ikon Browser, dialog) mengikuti tema terang/gelap chat slot yang
+  sedang dilihat, terdeteksi dari halaman chat (kelas dark, color-scheme,
+  luminansi latar) dan berubah bila tema chat berubah atau pindah slot
+  bertema beda. Bila deteksi tidak andal, fallback ke tema sistem.
 - **Selama pause:** perintah browser dan `switch_account` ditolak dengan
   error **`paused_by_user: ...`**; `status`, `list_accounts`, dan
   `release` tetap boleh. Agent yang kena `paused_by_user` harus berhenti
