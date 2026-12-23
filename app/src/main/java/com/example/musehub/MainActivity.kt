@@ -775,11 +775,11 @@ class MainActivity : Activity() {
 
     private fun styleSystemBars() {
         window.statusBarColor = bg
-        window.navigationBarColor = surface
-        if (!dark) {
-            window.decorView.systemUiVisibility =
-                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
-        }
+        window.navigationBarColor = bg
+        window.decorView.setBackgroundColor(bg)
+        window.decorView.systemUiVisibility = if (!dark) {
+            View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        } else 0
     }
 
     private fun initialOf(name: String): String {
@@ -1037,6 +1037,7 @@ class MainActivity : Activity() {
         prefs.edit().putInt("last", id).apply()
         currentId = id
         applyChatTheme(Hub.chatThemes[id])
+        Hub.refreshChatHelpers(id)
         if (resumedFlag) {
             Hub.visibleAccountId = id
             // User membuka slot ini sendiri = nonton saja, agent tetap jalan.

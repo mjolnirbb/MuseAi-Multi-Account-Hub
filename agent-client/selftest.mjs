@@ -671,13 +671,14 @@ try {
         location: { hostname: "muse.ai" },
         innerWidth: 400, innerHeight: 800,
         document: {
-          documentElement: { className },
-          body: { className: "" },
-          elementFromPoint: () => null,
+          documentElement: { className, getAttribute: () => null },
+          body: { className: "", getAttribute: () => null },
+          querySelector: () => null,
+          elementFromPoint: () => ({ parentElement: null }),
         },
         getComputedStyle: () => ({ colorScheme: "", backgroundColor: bg }),
         MuseToolsNative: { postMessage: (d) => sent.push(JSON.parse(d)) },
-        setInterval: () => {}, MutationObserver: class { observe() {} },
+        setInterval: () => {}, setTimeout: () => {}, MutationObserver: class { observe() {} },
         console,
       };
       sandbox.window = sandbox;
@@ -689,6 +690,12 @@ try {
     assert.equal(runTheme("", "rgb(17,19,24)")[0].dark, true, "latar gelap terdeteksi");
     assert.equal(runTheme("", "rgb(255,255,255)")[0].dark, false, "latar terang terdeteksi");
     assert.equal(runTheme("", "rgba(0,0,0,0)").length, 0, "tidak andal = diam, fallback sistem");
+    // Chat gelap nyata: body transparan, latar gelap di elemen halaman.
+    assert.equal(runTheme("", "rgb(24,24,27)")[0].dark, true, "sampling titik chat gelap");
+    assert.ok(mainKt.includes("window.navigationBarColor = bg"), "bar bawah ikut tema chat");
+    assert.ok(mainKt.includes("setStroke(if (sel) dp(2) else 0, textMain)"),
+      "ring slot aktif putih di dark, gelap di light");
+    assert.ok(hubKt.includes("refreshChatHelpers"), "pindah slot cek ulang tema");
     ok("tema chat: kelas dark + luminansi latar, gagal deteksi fallback sistem");
   }
 
