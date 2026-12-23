@@ -187,7 +187,9 @@ class MainActivity : Activity() {
             scaleX = 0.7f
             scaleY = 0.7f
         }
-        switchHolder.addView(allSwitch, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
+        // Sejajar baris switch Kendali (28dp teratas), bukan tengah kolom.
+        switchHolder.addView(allSwitch, FrameLayout.LayoutParams(
+            dp(44), dp(28), Gravity.TOP or Gravity.CENTER_HORIZONTAL))
 
         // Switch kecil "Kendali Browser" + titik status. Tekan lama = pengaturan.
         remoteDot = View(this).apply {
@@ -210,24 +212,35 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             setTextColor(textSub)
         }
+        // Komposisi kanan atas rapi: dua kolom tetap selebar sama, kedua
+        // switch sejajar pada baris atas yang sama (28dp), titik hijau
+        // berjarak tetap dari switch Kendali, label nama agent terpusat
+        // di bawah switch-nya. Jarak dari deretan slot konsisten.
         val remoteTopRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            addView(remoteDot, LinearLayout.LayoutParams(dp(8), dp(8)))
-            addView(remoteSwitch, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+            addView(remoteDot, LinearLayout.LayoutParams(dp(8), dp(8)).apply {
+                marginEnd = dp(6)
+            })
+            addView(remoteSwitch, LinearLayout.LayoutParams(dp(44), dp(28)))
         }
         val remoteHolder = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            addView(remoteTopRow, LinearLayout.LayoutParams(WRAP_CONTENT, dp(28)))
-            addView(remoteLabel, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(remoteTopRow, LinearLayout.LayoutParams(MATCH_PARENT, dp(28)))
+            addView(remoteLabel, LinearLayout.LayoutParams(MATCH_PARENT, dp(12)))
             setOnLongClickListener { showRemoteSettings(); true }
         }
         remoteSwitch.setOnLongClickListener { showRemoteSettings(); true }
 
         header.addView(stripScroll, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        header.addView(remoteHolder, LinearLayout.LayoutParams(dp(58), WRAP_CONTENT))
-        header.addView(switchHolder, LinearLayout.LayoutParams(dp(48), dp(36)))
+        header.addView(remoteHolder, LinearLayout.LayoutParams(dp(64), dp(40)).apply {
+            marginStart = dp(8)
+        })
+        header.addView(switchHolder, LinearLayout.LayoutParams(dp(52), dp(40)).apply {
+            marginStart = dp(4)
+            marginEnd = dp(2)
+        })
 
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100

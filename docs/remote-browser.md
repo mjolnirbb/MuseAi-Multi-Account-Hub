@@ -241,11 +241,15 @@ Mode background tidak mengubah protokol/relay (1.3) maupun keamanan
   diklik, muncul layar crop native ringan: geser kotak/sudut, pinch,
   mode Bebas atau 1:1, Batal/Selesai. Hasil crop (JPEG maks sisi 2048)
   menggantikan lampiran di typing box, lalu kirim seperti biasa.
-  Pendeteksi thumbnail disisipkan di halaman chat muse.ai dan rapuh
-  terhadap perubahan layout chat: bila thumbnail/composer/tombol hapus/
-  input file tidak dikenali, klik dibiarkan atau penggantian dibatalkan
-  dengan lampiran asli tetap utuh, tanpa duplikat. Lampiran non-gambar
-  dan browser kerja agent tidak ikut.
+  Pendeteksi thumbnail disisipkan di halaman chat muse.ai (document-start
+  + setelah halaman selesai) dan rapuh terhadap perubahan layout chat:
+  bila thumbnail/composer/tombol hapus/input file tidak dikenali, klik
+  dibiarkan atau penggantian dibatalkan dengan lampiran asli tetap utuh,
+  tanpa duplikat. Lampiran non-gambar dan browser kerja agent tidak ikut.
+  Catatan struktur nyata: composer adalah div `role="button"` besar yang
+  memuat thumbnail, textarea, dan tombol "Remove attachment"; tap
+  thumbnail mengenai div composer itu, jadi tombol hapus dikenali dari
+  rect tombolnya sendiri, bukan dari textContent composer.
 - **Tema mengikuti chat Muse.** Chrome MuseHub (header, deretan slot,
   pill, ikon Browser, dialog) mengikuti tema terang/gelap chat slot yang
   sedang dilihat, terdeteksi dari halaman chat (kelas dark, color-scheme,

@@ -343,7 +343,7 @@ private val CROP_JS = """
     }
     function composerOf(el){
       var n = el;
-      for (var i = 0; i < 12 && n; i++, n = n.parentElement) {
+      for (var i = 0; i < 20 && n; i++, n = n.parentElement) {
         if (n.querySelector && n.querySelector(
           'textarea,[contenteditable="true"],[contenteditable=""],[role="textbox"],input[type="text"]')) return n;
       }
@@ -374,26 +374,56 @@ private val CROP_JS = """
       return Array.prototype.filter.call(
         document.querySelectorAll('div,span,button,[role="button"]'), isThumb);
     }
-    function isRemoveTarget(el){
+    // Struktur nyata chat muse.ai (diinspeksi 2026-12-24): composer
+    // adalah div role="button" besar yang MEMUAT thumbnail, textarea,
+    // dan tombol "Remove attachment". Tap thumbnail mengenai div
+    // composer itu sendiri. Versi lama membaca textContent ancestor
+    // role="button" itu, menemukan kata "remove" dari tombol hapus di
+    // dalamnya, lalu menganggap SEMUA tap thumbnail sebagai tap hapus
+    // -> crop tidak pernah muncul. Jadi: label hanya dari aria-label/
+    // title elemen tombol itu sendiri, textContent hanya untuk tombol
+    // kecil berteks pendek, dan kontainer composer tidak pernah
+    // dianggap tombol hapus.
+    function isRemoveTarget(el, x, y){
       var n = el;
       for (var i = 0; i < 4 && n; i++, n = n.parentElement) {
+        var isBtn = n.tagName === 'BUTTON' ||
+          (n.getAttribute && n.getAttribute('role') === 'button');
+        if (!isBtn) continue;
+        var r = n.getBoundingClientRect ? n.getBoundingClientRect() : null;
+        // Kontainer besar (composer) bukan tombol hapus, apa pun isinya.
+        if (r && (r.width > 64 || r.height > 64)) continue;
+        if (n.querySelector && n.querySelector('textarea,[contenteditable="true"]')) continue;
         var label = ((n.getAttribute && (n.getAttribute('aria-label') || '')) + ' ' +
-          (n.getAttribute && (n.getAttribute('title') || '')) + ' ' +
-          (n.tagName === 'BUTTON' || (n.getAttribute && n.getAttribute('role') === 'button')
-            ? (n.textContent || '') : '')).toLowerCase();
+          (n.getAttribute && (n.getAttribute('title') || ''))).toLowerCase();
         if (/remove|delete|hapus|close|tutup|×|✕/.test(label)) return true;
-        if (n.tagName === 'BUTTON' || (n.getAttribute && n.getAttribute('role') === 'button')) {
-          // Tombol kecil di pojok thumbnail = hapus; jangan rebut kliknya.
-          var r = n.getBoundingClientRect ? n.getBoundingClientRect() : null;
-          if (r && r.width <= 44 && r.height <= 44) return true;
-        }
+        var text = (n.textContent || '').trim().toLowerCase();
+        if (text.length <= 24 && /remove|delete|hapus|close|tutup|×|✕/.test(text)) return true;
+        // Tombol kecil tanpa label di titik tap = hapus; jangan rebut.
+        if (r && r.width <= 44 && r.height <= 44 &&
+            (x === undefined || (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom))) return true;
       }
       return false;
     }
-    // Klik nyata sering mengenai overlay/div di atas <img>, jadi
+    // Tombol hapus nyata: button aria-label "Remove attachment" 20x20
+    // di pojok kanan atas thumbnail. Tap di rect-nya = hapus, bukan crop.
+    function pointOnRemove(x, y){
+      var btns = document.querySelectorAll('button,[role="button"]');
+      for (var i = 0; i < btns.length; i++) {
+        var label = ((btns[i].getAttribute('aria-label') || '') + ' ' +
+          (btns[i].getAttribute('title') || '')).toLowerCase();
+        if (!/remove|delete|hapus/.test(label)) continue;
+        var r = btns[i].getBoundingClientRect();
+        if (r.width <= 64 && r.height <= 64 &&
+            x >= r.left - 4 && x <= r.right + 4 && y >= r.top - 4 && y <= r.bottom + 4) return true;
+      }
+      return false;
+    }
+    // Klik nyata mengenai div composer di atas <img>, jadi
     // e.target.closest('img') kosong. Cari thumbnail dari titik klik.
     function thumbAtPoint(x, y, target){
-      if (isRemoveTarget(target)) return null;
+      if (pointOnRemove(x, y)) return null;
+      if (isRemoveTarget(target, x, y)) return null;
       var list = thumbs();
       for (var i = 0; i < list.length; i++) {
         var r = list[i].getBoundingClientRect();
@@ -409,23 +439,54 @@ private val CROP_JS = """
       }
       return btoa(out);
     }
-    document.addEventListener('click', function(e){
+    var lastCropAt = 0, downAt = null;
+    function openCrop(img, index){
+      var now = Date.now();
+      if (now - lastCropAt < 1200) return;
+      lastCropAt = now;
+      var src = srcOf(img);
+      fetch(src).then(function(r){ return r.blob(); }).then(function(blob){
+        if (!blob || (blob.type && blob.type.indexOf('image/') !== 0)) throw new Error('bukan gambar');
+        return blob.arrayBuffer().then(function(buf){
+          send({t:'cropImage', index:index, mime:blob.type || 'image/jpeg', data:b64(buf)});
+        });
+      }).catch(function(){
+        // Fallback: gambar ulang <img> ke canvas (mis. fetch blob ditolak).
+        try {
+          var c = document.createElement('canvas');
+          c.width = img.naturalWidth || img.width;
+          c.height = img.naturalHeight || img.height;
+          c.getContext('2d').drawImage(img, 0, 0);
+          var data = c.toDataURL('image/jpeg', 0.92).split(',')[1];
+          if (!data) throw new Error('canvas kosong');
+          send({t:'cropImage', index:index, mime:'image/jpeg', data:data});
+        } catch(e2) { send({t:'toast', text:'Gagal membaca gambar untuk crop.'}); }
+      });
+    }
+    function handleTap(e){
       try {
         if (!e.isTrusted) return;
         var img = thumbAtPoint(e.clientX, e.clientY, e.target);
         if (!img) return;
-        var list = thumbs();
-        var index = list.indexOf(img);
+        var index = thumbs().indexOf(img);
         if (index < 0) return;
         e.preventDefault(); e.stopPropagation();
-        var src = srcOf(img);
-        fetch(src).then(function(r){ return r.blob(); }).then(function(blob){
-          if (!blob || (blob.type && blob.type.indexOf('image/') !== 0)) throw new Error('bukan gambar');
-          return blob.arrayBuffer().then(function(buf){
-            send({t:'cropImage', index:index, mime:blob.type || 'image/jpeg', data:b64(buf)});
-          });
-        }).catch(function(){ send({t:'toast', text:'Gagal membaca gambar untuk crop.'}); });
+        openCrop(img, index);
       } catch(err) {}
+    }
+    document.addEventListener('click', handleTap, true);
+    // Halaman bisa menelan click pada composer; pointerup tap singkat
+    // tanpa geser tetap membuka crop (dedupe di openCrop).
+    document.addEventListener('pointerdown', function(e){
+      if (e.isTrusted) downAt = { x: e.clientX, y: e.clientY, t: Date.now() };
+    }, true);
+    document.addEventListener('pointerup', function(e){
+      if (!e.isTrusted || !downAt) return;
+      var moved = Math.abs(e.clientX - downAt.x) + Math.abs(e.clientY - downAt.y);
+      var held = Date.now() - downAt.t;
+      downAt = null;
+      if (moved > 24 || held > 800) return;
+      handleTap(e);
     }, true);
     function findFileInput(){
       var inputs = Array.prototype.slice.call(document.querySelectorAll('input[type="file"]'));
@@ -1308,6 +1369,11 @@ object Hub {
                     handleToolsMessage(app, view, message.data, sourceOrigin)
                 }
                 WebViewCompat.addDocumentStartJavaScript(w, TOOLS_JS, setOf("*", "https://muse.ai", "https://*.muse.ai"))
+                // Pendeteksi crop thumbnail sejak document-start agar pasti
+                // terpasang walau onPageFinished terlewat (restore SPA);
+                // guard __mhCrop mencegah listener ganda.
+                WebViewCompat.addDocumentStartJavaScript(
+                    w, CROP_JS, setOf("https://muse.ai", "https://*.muse.ai"))
             } catch (e: Exception) { }
             if (captureEnabled(app)) {
                 try {

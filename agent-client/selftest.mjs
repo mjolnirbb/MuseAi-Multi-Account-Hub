@@ -596,16 +596,33 @@ try {
     // Ikon globe: kalibrasi screenshot (turun 4dp, kiri 6dp, glyph kecil).
     assert.ok(mainKt.includes("topMargin = dp(12); marginEnd = dp(98)"), "posisi ikon globe terkalibrasi");
     assert.ok(mainKt.includes("setPadding(dp(10), dp(10), dp(10), dp(10))"), "glyph globe diperkecil");
+    // Kontrol kanan atas rapi: kolom tetap, switch sejajar baris 28dp,
+    // titik hijau berjarak tetap, jarak dari deretan slot konsisten.
+    assert.ok(mainKt.includes("LinearLayout.LayoutParams(dp(64), dp(40))"), "kolom Kendali tetap");
+    assert.ok(mainKt.includes("LinearLayout.LayoutParams(dp(52), dp(40))"), "kolom switch kanan tetap");
+    assert.ok(mainKt.includes("Gravity.TOP or Gravity.CENTER_HORIZONTAL"), "switch kanan sejajar Kendali");
+    assert.ok(mainKt.includes("marginEnd = dp(6)"), "jarak titik hijau tetap");
     // Crop hanya dari klik thumbnail, bukan dari file chooser.
     assert.ok(hubKt.includes("cropImage"), "aksi cropImage ada");
     const m = hubKt.match(/private val CROP_JS = """([\s\S]*?)"""\.trimIndent\(\)/);
     assert.ok(m, "CROP_JS ditemukan di Hub.kt");
     const listeners = {};
+    // Struktur nyata muse.ai: composer div role="button" besar memuat
+    // thumbnail + textarea + tombol "Remove attachment"; textContent-nya
+    // ikut memuat kata "remove". Tap thumbnail mengenai composer ini.
+    const removeBtnReal = { tagName: "BUTTON", parentElement: null, closest: () => null,
+      getAttribute: (k) => (k === "aria-label" ? "Remove attachment" : null), textContent: "",
+      querySelector: () => null,
+      getBoundingClientRect: () => ({ top: 705, left: 116, right: 136, bottom: 725, width: 20, height: 20 }) };
     const composer = {
-      parentElement: null,
+      tagName: "DIV", parentElement: null, closest: () => null,
+      getAttribute: (k) => (k === "role" ? "button" : k === "aria-label" ? "Message" : null),
+      textContent: "Remove attachment crop-test.jpg Message",
+      getBoundingClientRect: () => ({ top: 686, left: 12, right: 399, bottom: 844, width: 387, height: 158 }),
       querySelector: (sel) => (sel.includes("textarea") ? {} : null),
-      querySelectorAll: () => [],
+      querySelectorAll: (sel) => (sel.includes("button") ? [removeBtnReal] : []),
     };
+    removeBtnReal.parentElement = composer;
     function fakeImg(top, width, src, parent) {
       return {
         tagName: "IMG", src, currentSrc: src, parentElement: parent,
@@ -621,7 +638,8 @@ try {
       innerHeight: 800,
       document: {
         addEventListener: (type, fn, capture) => { listeners[type + ":" + capture] = fn; },
-        querySelectorAll: (sel) => (sel === "img" ? [thumb] : []),
+        querySelectorAll: (sel) => (sel === "img" ? [thumb]
+          : sel.includes("button") ? [removeBtnReal] : []),
       },
       fetch: () => Promise.reject(new Error("no")),
       MuseToolsNative: { postMessage: () => {} },
@@ -635,18 +653,18 @@ try {
     assert.equal(sandbox.__mhCropTest.isThumb(thumb), true, "thumbnail typing box dikenali");
     assert.equal(sandbox.__mhCropTest.isThumb(avatar), false, "avatar header tidak ikut crop");
     assert.equal(sandbox.__mhCropTest.isThumb(big), false, "gambar besar chat tidak ikut crop");
-    // Klik nyata mengenai overlay di atas img: deteksi dari titik klik.
-    const overlay = { tagName: "DIV", parentElement: composer, closest: () => null,
-      getAttribute: () => null, textContent: "" };
-    assert.equal(sandbox.__mhCropTest.thumbAtPoint(50, 730, overlay), thumb,
-      "klik overlay di atas thumbnail membuka crop");
-    assert.equal(sandbox.__mhCropTest.thumbAtPoint(300, 730, overlay), null,
-      "klik di luar thumbnail tidak membuka crop");
-    const removeBtn = { tagName: "BUTTON", parentElement: composer, closest: () => null,
-      getAttribute: (k) => (k === "aria-label" ? "Remove attachment" : null), textContent: "",
-      getBoundingClientRect: () => ({ top: 700, left: 70, right: 94, bottom: 724, width: 24, height: 24 }) };
-    assert.equal(sandbox.__mhCropTest.thumbAtPoint(80, 710, removeBtn), null,
+    // Tap nyata mengenai div composer role="button" (target = composer),
+    // bukan img. Composer memuat teks "Remove attachment" tetapi bukan
+    // tombol hapus: tap thumbnail tetap membuka crop. (Bug Build #69-72:
+    // textContent composer membuat semua tap dianggap tap hapus.)
+    assert.equal(sandbox.__mhCropTest.thumbAtPoint(50, 730, composer), thumb,
+      "tap thumbnail mengenai composer membuka crop");
+    assert.equal(sandbox.__mhCropTest.thumbAtPoint(300, 730, composer), null,
+      "tap composer di luar thumbnail tidak membuka crop");
+    assert.equal(sandbox.__mhCropTest.thumbAtPoint(126, 715, removeBtnReal), null,
       "tombol hapus lampiran tidak direbut crop");
+    assert.equal(sandbox.__mhCropTest.thumbAtPoint(126, 715, composer), null,
+      "tap titik tombol hapus tidak membuka crop walau target composer");
     // Gagal aman: tanpa tombol hapus/input, lampiran asli tidak disentuh.
     assert.equal(
       sandbox.__mhReplaceAttachment(0, Buffer.from("x").toString("base64"), "image/jpeg", "crop.jpg"),
