@@ -224,10 +224,12 @@ Mode background tidak mengubah protokol/relay (1.3) maupun keamanan
   kembali melihat browser; bolak-balik chat <-> browser bisa berkali-kali
   tanpa kehilangan halaman. Pill hanya hilang saat idle 60 detik tanpa
   perintah/interaksi, `release`, atau Kendali off.
-- **Ikon Browser di header.** Selama halaman kerja slot yang sedang dibuka
-  masih hidup (pernah dibuat dan belum ditutup), header atas chat slot
-  itu menampilkan ikon globe kecil di sebelah area Kendali/call,
-  mengikuti tema terang/gelap aplikasi — tidak
+- **Ikon Browser di header chat.** Selama halaman kerja slot yang sedang
+  dibuka masih hidup (pernah dibuat dan belum ditutup), chat slot itu
+  menampilkan ikon globe kecil sebagai overlay persis di kiri ikon call
+  header chat, seukuran dan setema ikon call (lingkaran latar sama,
+  terang/gelap mengikuti aplikasi), tanpa menggeser deretan slot/header
+  MuseHub — tidak
   tergantung sesi agent aktif, jadi tetap ada setelah `release` dan
   pill hilang. Tap → membuka browser kerja slot itu dalam mode nonton
   yang sama seperti tap pill; tombol "← Chat" untuk kembali. Ikon

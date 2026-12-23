@@ -191,21 +191,7 @@ class MainActivity : Activity() {
         }
         remoteSwitch.setOnLongClickListener { showRemoteSettings(); true }
 
-        // Ikon Browser kecil di header atas, sebelah area Kendali/call:
-        // jalan balik ke halaman kerja slot ini selama halaman itu masih
-        // hidup, tidak tergantung sesi agent/pill. Warna mengikuti tema
-        // header (textMain terang/gelap), tanpa latar melayang.
-        browserButton = ImageButton(this).apply {
-            visibility = View.GONE
-            setImageResource(R.drawable.ic_browser_globe)
-            imageTintList = ColorStateList.valueOf(textMain)
-            background = null
-            contentDescription = "Buka browser kerja slot ini"
-            setPadding(dp(6), dp(6), dp(6), dp(6))
-            setOnClickListener { onBrowserButtonClicked() }
-        }
         header.addView(stripScroll, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        header.addView(browserButton, LinearLayout.LayoutParams(dp(36), dp(36)))
         header.addView(remoteHolder, LinearLayout.LayoutParams(dp(58), WRAP_CONTENT))
         header.addView(switchHolder, LinearLayout.LayoutParams(dp(48), dp(36)))
 
@@ -269,6 +255,30 @@ class MainActivity : Activity() {
         container.addView(
             agentCursor,
             FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT)
+        )
+        // Ikon Browser: overlay native persis di kiri ikon call header chat
+        // (lingkaran putih telepon di kanan atas area chat, gift di kanannya).
+        // Diikat ke kanan container dengan margin tetap selebar gift+call+
+        // celahnya, sejajar baris ikon itu, jadi tidak menggeser deretan
+        // slot/header MuseHub. Ukuran, lingkaran latar, dan tema sama
+        // dengan ikon call (terang/gelap mengikuti tema aplikasi).
+        browserButton = ImageButton(this).apply {
+            visibility = View.GONE
+            setImageResource(R.drawable.ic_browser_globe)
+            imageTintList = ColorStateList.valueOf(textMain)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(if (dark) Color.parseColor("#262A33") else Color.WHITE)
+            }
+            elevation = dp(3).toFloat()
+            contentDescription = "Buka browser kerja slot ini"
+            setPadding(dp(7), dp(7), dp(7), dp(7))
+            setOnClickListener { onBrowserButtonClicked() }
+        }
+        container.addView(
+            browserButton,
+            FrameLayout.LayoutParams(dp(36), dp(36), Gravity.TOP or Gravity.END)
+                .apply { topMargin = dp(8); marginEnd = dp(92) }
         )
 
         root.addView(header, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
@@ -1187,10 +1197,11 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Ikon Browser di header tampil di chat slot yang halaman kerjanya masih
-     * hidup (pernah dibuat dan belum ditutup), walau agent sudah release
-     * dan pill hilang. Sembunyi saat browser kerja sedang dibuka, saat
-     * chat slot ini bukan tampilan chat, atau halaman kerja tidak ada.
+     * Ikon Browser (overlay di kiri ikon call header chat) tampil di chat
+     * slot yang halaman kerjanya masih hidup (pernah dibuat dan belum
+     * ditutup), walau agent sudah release dan pill hilang. Sembunyi saat
+     * browser kerja sedang dibuka, saat chat slot ini bukan tampilan chat,
+     * atau halaman kerja tidak ada.
      */
     private fun updateBrowserButton() {
         if (!::browserButton.isInitialized) return
@@ -1199,6 +1210,8 @@ class MainActivity : Activity() {
         val show = currentId != -1 && viewingWorkId == -1 && inChat &&
             Hub.hasWorkView(currentId)
         browserButton.visibility = if (show) View.VISIBLE else View.GONE
+        // WebView chat bisa terpasang belakangan dan menutupi overlay.
+        if (show && ::container.isInitialized) container.bringChildToFront(browserButton)
     }
 
     private fun onBrowserButtonClicked() {
