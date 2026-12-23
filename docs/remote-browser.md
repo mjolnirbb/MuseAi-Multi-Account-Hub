@@ -40,9 +40,19 @@ Prinsip yang disetujui user:
   tombol Chat.
 - Kemampuan agent: buka URL, baca teks/DOM, screenshot, klik, ketik teks
   biasa, scroll, back/forward/reload, menangani popup, memilih slot kerja
-  background-nya sendiri (`switch_account`), dan melepas sesi (`release`).
-- Batas keras ditegakkan di app (lihat 4.5): tolak isi password/OTP, CAPTCHA,
-  dan pembayaran. Domain Shopee hanya boleh dioperasikan agent Milo di
+  background-nya sendiri (`switch_account`), melepas sesi (`release`),
+  dan **jembatan file dua arah**: mengunduh file dari halaman ke folder
+  Downloads HP (`download_file`/`download_status`/`downloads`, unduhan
+  hasil klik di halaman juga tercatat) serta meng-upload file dari mesin
+  agent ke input file halaman (`upload_begin`/`upload_chunk`/
+  `upload_commit`, chunk 512 KB, maks 50 MB, verifikasi SHA-256; mode
+  chooser mengisi file-chooser halaman otomatis, mode input memasang
+  langsung ke `input[type=file]` maks 25 MB). Perintah file tunduk pada
+  pause, lock slot, dan batas keras yang sama.
+- Kebijakan ditegakkan di app (lihat 4.5): agent boleh mengisi
+  password/OTP dan menyelesaikan CAPTCHA langsung; checkout/pembayaran
+  wajib persetujuan user lewat dialog di HP dulu. Domain Shopee hanya
+  boleh dioperasikan agent Milo di
   slot 1 untuk mengelola Shopee Affiliate; agent/slot lain tetap ditolak.
   Keamanan tidak berubah oleh mode
   background: izin per agent+fingerprint, switch on/off total, dan
@@ -361,6 +371,11 @@ node musehub-agent.mjs click '{"text":"Masuk"}'
 node musehub-agent.mjs type '{"selector":"input[name=q]","text":"teks biasa"}'
 node musehub-agent.mjs scroll '{"dy":600}'
 node musehub-agent.mjs back
+# jembatan file: download ke Downloads HP; upload arm lalu klik tombol upload
+node musehub-agent.mjs download '{"url":"https://example.com/laporan.pdf"}'
+node musehub-agent.mjs downloads
+node musehub-agent.mjs upload --file /tmp/video.mp4
+node musehub-agent.mjs click '{"text":"Upload"}'
 node musehub-agent.mjs release   # lepas lock + slot kerja + pill
 ```
 
@@ -419,16 +434,22 @@ Batas berikut ditegakkan **di dalam MuseHub**, bukan di relay dan bukan di
 agent — jadi agent approved sekalipun tidak bisa melewatinya, dan relay tidak
 perlu dipercaya untuk menegakkannya:
 
-- **Tolak mengisi password dan OTP** (field password / kode verifikasi tidak
-  bisa diisi lewat perintah agent; user mengisinya sendiri di HP).
-- **Tolak menyelesaikan CAPTCHA** untuk agent.
-- **Tolak pembayaran** (aksi/halaman pembayaran tidak dieksekusi agent).
+- **Password, OTP, dan CAPTCHA boleh** diisi/diselesaikan agent langsung
+  (kebijakan user). Nilai password tetap tidak pernah dikembalikan ke
+  agent lewat `dom`/`read_text`.
+- **Checkout/pembayaran wajib approval user di HP.** Klik tombol
+  bayar/checkout, submit form pembayaran, dan mengisi field kartu tidak
+  dieksekusi langsung: app menampilkan dialog persetujuan di HP berisi
+  nama agent, slot, label aksi, dan URL halaman (notifikasi bila app di
+  background; dialog tampil saat app dibuka). Satu persetujuan hanya
+  untuk satu aksi itu; ditolak/ditutup/timeout 120 detik berarti aksi
+  batal dan agent menerima error `approval_denied`.
 - **Domain Shopee hanya untuk Milo slot 1** — agent bernama Milo yang
   bekerja di slot akun 1 boleh membuka/mengoperasikan domain Shopee untuk
   mengelola Shopee Affiliate. Agent lain, atau Milo di slot lain, tetap
   ditolak app dan URL/judul Shopee-nya disamarkan di status/popup_list,
   supaya akses Shopee tidak tercampur antar-agent/slot. Batas
-  password/OTP/CAPTCHA/pembayaran di atas tetap berlaku juga untuk Milo.
+  approval pembayaran di atas tetap berlaku juga untuk Milo.
 
 Perintah yang melanggar batas ditolak dengan hasil error ke agent, bukan
 dieksekusi sebagian.
@@ -571,10 +592,18 @@ setelah user update app:
       agent itu → connect berikutnya memicu popup lagi.
 - [ ] Sisa perintah dasar jalan di slot kerja: DOM, klik, ketik teks
       biasa, scroll, forward/reload, popup halaman.
+- [ ] Jembatan file: `download` menyimpan file ke Downloads HP dan
+      `download_status` mencapai `successful`; unduhan hasil klik di
+      halaman muncul di `downloads`; `upload --file` mode chooser mengisi
+      file-chooser halaman tanpa picker manual; mode input memasang ke
+      `input[type=file]` yang benar dan gagal jelas bila ambigu; file
+      >50 MB dan ekstensi executable ditolak.
 - [ ] Dua agent approved bersamaan: WebView yang dikunci agent A tidak bisa
       diambil agent B selama sesi A berjalan.
-- [ ] Batas keras terbukti menolak: isi field password, isi OTP, CAPTCHA,
-      dan aksi pembayaran. Domain Shopee: Milo di slot 1 bisa membuka dan
+- [ ] Kebijakan terbukti: agent bisa mengisi password/OTP dan mengklik
+      CAPTCHA; klik checkout/pembayaran memicu dialog approval di HP dan
+      hanya jalan setelah disetujui (tolak/timeout = batal). Domain
+      Shopee: Milo di slot 1 bisa membuka dan
       mengoperasikannya, sedangkan agent lain / slot lain ditolak dan
       URL Shopee-nya tersamar.
 - [ ] Switch dimatikan di tengah sesi → sesi agent terputus dan agent tidak

@@ -258,7 +258,30 @@ class MainActivity : Activity() {
         allSwitch.setOnCheckedChangeListener { _, checked -> setAllActive(checked) }
         Hub.onProgress = { id, p -> onProgress(id, p) }
         Hub.onUnread = { runOnUiThread { updateBadges() } }
-        Hub.onFileChooser = { callback, params -> launchFileChooser(callback, params) }
+        Hub.onFileChooser = { accountId, isWork, callback, params ->
+            // Jembatan file: upload agent yang di-arm untuk browser kerja akun
+            // ini langsung mengisi file-chooser, tanpa picker manual. Di luar
+            // itu (chat / tidak ada arm) picker manual seperti biasa.
+            val armed = if (isWork) {
+                RemoteControl.consumeArmedUpload(
+                    accountId,
+                    params?.acceptTypes?.filter { it.isNotBlank() } ?: emptyList()
+                )
+            } else null to false
+            when {
+                armed.second && armed.first != null -> {
+                    toast("File agent terpasang", false)
+                    callback.onReceiveValue(arrayOf(armed.first!!))
+                    true
+                }
+                armed.second -> {
+                    toast("Upload agent ditolak halaman (tipe file tidak cocok)", false)
+                    callback.onReceiveValue(null)
+                    true
+                }
+                else -> launchFileChooser(callback, params)
+            }
+        }
         Hub.onPermissionRequest = { req -> handleWebPermission(req) }
         Hub.onGeolocationRequest = { origin, callback -> handleGeolocation(origin, callback) }
         Hub.onUrlChanged = { id -> if (id == currentId) runOnUiThread { updateBackToChatButton() } }
@@ -285,6 +308,9 @@ class MainActivity : Activity() {
             updateAgentPill()
         }
         RemoteControl.onPairRequest = { agentId, name, fingerprint -> showPairDialog(agentId, name, fingerprint) }
+        RemoteControl.onPaymentApprovalRequest = { name, accountId, label, url, respond ->
+            showPaymentApprovalDialog(name, accountId, label, url, respond)
+        }
         RemoteControl.onActivityChanged = { updateAgentPill() }
         RemoteControl.currentAccountProvider = { currentId }
         updateRemoteUi(RemoteControl.isConnected(), RemoteControl.activeAgent())
@@ -988,6 +1014,32 @@ class MainActivity : Activity() {
             .show()
     }
 
+    /**
+     * Approval checkout/pembayaran: agent tidak boleh mengeksekusi langsung.
+     * Satu persetujuan = satu aksi; tolak/tutup dialog = aksi batal.
+     */
+    private fun showPaymentApprovalDialog(
+        name: String, accountId: Int, label: String, url: String,
+        respond: (Boolean) -> Unit
+    ) {
+        if (isFinishing || isDestroyed) { respond(false); return }
+        var decided = false
+        fun decide(approve: Boolean) {
+            if (decided) return
+            decided = true
+            respond(approve)
+        }
+        val where = if (url.isNotBlank()) "\n\nHalaman: $url" else ""
+        AlertDialog.Builder(this)
+            .setTitle("Persetujuan pembayaran")
+            .setMessage("$name (slot $accountId) minta izin:\n$label$where\n\n" +
+                "Persetujuan ini hanya untuk aksi ini. Tanpa persetujuan, aksi dibatalkan.")
+            .setNegativeButton("Tolak") { _, _ -> decide(false) }
+            .setPositiveButton("Setujui") { _, _ -> decide(true) }
+            .setOnCancelListener { decide(false) }
+            .show()
+    }
+
     /** Satu-satunya tempat pengaturan kendali: tekan lama switch. */
     private fun showRemoteSettings() {
         val pad = dp(20)
@@ -1352,6 +1404,7 @@ class MainActivity : Activity() {
         RemoteControl.setForeground(false)
         RemoteControl.onStateChanged = null
         RemoteControl.onPairRequest = null
+        RemoteControl.onPaymentApprovalRequest = null
         RemoteControl.onActivityChanged = null
         RemoteControl.currentAccountProvider = null
         pillHandler.removeCallbacks(pillTicker)

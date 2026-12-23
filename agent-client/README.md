@@ -42,6 +42,13 @@ node musehub-agent.mjs type '{"selector":"#cari","text":"halo"}'
 node musehub-agent.mjs scroll '{"dy":600}'
 node musehub-agent.mjs screenshot --out /tmp/shot.png
 node musehub-agent.mjs popup_list
+# jembatan file dua arah (slot kerja harus sudah dipilih):
+node musehub-agent.mjs download '{"url":"https://example.com/laporan.pdf"}'  # ke Downloads HP
+node musehub-agent.mjs downloads                       # daftar + status unduhan slot ini
+node musehub-agent.mjs download_status '{"downloadId":123}'
+node musehub-agent.mjs upload --file /tmp/video.mp4    # arm file di HP…
+node musehub-agent.mjs click '{"text":"Upload"}'       # …klik tombol upload: chooser terisi otomatis
+node musehub-agent.mjs upload --file /tmp/foto.jpg --mode input --selector 'input[type=file]'
 node musehub-agent.mjs release   # selesai: lepas lock + slot kerja + pill di HP
 ```
 
@@ -53,8 +60,43 @@ Alternatif config lewat env: `MUSEHUB_RELAY_URL`, `MUSEHUB_DEVICE_ID`,
 
 Perintah yang didukung: `status`, `list_accounts`, `switch_account`,
 `release`, `navigate`, `back`, `forward`, `reload`, `read_text`, `dom`,
-`click`, `type`, `scroll`, `screenshot`, `popup_list`, `popup_close`.
-Nama di luar daftar ditolak client sebelum dikirim.
+`click`, `type`, `scroll`, `screenshot`, `popup_list`, `popup_close`,
+dan jembatan file `download_file`, `download_status`, `downloads`,
+`upload_begin`, `upload_chunk`, `upload_commit`, `upload_status`,
+`upload_cancel` (CLI `upload`/`download` membungkusnya). Nama di luar
+daftar ditolak client sebelum dikirim.
+
+## Jembatan file (upload & download)
+
+- **Download** — `download {"url":...}` / library `downloadFile(url)`
+  mengunduh ke folder **Downloads** HP memakai cookies + user-agent
+  browser kerja slot agent (sesi login slot berlaku), dengan notifikasi
+  Android seperti unduhan biasa. Hasil awal berisi `downloadId`,
+  `fileName`, `status:"pending"`; pantau dengan `download_status` /
+  `downloads` sampai `status:"successful"` (ada `bytesDownloaded`/
+  `totalBytes`). Unduhan yang dipicu **klik di halaman** browser kerja
+  juga tercatat dan muncul di `downloads` (field `source:"click"`).
+  Agent hanya melihat unduhan slot kerjanya sendiri.
+- **Upload** — `upload --file PATH` / library `uploadFile(path, opts)`
+  mengirim file dari mesin agent ke HP per chunk **512 KB** (frame relay
+  maks 2 MB; client mengatur tempo di bawah rate-limit relay
+  120 pesan/menit), terverifikasi **SHA-256**, maks **50 MB**. Nama file
+  dibersihkan (basename aman); ekstensi executable (apk/exe/sh/…)
+  ditolak app. Dua mode pasang:
+  - `chooser` (default): file di-arm di HP selama 5 menit; klik tombol
+    upload halaman berikutnya membuka file-chooser yang **langsung
+    terisi file agent** — user tidak memilih file manual. Bila `accept`
+    halaman tidak cocok, chooser dijawab kosong dan `upload_status`
+    menunjukkan `state:"error"` + alasannya.
+  - `input`: file dipasang langsung ke `input[type=file]` (maks
+    **25 MB**) — sebutkan `--selector`, atau halaman harus punya tepat
+    satu input file; bila ambigu/tidak ada, perintah gagal dengan daftar
+    kandidat, tidak asal klik.
+- Semua perintah file adalah perintah browser biasa: butuh slot kerja
+  (`switch_account` dulu), kena **pause** user, lock slot, dan batas
+  Shopee dan approval pembayaran yang sama. File sementara di HP
+  dibersihkan setelah terpasang (jeda 10 menit agar WebView selesai
+  membaca), saat `release`, cancel, atau kedaluwarsa.
 
 ## Background, slot kerja, pill & pause
 
@@ -111,6 +153,9 @@ await agent.connect(); // auth; pairing -> popup izin di HP, ditunggu di sini
 await agent.command("switch_account", { accountId: 2 }); // slot kerja background
 const res = await agent.command("navigate", { url: "https://example.com" });
 console.log(res.ok, res.data);
+await agent.downloadFile("https://example.com/laporan.pdf"); // -> Downloads HP
+await agent.uploadFile("/tmp/video.mp4"); // arm; lalu click tombol upload halaman
+// atau langsung ke input: await agent.uploadFile("/tmp/foto.jpg", {mode:"input", selector:'input[type=file]'});
 await agent.command("release"); // selesai: lepas lock + slot kerja + pill
 
 agent.on("event", (ev) => console.log("event dari HP:", ev));
@@ -133,11 +178,18 @@ agent.close();
 Client ini hanya meneruskan perintah; app MuseHub menolak hal-hal berikut
 dan agent tidak bisa mem-bypass-nya:
 
-- mengisi/membaca **password**, **OTP**, atau jawaban **CAPTCHA**;
-- **pembayaran**/checkout;
+- **checkout/pembayaran tidak langsung**: klik tombol bayar/checkout,
+  submit form pembayaran, dan mengisi field kartu memicu **dialog
+  persetujuan di HP**; aksi hanya jalan bila user menyetujui (satu
+  persetujuan = satu aksi, timeout 120 detik = batal, error
+  `approval_denied`). Timeout client untuk `click`/`type` otomatis
+  diperpanjang agar menunggu dialog itu;
+- **password, OTP, dan CAPTCHA boleh** diisi/diselesaikan agent langsung
+  (kebijakan user); nilai password tetap tidak pernah dikembalikan lewat
+  `dom`/`read_text`;
 - akses **Shopee** untuk agent/slot selain Milo di slot 1 (Milo di slot 1
   boleh mengoperasikan Shopee untuk Shopee Affiliate; batas
-  password/OTP/CAPTCHA/pembayaran tetap berlaku untuknya).
+  approval pembayaran tetap berlaku untuknya).
 
 Untuk hal-hal itu user harus melakukannya sendiri di HP. Agent sebaiknya
 berhenti dan meminta user, bukan mencoba mengakali.

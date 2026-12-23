@@ -9,6 +9,7 @@ import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -18,9 +19,12 @@ import android.util.Log
 import android.view.View
 import android.webkit.WebView
 import androidx.core.app.NotificationCompat
+import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -89,8 +93,11 @@ import javax.net.ssl.SSLSocketFactory
  *   (klik/ketik/scroll manual, bukan tap pill/tombol UI MuseHub);
  *   perintah berikutnya ditolak "paused_by_user" sampai user melepasnya
  *   kembali lewat pill di browser kerja.
- * - Batas keras (password/OTP/kartu, CAPTCHA, tombol pembayaran) ditegakkan
- *   di JS guard + cek domain native sebelum/sesudah. Domain Shopee hanya
+ * - Kebijakan user: agent BOLEH mengisi password/OTP dan menyelesaikan
+ *   CAPTCHA langsung. Checkout/pembayaran (klik tombol bayar/checkout,
+ *   submit form pembayaran, isi field kartu) TIDAK boleh langsung: app
+ *   meminta persetujuan user lewat dialog di HP dulu (satu persetujuan =
+ *   satu aksi, timeout 120 dtk = ditolak). Domain Shopee hanya
  *   boleh dioperasikan agent Milo di slot kerjanya sendiri (akun 1) untuk
  *   mengelola Shopee Affiliate; agent/slot lain tetap ditolak dan URL
  *   Shopee-nya disamarkan, supaya tidak tercampur antar-agent.
@@ -114,6 +121,19 @@ object RemoteControl {
     private const val SHOPEE_AGENT_ID = "8LYXcdpBWXTNXljc"
     private const val SHOPEE_ACCOUNT_ID = 1
     private const val MAX_WS_MESSAGE = 2 * 1024 * 1024
+    // --- Jembatan file dua arah (upload agent->halaman, download halaman->HP).
+    // Frame relay maks 2 MB dan rate-limit 120 pesan/menit per koneksi, jadi
+    // file dikirim per chunk 512 KB (base64 ~700 KB/frame) dan client
+    // mengatur tempo di bawah rate-limit itu.
+    private const val MAX_UPLOAD_BYTES = 50L * 1024 * 1024
+    private const val UPLOAD_CHUNK_BYTES = 512 * 1024
+    /** Mode input (DataTransfer via JS) dibatasi lebih kecil dari mode chooser. */
+    private const val MAX_INPUT_ATTACH_BYTES = 25L * 1024 * 1024
+    private const val UPLOAD_TTL_MS = 15 * 60_000L
+    private const val UPLOAD_ARMED_TTL_MS = 5 * 60_000L
+    private val BLOCKED_UPLOAD_EXT = setOf(
+        "apk", "aab", "exe", "dll", "msi", "bat", "cmd", "sh", "jar", "dex", "so", "dmg", "pkg"
+    )
     private const val NOTIF_CHANNEL = "muse_remote"
     private const val NOTIF_ID = 20_001
 
@@ -145,9 +165,31 @@ object RemoteControl {
 
     private class LockEntry(val agentId: String, val view: WeakReference<WebView>, var lastUsedMs: Long)
 
+    /** Sesi upload satu file dari agent (chunk -> commit -> pasang ke halaman). */
+    private class UploadSession(
+        val uploadId: String, val agentId: String, val accountId: Int,
+        val fileName: String, val mime: String, val size: Long, val sha256: String,
+        val file: File, val createdAtMs: Long
+    ) {
+        var received: Long = 0
+        var nextIndex: Int = 0
+        var state: String = "receiving" // receiving|armed|attached|consumed|error
+        var detail: String = ""
+        var armedAtMs: Long = 0
+        var consumedAtMs: Long = 0
+    }
+
     // Callback ke MainActivity (dipanggil di main thread).
     var onStateChanged: ((connected: Boolean, activeAgentName: String?) -> Unit)? = null
     var onPairRequest: ((agentId: String, name: String, fingerprint: String) -> Unit)? = null
+    /** Dialog persetujuan pembayaran di HP: (nama agent, slot, label aksi, url, jawab). */
+    var onPaymentApprovalRequest: ((String, Int, String, String, (Boolean) -> Unit) -> Unit)? = null
+
+    data class PaymentApproval(
+        val agentName: String, val accountId: Int, val label: String,
+        val url: String, val respond: (Boolean) -> Unit
+    )
+    @Volatile private var pendingPaymentApproval: PaymentApproval? = null
     /** Dipanggil tiap aktivitas/pause agent berubah; UI memperbarui pill. */
     var onActivityChanged: (() -> Unit)? = null
     var currentAccountProvider: (() -> Int)? = null
@@ -187,6 +229,10 @@ object RemoteControl {
     // Aktivitas perintah browser terakhir per agent (untuk pill 60 detik).
     private val lastActivityMs = ConcurrentHashMap<String, Long>()
     private val pendingRevokes = LinkedHashMap<String, Boolean>()
+    // Sesi upload jembatan file per uploadId; armedUploads: akun -> uploadId
+    // yang menunggu file-chooser halaman berikutnya di browser kerja akun itu.
+    private val uploads = ConcurrentHashMap<String, UploadSession>()
+    private val armedUploads = ConcurrentHashMap<Int, String>()
 
     // Kunci device (dimuat/dibuat malas di thread koneksi, bukan main thread).
     @Volatile private var signPriv: PrivateKey? = null
@@ -227,7 +273,18 @@ object RemoteControl {
 
     fun setForeground(fg: Boolean) {
         foreground = fg
-        if (fg) drainPendingPairRequests()
+        if (fg) {
+            drainPendingPairRequests()
+            // Dialog approval pembayaran yang menunggu saat app di background.
+            val pending = pendingPaymentApproval
+            val cb = onPaymentApprovalRequest
+            if (pending != null && cb != null) {
+                mainHandler.post {
+                    cb(pending.agentName, pending.accountId, pending.label,
+                        pending.url, pending.respond)
+                }
+            }
+        }
     }
 
     /** Panggil saat activity kembali ke depan: tampilkan pairing yang menunggu. */
@@ -430,6 +487,17 @@ object RemoteControl {
 
     /** Lepas seluruh sesi background agent: lock, slot kerja, pause, aktivitas. */
     private fun clearAgentSession(agentId: String) {
+        // File upload agent ini dibersihkan, kecuali yang baru saja terpasang
+        // ke halaman (WebView masih membacanya; dihapus terjadwal).
+        uploads.values.filter { it.agentId == agentId }.forEach { up ->
+            armedUploads.entries.removeAll { it.value == up.uploadId }
+            if (up.state == "consumed" || up.state == "attached") {
+                scheduleUploadCleanup(up)
+            } else {
+                uploads.remove(up.uploadId)
+                try { up.file.parentFile?.deleteRecursively() } catch (_: Exception) { }
+            }
+        }
         releaseLocks(agentId)
         workAccounts.remove(agentId)
         pausedAgents.remove(agentId)
@@ -1059,7 +1127,13 @@ object RemoteControl {
             cmdExecutor.execute {
                 val started = System.currentTimeMillis()
                 try {
-                    val data = executeCommand(agent, cmd, args, started + CMD_TIMEOUT_MS)
+                    val cmdDeadline = started + when (cmd) {
+                        "upload_commit" -> 120_000L
+                        // Klik/type bisa menunggu approval pembayaran di HP (120 dtk).
+                        "click", "type" -> 180_000L
+                        else -> CMD_TIMEOUT_MS
+                    }
+                    val data = executeCommand(agent, cmd, args, cmdDeadline)
                     // Bila izin dicabut di tengah perintah, hasil tidak dikirim.
                     if (agents[agent.agentId] === agent) sendResult(agent, id, true, data, null)
                 } catch (e: CmdException) {
@@ -1257,7 +1331,10 @@ object RemoteControl {
             }
             "popup_list" -> popupList(agent, args, deadline)
             "navigate", "back", "forward", "reload", "read_text", "dom",
-            "click", "type", "scroll", "screenshot", "popup_close" -> {
+            "click", "type", "scroll", "screenshot", "popup_close",
+            "download_file", "download_status", "downloads",
+            "upload_begin", "upload_chunk", "upload_commit",
+            "upload_status", "upload_cancel" -> {
                 if (cmd == "popup_close") args.put("target", "popup")
                 val t = resolveTarget(agent, args, deadline)
                 acquireLock(agent, t)
@@ -1281,7 +1358,7 @@ object RemoteControl {
                         if (args.has("text")) payload.put("text", args.optString("text"))
                         if (args.has("x")) payload.put("x", args.optDouble("x"))
                         if (args.has("y")) payload.put("y", args.optDouble("y"))
-                        val data = evalRemoteJs(agent, t, payload, deadline)
+                        val data = evalWithPaymentApproval(agent, t, payload, deadline)
                         sleepUntil(deadline, 600)
                         checkShopeeAfter(agent, t, deadline)
                         data.put("url", pageInfo(agent, t, deadline).optString("url"))
@@ -1294,7 +1371,7 @@ object RemoteControl {
                             .put("selector", selector)
                             .put("text", args.optString("text"))
                             .put("submit", args.optBoolean("submit", false))
-                        val data = evalRemoteJs(agent, t, payload, deadline)
+                        val data = evalWithPaymentApproval(agent, t, payload, deadline)
                         sleepUntil(deadline, 600)
                         checkShopeeAfter(agent, t, deadline)
                         data.put("url", pageInfo(agent, t, deadline).optString("url"))
@@ -1307,6 +1384,21 @@ object RemoteControl {
                         evalRemoteJs(agent, t, payload, deadline)
                     }
                     "screenshot" -> screenshot(agent, t, deadline)
+                    "download_file" -> downloadFile(agent, t, args, deadline)
+                    "download_status" -> downloadStatus(agent, t, args)
+                    "downloads" -> JSONObject().put("accountId", t.accountId)
+                        .put("downloads", JSONArray().apply {
+                            Hub.downloadsFor(appCtx!!, t.accountId).forEach { put(downloadJson(it)) }
+                        })
+                    "upload_begin" -> uploadBegin(agent, t, args)
+                    "upload_chunk" -> uploadChunk(agent, t, args)
+                    "upload_commit" -> uploadCommit(agent, t, args, deadline)
+                    "upload_status" -> uploadJson(ownUpload(agent, args))
+                    "upload_cancel" -> {
+                        val up = ownUpload(agent, args)
+                        dropUpload(up)
+                        JSONObject().put("cancelled", true).put("uploadId", up.uploadId)
+                    }
                     "popup_close" -> {
                         if (t.target != "popup") fail("bad_args: popup_close butuh target popup")
                         val closed = onMain(deadline) { Hub.closePopup(t.accountId, t.popupIndex) }
@@ -1515,17 +1607,474 @@ object RemoteControl {
             .put("data", b64)
     }
 
+
+
+    // ------------------------------------------------- approval pembayaran
+    //
+    // Checkout/pembayaran tidak boleh dieksekusi agent langsung: JS guard
+    // mengembalikan error "approval_required: <label>" SEBELUM aksi jalan,
+    // lalu app menampilkan dialog persetujuan di HP. Satu persetujuan hanya
+    // berlaku untuk satu aksi itu; ditolak/timeout 120 dtk = aksi batal.
+    // Password/OTP/CAPTCHA tidak lagi diblokir (kebijakan user).
+
+    private fun evalWithPaymentApproval(
+        agent: AgentRecord, t: Target, payload: JSONObject, deadline: Long
+    ): JSONObject {
+        return try {
+            evalRemoteJs(agent, t, payload, deadline)
+        } catch (e: CmdException) {
+            val msg = e.message ?: ""
+            if (!msg.startsWith("approval_required:")) throw e
+            val label = msg.removePrefix("approval_required:").trim()
+                .ifBlank { "aksi pembayaran" }.take(160)
+            if (!requestPaymentApproval(agent, t, label, deadline)) {
+                fail("approval_denied: user tidak menyetujui $label di HP; aksi pembayaran dibatalkan")
+            }
+            payload.put("approved", true)
+            evalRemoteJs(agent, t, payload, deadline)
+        }
+    }
+
+    private fun requestPaymentApproval(
+        agent: AgentRecord, t: Target, label: String, deadline: Long
+    ): Boolean {
+        val latch = CountDownLatch(1)
+        val answer = AtomicReference<Boolean?>(null)
+        val respond: (Boolean) -> Unit = { approved ->
+            if (answer.compareAndSet(null, approved)) {
+                pendingPaymentApproval = null
+                latch.countDown()
+            }
+        }
+        val url = try { onMain(deadline) { t.view.url ?: "" } } catch (e: Exception) { "" }
+        val approval = PaymentApproval(agent.name, t.accountId, label, url, respond)
+        pendingPaymentApproval = approval
+        Log.i(TAG, "approval pembayaran diminta ${agent.name} slot ${t.accountId}: $label")
+        val cb = onPaymentApprovalRequest
+        if (foreground && cb != null) {
+            mainHandler.post { cb(agent.name, t.accountId, label, url, respond) }
+        } else {
+            // App di background: notifikasi; dialog tampil saat app dibuka
+            // (setForeground men-drain pendingPaymentApproval).
+            showPaymentApprovalNotification(agent.name, label)
+        }
+        val waitMs = minOf(120_000L, deadline - System.currentTimeMillis())
+        val answered = waitMs > 0 && latch.await(waitMs, TimeUnit.MILLISECONDS)
+        pendingPaymentApproval = null
+        if (!answered) {
+            Log.w(TAG, "approval pembayaran timeout: $label")
+            return false
+        }
+        return answer.get() == true
+    }
+
+    private fun showPaymentApprovalNotification(agentName: String, label: String) {
+        try {
+            val ctx = appCtx ?: return
+            val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                nm.createNotificationChannel(
+                    NotificationChannel(NOTIF_CHANNEL, "Kendali Browser", NotificationManager.IMPORTANCE_HIGH)
+                        .apply { description = "Permintaan izin kendali browser dari agent" }
+                )
+            }
+            val intent = Intent(ctx, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val pi = PendingIntent.getActivity(
+                ctx, NOTIF_ID + 1, intent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val n = NotificationCompat.Builder(ctx, NOTIF_CHANNEL)
+                .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                .setContentTitle("Persetujuan pembayaran")
+                .setContentText("$agentName minta izin: $label")
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .build()
+            nm.notify(NOTIF_ID + 1, n)
+        } catch (e: Exception) {
+            Log.w(TAG, "notifikasi approval gagal: ${e.message}")
+        }
+    }
+
+    // ------------------------------------------------------- jembatan file
+    //
+    // Download: download_file {url, fileName?, mime?} mengunduh ke folder
+    // Downloads HP memakai cookies/UA browser kerja slot agent; unduhan
+    // yang dipicu klik di halaman juga dicatat Hub. download_status /
+    // downloads melaporkan nama/ukuran/status (dari DownloadManager).
+    //
+    // Upload: upload_begin {fileName, mime, size, sha256} -> upload_chunk
+    // {uploadId, index, data(base64)} berurutan -> upload_commit
+    // {uploadId, mode?, selector?}. Mode "chooser" (default tanpa selector):
+    // file di-arm untuk akun ini; klik tombol upload halaman berikutnya
+    // membuka file-chooser yang langsung diisi file agent (tanpa picker
+    // manual). Mode "input": file dipasang langsung ke input[type=file]
+    // (selector eksplisit, atau satu-satunya input file di halaman).
+    // Semua perintah file adalah perintah browser: kena pause, lock slot,
+    // dan cek Shopee yang sama seperti perintah lain.
+
+    private fun downloadJson(rec: Hub.DownloadRecord): JSONObject = JSONObject()
+        .put("downloadId", rec.downloadId)
+        .put("accountId", rec.accountId)
+        .put("fileName", rec.fileName)
+        .put("mime", rec.mime)
+        .put("source", rec.source)
+        .put("status", rec.status)
+        .put("bytesDownloaded", rec.bytes)
+        .put("totalBytes", rec.totalBytes)
+        .put("startedAtMs", rec.startedAtMs)
+        .put("destination", "Downloads")
+
+    private fun downloadFile(agent: AgentRecord, t: Target, args: JSONObject, deadline: Long): JSONObject {
+        val url = args.optString("url").trim()
+        if (url.isEmpty()) fail("bad_args: download_file butuh url")
+        val uri = try { URI(url) } catch (e: Exception) { fail("bad_args: url tidak valid") }
+        val scheme = uri.scheme?.lowercase()
+        if (scheme != "http" && scheme != "https") fail("forbidden: url unduhan hanya boleh http/https")
+        if (uri.host.isNullOrEmpty()) fail("bad_args: url tanpa host")
+        if (uri.userInfo != null) fail("forbidden: url dengan kredensial tidak boleh")
+        if (isShopeeHost(uri.host) && !canUseShopee(agent, t.accountId)) {
+            fail("forbidden: unduhan dari domain Shopee hanya untuk Milo di slot $SHOPEE_ACCOUNT_ID")
+        }
+        val rec = onMain(deadline) {
+            Hub.startAgentDownload(
+                appCtx!!, t.accountId, url,
+                args.optString("fileName").ifBlank { null },
+                args.optString("mime").ifBlank { null }
+            )
+        }
+        return downloadJson(rec)
+    }
+
+    private fun downloadStatus(agent: AgentRecord, t: Target, args: JSONObject): JSONObject {
+        if (!args.has("downloadId")) fail("bad_args: download_status butuh downloadId")
+        val rec = Hub.downloadRecord(appCtx!!, args.optLong("downloadId"))
+            ?: fail("not_found: downloadId tidak dikenal")
+        // Agent hanya melihat unduhan browser kerja slotnya sendiri.
+        if (rec.accountId != t.accountId || !rec.work) fail("not_found: downloadId tidak dikenal")
+        return downloadJson(rec)
+    }
+
+    private fun uploadJson(up: UploadSession): JSONObject = JSONObject()
+        .put("uploadId", up.uploadId)
+        .put("accountId", up.accountId)
+        .put("fileName", up.fileName)
+        .put("mime", up.mime)
+        .put("size", up.size)
+        .put("receivedBytes", up.received)
+        .put("nextIndex", up.nextIndex)
+        .put("state", up.state)
+        .put("detail", up.detail)
+        .put("maxUploadBytes", MAX_UPLOAD_BYTES)
+        .put("chunkBytes", UPLOAD_CHUNK_BYTES)
+
+    private fun ownUpload(agent: AgentRecord, args: JSONObject): UploadSession {
+        val id = args.optString("uploadId")
+        if (id.isEmpty()) fail("bad_args: butuh uploadId")
+        val up = uploads[id] ?: fail("not_found: uploadId tidak dikenal/kedaluwarsa")
+        if (up.agentId != agent.agentId) fail("not_found: uploadId tidak dikenal/kedaluwarsa")
+        return up
+    }
+
+    private fun dropUpload(up: UploadSession) {
+        uploads.remove(up.uploadId)
+        armedUploads.entries.removeAll { it.value == up.uploadId }
+        try { up.file.parentFile?.deleteRecursively() } catch (_: Exception) { }
+    }
+
+    private fun scheduleUploadCleanup(up: UploadSession) {
+        // Beri WebView waktu membaca file yang baru terpasang, lalu hapus.
+        mainHandler.postDelayed({
+            uploads.remove(up.uploadId)
+            try { up.file.parentFile?.deleteRecursively() } catch (_: Exception) { }
+        }, 10 * 60_000L)
+    }
+
+    private fun sweepUploads() {
+        val now = System.currentTimeMillis()
+        uploads.values.forEach { up ->
+            val expired = when (up.state) {
+                "receiving" -> now - up.createdAtMs > UPLOAD_TTL_MS
+                "armed" -> now - up.armedAtMs > UPLOAD_ARMED_TTL_MS
+                else -> false
+            }
+            if (expired) dropUpload(up)
+        }
+    }
+
+    private fun uploadBegin(agent: AgentRecord, t: Target, args: JSONObject): JSONObject {
+        sweepUploads()
+        val rawName = args.optString("fileName").trim()
+        if (rawName.isEmpty()) fail("bad_args: upload_begin butuh fileName")
+        val fileName = Hub.safeFileName(rawName).trimStart('.').ifBlank { "upload" }
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        if (ext in BLOCKED_UPLOAD_EXT) fail("forbidden: tipe file .$ext tidak boleh di-upload agent")
+        val mime = args.optString("mime").trim().lowercase()
+            .ifBlank { "application/octet-stream" }
+        if (!mime.matches(Regex("[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+"))) {
+            fail("bad_args: mime tidak valid")
+        }
+        val size = args.optLong("size", -1)
+        if (size <= 0) fail("bad_args: upload_begin butuh size > 0")
+        if (size > MAX_UPLOAD_BYTES) {
+            fail("too_large: file ${size} byte melebihi batas upload ${MAX_UPLOAD_BYTES} byte (50 MB)")
+        }
+        val sha = args.optString("sha256").trim().lowercase()
+        if (!sha.matches(Regex("[0-9a-f]{64}"))) fail("bad_args: upload_begin butuh sha256 hex 64 char")
+        // Satu upload aktif per agent: yang lama yang belum selesai dibuang.
+        uploads.values.filter { it.agentId == agent.agentId && it.state == "receiving" }
+            .forEach { dropUpload(it) }
+        val uploadId = ByteArray(12).also { random.nextBytes(it) }
+            .joinToString("") { "%02x".format(it) }
+        val dir = File(appCtx!!.cacheDir, "agent-uploads/$uploadId").apply { mkdirs() }
+        val file = File(dir, fileName)
+        val up = UploadSession(uploadId, agent.agentId, t.accountId, fileName, mime,
+            size, sha, file, System.currentTimeMillis())
+        uploads[uploadId] = up
+        Log.i(TAG, "upload_begin ${agent.name} slot ${t.accountId}: $fileName ($size byte)")
+        return uploadJson(up)
+    }
+
+    private fun uploadChunk(agent: AgentRecord, t: Target, args: JSONObject): JSONObject {
+        val up = ownUpload(agent, args)
+        if (up.accountId != t.accountId) fail("bad_args: upload ini untuk slot ${up.accountId}")
+        if (up.state != "receiving") fail("error: upload sudah ${up.state}, chunk ditolak")
+        val index = args.optInt("index", -1)
+        if (index != up.nextIndex) {
+            fail("bad_chunk: index $index tidak berurutan, diharapkan ${up.nextIndex}")
+        }
+        val data = args.optString("data")
+        if (data.isEmpty()) fail("bad_args: upload_chunk butuh data base64")
+        val bytes = try { Base64.getDecoder().decode(data) }
+            catch (e: Exception) { fail("bad_args: data bukan base64 valid") }
+        if (bytes.size > UPLOAD_CHUNK_BYTES) {
+            fail("too_large: chunk ${bytes.size} byte melebihi ${UPLOAD_CHUNK_BYTES} byte")
+        }
+        if (up.received + bytes.size > up.size) {
+            fail("too_large: total chunk melebihi size yang dideklarasikan (${up.size})")
+        }
+        FileOutputStream(up.file, true).use { it.write(bytes) }
+        up.received += bytes.size
+        up.nextIndex += 1
+        return uploadJson(up)
+    }
+
+    private fun uploadCommit(agent: AgentRecord, t: Target, args: JSONObject, deadline: Long): JSONObject {
+        val up = ownUpload(agent, args)
+        if (up.accountId != t.accountId) fail("bad_args: upload ini untuk slot ${up.accountId}")
+        if (up.state != "receiving") fail("error: upload sudah ${up.state}")
+        if (up.received != up.size || up.file.length() != up.size) {
+            fail("incomplete: baru ${up.received}/${up.size} byte diterima")
+        }
+        val digest = MessageDigest.getInstance("SHA-256")
+        up.file.inputStream().use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+        if (actualSha != up.sha256) {
+            dropUpload(up)
+            fail("hash_mismatch: sha256 file di HP tidak cocok, upload dibuang")
+        }
+        val selector = args.optString("selector").trim()
+        val mode = args.optString("mode").trim().lowercase()
+            .ifBlank { if (selector.isNotEmpty()) "input" else "chooser" }
+        return when (mode) {
+            "chooser" -> {
+                // Ganti arm lama akun ini (file lama dibuang).
+                armedUploads[t.accountId]?.let { oldId ->
+                    if (oldId != up.uploadId) uploads[oldId]?.let { dropUpload(it) }
+                }
+                up.state = "armed"
+                up.armedAtMs = System.currentTimeMillis()
+                up.detail = "klik tombol upload di halaman; file-chooser akan langsung diisi file ini"
+                armedUploads[t.accountId] = up.uploadId
+                uploadJson(up).put("mode", "chooser")
+                    .put("armedForMs", UPLOAD_ARMED_TTL_MS)
+            }
+            "input" -> {
+                if (up.size > MAX_INPUT_ATTACH_BYTES) {
+                    fail("too_large: mode input maks ${MAX_INPUT_ATTACH_BYTES} byte (25 MB); pakai mode chooser")
+                }
+                attachToFileInput(agent, t, up, selector, deadline)
+                up.state = "attached"
+                up.detail = "terpasang ke input file halaman"
+                scheduleUploadCleanup(up)
+                uploadJson(up).put("mode", "input")
+            }
+            else -> fail("bad_args: mode harus \"chooser\" atau \"input\"")
+        }
+    }
+
+    /**
+     * File-chooser browser kerja akun [accountId] terbuka. Bila ada upload
+     * agent yang di-arm untuk akun itu, kembalikan Uri-nya (sekali pakai)
+     * supaya picker manual tidak muncul. Hasil: (uri, handled) — handled
+     * true berarti callback harus dijawab di sini (uri null = tolak, mis.
+     * accept halaman tidak cocok), false berarti picker manual biasa.
+     */
+    fun consumeArmedUpload(
+        accountId: Int, acceptTypes: List<String>
+    ): Pair<Uri?, Boolean> {
+        sweepUploads()
+        val uploadId = armedUploads.remove(accountId) ?: return null to false
+        val up = uploads[uploadId] ?: return null to false
+        if (up.state != "armed") return null to false
+        if (!acceptMatches(acceptTypes, up.fileName, up.mime)) {
+            up.state = "error"
+            up.detail = "accept halaman (${acceptTypes.joinToString(",")}) tidak cocok untuk ${up.fileName} (${up.mime})"
+            Log.w(TAG, "upload armed ditolak accept: ${up.detail}")
+            return null to true
+        }
+        val uri = try {
+            FileProvider.getUriForFile(appCtx!!, "${appCtx!!.packageName}.fileprovider", up.file)
+        } catch (e: Exception) {
+            up.state = "error"; up.detail = "FileProvider gagal: ${e.message}"
+            return null to true
+        }
+        up.state = "consumed"
+        up.consumedAtMs = System.currentTimeMillis()
+        up.detail = "terpasang lewat file-chooser halaman"
+        scheduleUploadCleanup(up)
+        Log.i(TAG, "upload terpasang via chooser slot $accountId: ${up.fileName}")
+        return uri to true
+    }
+
+    private fun acceptMatches(acceptTypes: List<String>, fileName: String, mime: String): Boolean {
+        val accepts = acceptTypes.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+        if (accepts.isEmpty()) return true
+        val ext = "." + fileName.substringAfterLast('.', "").lowercase()
+        return accepts.any { a ->
+            a == "*/*" || a == ext || a == mime ||
+                (a.endsWith("/*") && mime.startsWith(a.dropLast(1)))
+        }
+    }
+
+    /** Pasang file langsung ke input[type=file] via DataTransfer di halaman. */
+    private fun attachToFileInput(
+        agent: AgentRecord, t: Target, up: UploadSession, selector: String, deadline: Long
+    ) {
+        // Inventaris input file dulu: tanpa selector harus tepat satu.
+        val probe = evalRemoteJs(agent, t,
+            JSONObject().put("cmd", "file_inputs"), deadline)
+        val inputs = probe.optJSONArray("inputs") ?: JSONArray()
+        val chosen: JSONObject = if (selector.isNotEmpty()) {
+            var found: JSONObject? = null
+            for (i in 0 until inputs.length()) {
+                val item = inputs.optJSONObject(i) ?: continue
+                if (item.optString("selector") == selector) { found = item; break }
+            }
+            found ?: run {
+                // Selector agent mungkin beda bentuk; verifikasi langsung di JS final.
+                JSONObject().put("selector", selector).put("accept", "")
+            }
+        } else {
+            when (inputs.length()) {
+                0 -> fail("not_found: tidak ada input[type=file] di halaman; pakai mode chooser lalu klik tombol upload")
+                1 -> inputs.optJSONObject(0) ?: fail("error: input file tidak terbaca")
+                else -> {
+                    val list = (0 until inputs.length()).joinToString("; ") { i ->
+                        val item = inputs.optJSONObject(i)
+                        "${item?.optString("selector")} (accept=${item?.optString("accept")})"
+                    }
+                    fail("ambiguous: ada ${inputs.length()} input file, sebutkan selector salah satu: $list")
+                }
+            }
+        }
+        val accept = chosen.optString("accept")
+        if (accept.isNotBlank() &&
+            !acceptMatches(accept.split(","), up.fileName, up.mime)) {
+            fail("forbidden: accept input ($accept) tidak cocok untuk ${up.fileName} (${up.mime})")
+        }
+        val sel = chosen.optString("selector").ifBlank { selector }
+        // Kirim base64 per potong ke halaman, lalu rakit File + DataTransfer.
+        val bytes = up.file.readBytes()
+        val b64 = Base64.getEncoder().encodeToString(bytes)
+        evalJsRaw(t, "window.__mhUp={parts:[],name:${JSONObject.quote(up.fileName)}," +
+            "mime:${JSONObject.quote(up.mime)},sel:${JSONObject.quote(sel)}}; 'ok'", deadline)
+        var i = 0
+        while (i < b64.length) {
+            val slice = b64.substring(i, minOf(i + 262_144, b64.length))
+            evalJsRaw(t, "window.__mhUp.parts.push(${JSONObject.quote(slice)}); 'ok'", deadline)
+            i += slice.length
+        }
+        val result = evalJsRaw(t, """
+            (function(){
+              try {
+                var up = window.__mhUp; window.__mhUp = null;
+                var el = document.querySelector(up.sel);
+                if (!el) return JSON.stringify({ok:false,error:'not_found: selector input tidak ditemukan'});
+                if (el.tagName !== 'INPUT' || String(el.type||'').toLowerCase() !== 'file')
+                  return JSON.stringify({ok:false,error:'bad_args: elemen bukan input[type=file]'});
+                if (el.disabled) return JSON.stringify({ok:false,error:'error: input file nonaktif (disabled)'});
+                var bin = atob(up.parts.join(''));
+                var arr = new Uint8Array(bin.length);
+                for (var j = 0; j < bin.length; j++) arr[j] = bin.charCodeAt(j);
+                var file = new File([arr], up.name, {type: up.mime});
+                var dt = new DataTransfer();
+                dt.items.add(file);
+                el.files = dt.files;
+                el.dispatchEvent(new Event('input', {bubbles:true}));
+                el.dispatchEvent(new Event('change', {bubbles:true}));
+                var f = el.files && el.files[0];
+                return JSON.stringify({ok: !!f, name: f ? f.name : '', size: f ? f.size : 0});
+              } catch (e) {
+                return JSON.stringify({ok:false,error:'error: ' + (e && e.message ? e.message : String(e))});
+              }
+            })()
+        """.trimIndent(), deadline)
+        val parsed = try { JSONObject(result) } catch (e: Exception) {
+            fail("error: hasil pasang file tidak valid")
+        }
+        if (!parsed.optBoolean("ok", false)) {
+            fail(parsed.optString("error", "error: gagal memasang file ke input"))
+        }
+        if (parsed.optLong("size") != up.size) {
+            fail("error: ukuran file terpasang (${parsed.optLong("size")}) != ${up.size}")
+        }
+    }
+
+    /** evaluateJavascript mentah, hasil string (tanpa bungkus REMOTE_JS). */
+    private fun evalJsRaw(t: Target, script: String, deadline: Long): String {
+        val latch = CountDownLatch(1)
+        val raw = AtomicReference<String?>()
+        mainHandler.post {
+            try {
+                t.view.evaluateJavascript(script) { value ->
+                    raw.set(value)
+                    latch.countDown()
+                }
+            } catch (e: Exception) {
+                latch.countDown()
+            }
+        }
+        val wait = minOf(deadline - System.currentTimeMillis(), 15_000L)
+        if (wait <= 0 || !latch.await(wait, TimeUnit.MILLISECONDS)) fail("timeout")
+        val value = raw.get()
+        if (value.isNullOrEmpty() || value == "null") fail("error: JS tidak mengembalikan hasil")
+        return try { JSONArray("[$value]").getString(0) }
+            catch (e: Exception) { fail("error: hasil JS tidak valid") }
+    }
+
     // ------------------------------------------------------------ JS di halaman
     //
-    // Guard di sisi JS (selain cek domain native):
-    // - type ditolak ke input password / autocomplete one-time-code / cc-* /
-    //   name,id,placeholder,aria-label mengandung otp/password/cvv/card,
-    //   atau token pin (pinCode, user_pin, ...; "shipping" tidak kena).
-    // - click/type ditolak pada elemen CAPTCHA (recaptcha/hcaptcha/turnstile).
-    // - click ditolak bila teks elemen cocok pola pembayaran.
+    // Guard di sisi JS (selain cek domain native), kebijakan user:
+    // - password/OTP/CAPTCHA BOLEH diisi/diklik agent langsung.
+    // - checkout/pembayaran TIDAK langsung: klik tombol bayar/checkout,
+    //   submit form pembayaran, dan isi field kartu mengembalikan
+    //   "approval_required: <label>" sebelum aksi jalan; native meminta
+    //   persetujuan user di HP, lalu mengulang aksi dengan approved=true
+    //   (satu persetujuan = satu aksi). Tanpa persetujuan aksi batal.
     // - click pada tautan ke domain Shopee ditolak, kecuali payload
     //   allowShopee (Milo di slot 1) dari cek native.
-    // - dom tidak pernah menyertakan value input (apalagi password).
+    // - dom/read_text tidak pernah menyertakan value input password.
 
     private val REMOTE_JS = """
 (function(){
@@ -1558,23 +2107,21 @@ object RemoteControl {
     catch(e){ return false; }
   }
   function guardClickable(el){
-    if (inCaptcha(el)) return 'forbidden: elemen CAPTCHA tidak boleh diklik agent';
     var label = clean(elText(el) + ' ' + attr(el,'aria-label') + ' ' + attr(el,'title'));
-    if (PAY_RE.test(label)) return 'forbidden: tombol pembayaran/checkout tidak boleh diklik agent';
+    if (!A.approved && PAY_RE.test(label))
+      return 'approval_required: klik "' + label.slice(0, 80) + '" (checkout/pembayaran)';
     var a = el.closest ? el.closest('a[href]') : null;
     if (!A.allowShopee && a && isShopeeHref(a.href)) return 'forbidden: tautan ke domain Shopee';
     return null;
   }
-  function sensitiveReason(el){
-    var type = String(el.type || '').toLowerCase();
-    if (type === 'password') return 'input password';
+  // Hanya field kartu pembayaran yang butuh approval; password/OTP/PIN
+  // boleh diisi agent langsung (kebijakan user).
+  function cardReason(el){
     var ac = attr(el,'autocomplete').toLowerCase();
-    if (ac.indexOf('one-time-code') >= 0) return 'input one-time-code';
     var tokens = ac.split(/\s+/);
-    for (var i = 0; i < tokens.length; i++) if (tokens[i].indexOf('cc-') === 0) return 'input kartu (cc-*)';
+    for (var i = 0; i < tokens.length; i++) if (tokens[i].indexOf('cc-') === 0) return 'field kartu (cc-*)';
     var meta = [el.name || '', el.id || '', attr(el,'placeholder'), attr(el,'aria-label')].join(' ');
-    if (/(otp|password|passwd|cvv|cvc|card)/i.test(meta)) return 'input sensitif (otp/password/cvv/card)';
-    if (/(^|[^a-zA-Z])pin([^a-zA-Z]|$)|pin[A-Z]|[a-z]Pin([^a-z]|$)/.test(meta)) return 'input PIN';
+    if (/(cvv|cvc|card[-_ ]?number|nomor[-_ ]?kartu)/i.test(meta)) return 'field kartu pembayaran';
     return null;
   }
   function uniqueSelector(el){
@@ -1660,6 +2207,23 @@ object RemoteControl {
       }
       return ok({url: location.href, title: document.title || '', elements: elements});
     }
+    if (A.cmd === 'file_inputs') {
+      var fis = document.querySelectorAll('input[type="file"]');
+      var list = [];
+      for (var fi = 0; fi < fis.length && list.length < 20; fi++) {
+        var fe = fis[fi];
+        list.push({
+          selector: uniqueSelector(fe),
+          accept: attr(fe, 'accept'),
+          name: fe.name || '',
+          id: fe.id || '',
+          multiple: !!fe.multiple,
+          disabled: !!fe.disabled,
+          visible: visible(fe)
+        });
+      }
+      return ok({url: location.href, inputs: list});
+    }
     if (A.cmd === 'click') {
       var target = null, byCoords = false;
       if (A.selector) {
@@ -1710,9 +2274,16 @@ object RemoteControl {
     if (A.cmd === 'type') {
       var input = document.querySelector(A.selector);
       if (!input) return err('not_found: selector tidak ditemukan');
-      if (inCaptcha(input)) return err('forbidden: elemen CAPTCHA tidak boleh diisi agent');
-      var sensitive = sensitiveReason(input);
-      if (sensitive) return err('forbidden: agent tidak boleh mengisi ' + sensitive);
+      // Password/OTP/CAPTCHA bebas diisi; field kartu butuh approval dulu.
+      var card = cardReason(input);
+      if (!A.approved && card)
+        return err('approval_required: mengisi ' + card + ' (pembayaran)');
+      // Submit form pembayaran: minta approval SEBELUM mengisi/mengirim.
+      if (!A.approved && A.submit) {
+        var payForm = input.form || (input.closest ? input.closest('form') : null);
+        if (payForm && PAY_RE.test(clean(payForm.innerText || '')))
+          return err('approval_required: submit form checkout/pembayaran');
+      }
       var tag = input.tagName;
       var editable = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || input.isContentEditable;
       if (!editable) return err('bad_args: elemen bukan input/textarea/contenteditable');
@@ -1745,9 +2316,6 @@ object RemoteControl {
       var submitted = false;
       if (A.submit) {
         var form = input.form || (input.closest ? input.closest('form') : null);
-        if (form && PAY_RE.test(clean(form.innerText || ''))) {
-          return err('forbidden: submit form pembayaran/checkout tidak boleh');
-        }
         ['keydown','keypress','keyup'].forEach(function(kind){
           input.dispatchEvent(new KeyboardEvent(kind,
             {bubbles:true, cancelable:true, key:'Enter', code:'Enter', keyCode:13, which:13}));

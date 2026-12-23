@@ -24,8 +24,13 @@ import {
   deviceErrorCode,
   encryptMessage,
   fingerprint,
+  MAX_UPLOAD_BYTES,
+  UPLOAD_CHUNK_BYTES,
+  guessMime,
   loadOrCreateKeys,
+  planUploadChunks,
   relayWsUrl,
+  sanitizeUploadName,
   signString,
   verifyString,
 } from "./musehub-agent.mjs";
@@ -310,6 +315,31 @@ try {
   assert.equal(describeDeviceError("error lain dari device"), "error lain dari device");
   assert.equal(describeDeviceError(undefined), "Perintah gagal di device.");
   ok("error paused_by_user/no_work_account diteruskan jelas ke pemakai");
+
+  // Jembatan file: rencana chunk, batas ukuran, nama aman, mime, dan
+  // perintah protokolnya terdaftar.
+  for (const c of ["download_file", "download_status", "downloads",
+      "upload_begin", "upload_chunk", "upload_commit", "upload_status",
+      "upload_cancel"]) {
+    assert.ok(COMMANDS.includes(c), `COMMANDS harus memuat ${c}`);
+  }
+  const plan = planUploadChunks(UPLOAD_CHUNK_BYTES * 2 + 123);
+  assert.equal(plan.length, 3);
+  assert.deepEqual(plan.map((c) => c.index), [0, 1, 2]);
+  assert.equal(plan[2].offset, UPLOAD_CHUNK_BYTES * 2);
+  assert.equal(plan[2].length, 123);
+  assert.equal(plan.reduce((a, c) => a + c.length, 0), UPLOAD_CHUNK_BYTES * 2 + 123);
+  // Chunk base64 harus muat jauh di bawah batas frame relay 2 MB.
+  assert.ok(Math.ceil(UPLOAD_CHUNK_BYTES / 3) * 4 < 2 * 1024 * 1024);
+  assert.throws(() => planUploadChunks(MAX_UPLOAD_BYTES + 1), /50 MB/);
+  assert.throws(() => planUploadChunks(0), /size/);
+  assert.equal(sanitizeUploadName("../../etc/passwd"), "passwd");
+  assert.equal(sanitizeUploadName("video saya (final).mp4"), "video saya _final_.mp4");
+  assert.equal(sanitizeUploadName(""), "upload");
+  assert.equal(guessMime("klip.MP4"), "video/mp4");
+  assert.equal(guessMime("foto.jpg"), "image/jpeg");
+  assert.equal(guessMime("aneh.xyz"), "application/octet-stream");
+  ok("jembatan file: chunking, batas 50 MB, nama aman, mime, perintah terdaftar");
 
   console.log(`\nSELFTEST LULUS (${passed} grup pemeriksaan)`);
 } finally {

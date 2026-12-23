@@ -73,7 +73,64 @@ export const COMMANDS = [
   "screenshot",
   "popup_list",
   "popup_close",
+  // Jembatan file dua arah:
+  "download_file",
+  "download_status",
+  "downloads",
+  "upload_begin",
+  "upload_chunk",
+  "upload_commit",
+  "upload_status",
+  "upload_cancel",
 ];
+
+// Batas jembatan file (harus cocok dengan app): frame relay maks 2 MB dan
+// rate-limit 120 pesan/menit per koneksi, jadi chunk 512 KB dan client
+// mengatur tempo pengiriman di bawah rate-limit.
+export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+export const UPLOAD_CHUNK_BYTES = 512 * 1024;
+export const MAX_INPUT_ATTACH_BYTES = 25 * 1024 * 1024;
+const MAX_FRAMES_PER_MINUTE = 100; // di bawah rate-limit relay (120/menit)
+
+// Nama file aman untuk upload: basename saja, tanpa karakter path/aneh.
+export function sanitizeUploadName(name) {
+  const base = String(name || "").split(/[\\/]/).pop() || "";
+  const clean = base.replace(/[^A-Za-z0-9._ -]/g, "_").replace(/^\.+/, "").trim();
+  return (clean || "upload").slice(0, 120);
+}
+
+const MIME_BY_EXT = {
+  mp4: "video/mp4", mov: "video/quicktime", webm: "video/webm", mkv: "video/x-matroska",
+  jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif",
+  webp: "image/webp", heic: "image/heic", svg: "image/svg+xml",
+  mp3: "audio/mpeg", wav: "audio/wav", ogg: "audio/ogg", m4a: "audio/mp4",
+  pdf: "application/pdf", txt: "text/plain", csv: "text/csv", md: "text/markdown",
+  json: "application/json", zip: "application/zip",
+  doc: "application/msword",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xls: "application/vnd.ms-excel",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ppt: "application/vnd.ms-powerpoint",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+};
+
+export function guessMime(fileName) {
+  const ext = String(fileName || "").split(".").pop()?.toLowerCase() || "";
+  return MIME_BY_EXT[ext] || "application/octet-stream";
+}
+
+// Rencana chunk upload: [{index, offset, length}] berurutan tanpa celah.
+export function planUploadChunks(size, chunkBytes = UPLOAD_CHUNK_BYTES) {
+  if (!Number.isInteger(size) || size <= 0) throw new Error("size harus bilangan bulat > 0");
+  if (size > MAX_UPLOAD_BYTES) {
+    throw new Error(`File ${size} byte melebihi batas upload ${MAX_UPLOAD_BYTES} byte (50 MB).`);
+  }
+  const plan = [];
+  for (let offset = 0, index = 0; offset < size; offset += chunkBytes, index++) {
+    plan.push({ index, offset, length: Math.min(chunkBytes, size - offset) });
+  }
+  return plan;
+}
 
 const PROTOCOL_SALT = "musehub-remote-v1";
 const MAX_TS_SKEW_MS = 5 * 60 * 1000;
@@ -331,6 +388,7 @@ export class MuseHubAgent extends EventEmitter {
     this.lastSeqIn = 0;
     this.pending = new Map(); // id -> {resolve, reject, timer}
     this.bufferedMsgs = []; // msg frames that arrived before auth finished
+    this.sentAt = []; // timestamps frame terkirim (pacing rate-limit relay)
   }
 
   // Connect + authenticate. If this agent is not approved yet, the phone
@@ -606,6 +664,18 @@ export class MuseHubAgent extends EventEmitter {
       throw new Error("Device offline. Buka app MuseHub di HP (dan pastikan HP online), lalu coba lagi.");
     }
 
+    // Pacing: relay membatasi 120 pesan/menit per koneksi. Upload chunk
+    // beruntun harus menunggu jendela berikutnya, bukan kena rate_limited.
+    for (;;) {
+      const now = Date.now();
+      this.sentAt = this.sentAt.filter((t) => now - t < 60_000);
+      if (this.sentAt.length < MAX_FRAMES_PER_MINUTE) break;
+      const waitMs = 60_000 - (now - this.sentAt[0]) + 50;
+      this.onLog(`Menunggu ${Math.ceil(waitMs / 1000)}s (pacing rate-limit relay)…`);
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+    this.sentAt.push(Date.now());
+
     const id = crypto.randomBytes(8).toString("hex");
     this.seqOut += 1;
     this.keys.seqOut = this.seqOut;
@@ -628,7 +698,12 @@ export class MuseHubAgent extends EventEmitter {
       from: this.agentId,
     });
 
-    const timeoutMs = options.timeoutMs ?? this.commandTimeoutMs;
+    // Klik/type bisa menunggu approval pembayaran di HP (maks 120 dtk).
+    const timeoutMs =
+      options.timeoutMs ??
+      (cmd === "click" || cmd === "type"
+        ? Math.max(this.commandTimeoutMs, 180_000)
+        : this.commandTimeoutMs);
     const result = new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
@@ -639,6 +714,89 @@ export class MuseHubAgent extends EventEmitter {
 
     this.ws.send(JSON.stringify({ t: "msg", to: "device", iv, ct }));
     return result;
+  }
+
+  // --- Jembatan file -----------------------------------------------------
+  // Download: unduh URL ke folder Downloads HP (cookies/UA slot kerja).
+  // Hasil awal {downloadId, fileName, status:"pending", ...}; cek lanjut
+  // dengan downloadStatus(id) / downloads() sampai status "successful".
+  async downloadFile(url, { fileName, mime } = {}) {
+    const args = { url };
+    if (fileName) args.fileName = fileName;
+    if (mime) args.mime = mime;
+    return (await this.command("download_file", args)).data;
+  }
+
+  async downloadStatus(downloadId) {
+    return (await this.command("download_status", { downloadId })).data;
+  }
+
+  async downloads() {
+    return (await this.command("downloads")).data.downloads;
+  }
+
+  // Upload file lokal ke halaman browser kerja slot ini.
+  //   mode "chooser" (default): file di-arm di HP; setelah ini klik tombol
+  //     upload halaman (command "click") dan file-chooser terisi otomatis.
+  //   mode "input": pasang langsung ke input[type=file] (selector, atau
+  //     satu-satunya input file di halaman; maks 25 MB).
+  // Mengembalikan data upload_commit {uploadId, state, fileName, size, ...}.
+  async uploadFile(filePath, { mode, selector, fileName, mime, onProgress } = {}) {
+    const bytes = fs.readFileSync(filePath);
+    return this.uploadBytes(bytes, {
+      mode,
+      selector,
+      fileName: fileName || path.basename(filePath),
+      mime,
+      onProgress,
+    });
+  }
+
+  async uploadBytes(bytes, { mode, selector, fileName, mime, onProgress } = {}) {
+    const buf = Buffer.from(bytes);
+    const name = sanitizeUploadName(fileName || "upload");
+    const plan = planUploadChunks(buf.length); // melempar bila > 50 MB
+    const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+    const begin = (
+      await this.command("upload_begin", {
+        fileName: name,
+        mime: mime || guessMime(name),
+        size: buf.length,
+        sha256,
+      })
+    ).data;
+    const uploadId = begin.uploadId;
+    try {
+      for (const chunk of plan) {
+        const data = buf
+          .subarray(chunk.offset, chunk.offset + chunk.length)
+          .toString("base64");
+        const res = await this.command(
+          "upload_chunk",
+          { uploadId, index: chunk.index, data },
+          { timeoutMs: 60_000 },
+        );
+        onProgress?.(res.data.receivedBytes, buf.length);
+      }
+      const commitArgs = { uploadId };
+      if (mode) commitArgs.mode = mode;
+      if (selector) commitArgs.selector = selector;
+      return (
+        await this.command("upload_commit", commitArgs, { timeoutMs: 150_000 })
+      ).data;
+    } catch (err) {
+      // Bersihkan sesi setengah jadi di HP (best effort).
+      try {
+        await this.command("upload_cancel", { uploadId });
+      } catch {
+        /* abaikan */
+      }
+      throw err;
+    }
+  }
+
+  async uploadStatus(uploadId) {
+    return (await this.command("upload_status", { uploadId })).data;
   }
 
   close() {
@@ -679,6 +837,12 @@ export function describeDeviceError(error) {
         'tunggu user menekan tombol balikin ("Balikin ke <nama>") di pill MuseHub, ' +
         "atau cek berkala lewat status (paused:false = sudah dilepas). " +
         "status/list_accounts/release tetap boleh selama pause."
+      );
+    case "approval_denied":
+      return (
+        `${error} — checkout/pembayaran butuh persetujuan user di HP dan ` +
+        "tidak diberikan (ditolak/timeout 120 dtk). Aksi tidak dieksekusi; " +
+        "jangan retry tanpa user siap menyetujui dialog di HP."
       );
     case "no_work_account":
       return (
@@ -731,6 +895,10 @@ Flags:
   --name NAME        nama agent yang tampil di popup pairing HP
                      (atau env MUSEHUB_AGENT_NAME)
   --out FILE         untuk screenshot: simpan gambar ke FILE
+  --file PATH        untuk upload: file lokal yang dikirim ke halaman
+  --selector CSS     untuk upload mode input: selector input[type=file]
+  --mode MODE        untuk upload: chooser (default) atau input
+  --filename NAME    untuk download: nama file tujuan di Downloads HP
   --timeout SEC      timeout hasil perintah (default 30)
   --pair-timeout SEC timeout menunggu persetujuan pairing di HP (default 120)
 
@@ -741,6 +909,10 @@ Contoh (alur background: agent kerja di slotnya sendiri, layar user tidak pindah
   node musehub-agent.mjs navigate '{"url":"https://example.com"}'
   node musehub-agent.mjs read_text
   node musehub-agent.mjs screenshot --out /tmp/shot.png
+  node musehub-agent.mjs download '{"url":"https://example.com/laporan.pdf"}'
+  node musehub-agent.mjs downloads                          # status unduhan slot ini
+  node musehub-agent.mjs upload --file /tmp/video.mp4       # arm file, lalu click tombol upload halaman
+  node musehub-agent.mjs upload --file /tmp/foto.jpg --mode input --selector 'input[type=file]'
   node musehub-agent.mjs release                            # selesai: lepas lock+slot+pill
 
 Catatan background/pause:
@@ -807,7 +979,10 @@ async function cliMain(argv) {
     return flags.help ? 0 : 2;
   }
   const [cmd, jsonArgs] = positional;
-  if (!COMMANDS.includes(cmd)) {
+  // Perintah semu CLI jembatan file: upload/download membungkus beberapa
+  // perintah protokol (chunking dsb.) dalam satu panggilan.
+  const isFileCli = cmd === "upload" || cmd === "download";
+  if (!isFileCli && !COMMANDS.includes(cmd)) {
     console.error(`Perintah tidak didukung: ${cmd}\n\n${USAGE}`);
     return 2;
   }
@@ -835,6 +1010,40 @@ async function cliMain(argv) {
 
   try {
     await agent.connect();
+    if (cmd === "upload") {
+      if (!flags.file) {
+        console.error("upload butuh --file PATH");
+        return 2;
+      }
+      const data = await agent.uploadFile(flags.file, {
+        mode: flags.mode,
+        selector: flags.selector,
+        onProgress: (got, total) =>
+          console.error(`Upload ${got}/${total} byte…`),
+      });
+      console.log(JSON.stringify({ ok: true, data }, null, 2));
+      if (data.state === "armed") {
+        console.error(
+          "File ter-arm di HP. Sekarang klik tombol upload di halaman " +
+            "(perintah click) dalam 5 menit; file-chooser terisi otomatis.",
+        );
+      }
+      return 0;
+    }
+    if (cmd === "download") {
+      const url = args.url || jsonArgs;
+      if (!url) {
+        console.error('download butuh jsonArgs {"url":"https://..."}');
+        return 2;
+      }
+      const data = await agent.downloadFile(url, { fileName: flags.filename });
+      console.log(JSON.stringify({ ok: true, data }, null, 2));
+      console.error(
+        `Unduhan dimulai (downloadId ${data.downloadId}). Cek: ` +
+          `node musehub-agent.mjs download_status '{"downloadId":${data.downloadId}}'`,
+      );
+      return 0;
+    }
     const result = await agent.command(cmd, args);
 
     if (cmd === "screenshot" && flags.out) {

@@ -652,7 +652,7 @@ object Hub {
     val accounts = mutableListOf<Acc>()
     var onProgress: ((Int, Int) -> Unit)? = null
     var onUnread: (() -> Unit)? = null
-    var onFileChooser: ((ValueCallback<Array<Uri>>, WebChromeClient.FileChooserParams?) -> Boolean)? = null
+    var onFileChooser: ((Int, Boolean, ValueCallback<Array<Uri>>, WebChromeClient.FileChooserParams?) -> Boolean)? = null
     var onPermissionRequest: ((PermissionRequest) -> Unit)? = null
     var onGeolocationRequest: ((String, GeolocationPermissions.Callback) -> Unit)? = null
     /** URL slot berubah / popup buka-tutup: UI memperbarui tombol "← Chat". */
@@ -996,7 +996,7 @@ object Hub {
         }
 
         w.webChromeClient = createChromeClient(id, isWork = false)
-        attachDownloadListener(w, app)
+        attachDownloadListener(w, app, id, isWork = false)
         w.setOnTouchListener { _, event ->
             // Sentuhan di CHAT bukan ambil alih browser agent: tidak mem-pause.
             if (event.action == MotionEvent.ACTION_DOWN) noteUserGesture()
@@ -1081,7 +1081,7 @@ object Hub {
             }
         }
         w.webChromeClient = createChromeClient(id, isWork = true)
-        attachDownloadListener(w, app)
+        attachDownloadListener(w, app, id, isWork = true)
         w.setOnTouchListener { _, event ->
             if (event.action == MotionEvent.ACTION_DOWN) {
                 noteUserGesture()
@@ -1222,7 +1222,7 @@ object Hub {
                 filePathCallback: ValueCallback<Array<Uri>>,
                 fileChooserParams: FileChooserParams?
             ): Boolean {
-                return onFileChooser?.invoke(filePathCallback, fileChooserParams) ?: false
+                return onFileChooser?.invoke(id, isWork, filePathCallback, fileChooserParams) ?: false
             }
 
             override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
@@ -1483,7 +1483,7 @@ object Hub {
                         filePathCallback: ValueCallback<Array<Uri>>,
                         fileChooserParams: FileChooserParams?
                     ): Boolean {
-                        return onFileChooser?.invoke(filePathCallback, fileChooserParams) ?: false
+                        return onFileChooser?.invoke(id, isWork, filePathCallback, fileChooserParams) ?: false
                     }
 
                     override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
@@ -1494,7 +1494,7 @@ object Hub {
                         detachCustomView()
                     }
                 }
-                attachDownloadListener(popupWeb, activityCtx.applicationContext)
+                attachDownloadListener(popupWeb, activityCtx.applicationContext, id, isWork)
 
                 dialog.show()
                 onUrlChanged?.invoke(id)
@@ -1675,7 +1675,103 @@ object Hub {
         return false
     }
 
-    private fun attachDownloadListener(webView: WebView, app: Context) {
+
+    // ------------------------------------------------- jembatan file: unduhan
+    // Catatan unduhan per akun (klik di halaman maupun perintah agent),
+    // supaya agent bisa melaporkan nama/ukuran/status unduhannya sendiri.
+    // Status http/https dibaca langsung dari DownloadManager saat ditanya.
+    data class DownloadRecord(
+        val downloadId: Long, val accountId: Int, val work: Boolean,
+        val fileName: String, val mime: String, val source: String,
+        val startedAtMs: Long, @Volatile var status: String,
+        @Volatile var bytes: Long = -1, @Volatile var totalBytes: Long = -1
+    )
+
+    private val downloadRecords = java.util.Collections.synchronizedList(mutableListOf<DownloadRecord>())
+    private val syntheticDownloadId = java.util.concurrent.atomic.AtomicLong(-1)
+
+    private fun recordDownload(rec: DownloadRecord): DownloadRecord {
+        synchronized(downloadRecords) {
+            downloadRecords.add(rec)
+            while (downloadRecords.size > 100) downloadRecords.removeAt(0)
+        }
+        return rec
+    }
+
+    /** Unduhan terakhir akun ini (terbaru dulu), status DM disegarkan. */
+    fun downloadsFor(ctx: Context, accountId: Int, workOnly: Boolean = true): List<DownloadRecord> {
+        val list = synchronized(downloadRecords) {
+            downloadRecords.filter { it.accountId == accountId && (!workOnly || it.work) }
+                .takeLast(20).reversed()
+        }
+        list.forEach { refreshDownload(ctx, it) }
+        return list
+    }
+
+    fun downloadRecord(ctx: Context, downloadId: Long): DownloadRecord? {
+        val rec = synchronized(downloadRecords) {
+            downloadRecords.firstOrNull { it.downloadId == downloadId }
+        } ?: return null
+        refreshDownload(ctx, rec)
+        return rec
+    }
+
+    private fun refreshDownload(ctx: Context, rec: DownloadRecord) {
+        if (rec.downloadId < 0) return // data:/blob: sudah final saat dicatat
+        try {
+            val dm = ctx.applicationContext.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            dm.query(DownloadManager.Query().setFilterById(rec.downloadId))?.use { c ->
+                if (!c.moveToFirst()) { rec.status = "unknown"; return }
+                val st = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
+                rec.status = when (st) {
+                    DownloadManager.STATUS_PENDING -> "pending"
+                    DownloadManager.STATUS_RUNNING -> "running"
+                    DownloadManager.STATUS_PAUSED -> "paused"
+                    DownloadManager.STATUS_SUCCESSFUL -> "successful"
+                    DownloadManager.STATUS_FAILED -> "failed"
+                    else -> "unknown"
+                }
+                rec.bytes = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
+                rec.totalBytes = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
+            }
+        } catch (_: Exception) { }
+    }
+
+    /**
+     * Mulai unduhan http/https ke folder Downloads memakai cookies + UA
+     * browser kerja akun ini (sesi login slot berlaku). Mengembalikan
+     * catatan unduhan; status lanjutannya dibaca via [downloadRecord].
+     */
+    fun startAgentDownload(
+        ctx: Context, accountId: Int, url: String,
+        fileNameHint: String?, mimeHint: String?
+    ): DownloadRecord {
+        val app = ctx.applicationContext
+        val view = workViews[accountId]
+        val fileName = safeFileName(
+            fileNameHint?.takeIf { it.isNotBlank() }
+                ?: URLUtil.guessFileName(url, null, mimeHint)
+        )
+        val req = DownloadManager.Request(Uri.parse(url)).apply {
+            if (!mimeHint.isNullOrBlank()) setMimeType(mimeHint)
+            val cookies = cookieManagerFor(view).getCookie(url)
+            if (!cookies.isNullOrEmpty()) addRequestHeader("Cookie", cookies)
+            val ua = view?.settings?.userAgentString
+            if (!ua.isNullOrEmpty()) addRequestHeader("User-Agent", ua)
+            setTitle(fileName)
+            setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+            setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+        }
+        val dm = app.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+        val id = dm.enqueue(req)
+        toast(app, "Mengunduh: $fileName")
+        return recordDownload(
+            DownloadRecord(id, accountId, true, fileName,
+                mimeHint ?: "", "agent", System.currentTimeMillis(), "pending")
+        )
+    }
+
+    private fun attachDownloadListener(webView: WebView, app: Context, accountId: Int, isWork: Boolean) {
         webView.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
             try {
                 val uri = Uri.parse(url)
@@ -1692,7 +1788,10 @@ object Hub {
                             setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
                         }
                         val dm = app.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-                        dm.enqueue(req)
+                        val dlId = dm.enqueue(req)
+                        recordDownload(DownloadRecord(dlId, accountId, isWork,
+                            safeFileName(fileName), mimetype ?: "", "click",
+                            System.currentTimeMillis(), "pending"))
                         toast(app, "Mengunduh: $fileName")
                     }
                     "data" -> {
@@ -1706,7 +1805,12 @@ object Hub {
                         } else {
                             Uri.decode(url.substring(comma + 1)).toByteArray()
                         }
-                        saveBytes(app, "download", mime, bytes)
+                        val saved = saveBytes(app, "download", mime, bytes)
+                        recordDownload(DownloadRecord(syntheticDownloadId.getAndDecrement(),
+                            accountId, isWork, saved.first, mime, "data",
+                            System.currentTimeMillis(),
+                            if (saved.second) "successful" else "failed",
+                            bytes.size.toLong(), bytes.size.toLong()))
                     }
                     "blob" -> {
                         // Blob dibuat di frame artifact; coba ambil dari frame
@@ -1735,12 +1839,12 @@ object Hub {
         }
     }
 
-    private fun safeFileName(name: String): String =
+    fun safeFileName(name: String): String =
         name.substringAfterLast('/').substringAfterLast('\\')
             .replace(Regex("[^A-Za-z0-9._ -]"), "_")
             .ifBlank { "download" }
 
-    private fun saveBytes(app: Context, name: String, mime: String, bytes: ByteArray) {
+    private fun saveBytes(app: Context, name: String, mime: String, bytes: ByteArray): Pair<String, Boolean> {
         val fileName = safeFileName(name)
         try {
             if (Build.VERSION.SDK_INT >= 29) {
@@ -1763,8 +1867,10 @@ object Hub {
                 File(dir, fileName).writeBytes(bytes)
             }
             toast(app, "Tersimpan di Downloads: $fileName")
+            return fileName to true
         } catch (e: Exception) {
             toast(app, "Gagal menyimpan file: ${e.message ?: fileName}")
+            return fileName to false
         }
     }
 
