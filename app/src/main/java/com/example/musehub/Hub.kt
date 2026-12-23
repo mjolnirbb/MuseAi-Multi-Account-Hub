@@ -444,25 +444,46 @@ private val CROP_JS = """
       var now = Date.now();
       if (now - lastCropAt < 1200) return;
       lastCropAt = now;
+      // Perkecil dulu lewat canvas (maks sisi 2048, sama dengan batas
+      // hasil crop): screenshot PNG asli bisa beberapa MB dan payload
+      // base64 sebesar itu bisa gagal diam-diam lewat bridge native,
+      // sehingga dialog crop tidak pernah muncul.
+      try {
+        if (img.tagName === 'IMG' && (img.naturalWidth || img.width)) {
+          var nw = img.naturalWidth || img.width, nh = img.naturalHeight || img.height;
+          var scale = Math.min(1, 2048 / Math.max(nw, nh));
+          var c = document.createElement('canvas');
+          c.width = Math.max(1, Math.round(nw * scale));
+          c.height = Math.max(1, Math.round(nh * scale));
+          c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+          var data = c.toDataURL('image/jpeg', 0.92).split(',')[1];
+          if (data && send({t:'cropImage', index:index, mime:'image/jpeg', data:data})) return;
+        }
+      } catch(e) {}
       var src = srcOf(img);
       fetch(src).then(function(r){ return r.blob(); }).then(function(blob){
         if (!blob || (blob.type && blob.type.indexOf('image/') !== 0)) throw new Error('bukan gambar');
         return blob.arrayBuffer().then(function(buf){
           send({t:'cropImage', index:index, mime:blob.type || 'image/jpeg', data:b64(buf)});
         });
-      }).catch(function(){
-        // Fallback: gambar ulang <img> ke canvas (mis. fetch blob ditolak).
-        try {
-          var c = document.createElement('canvas');
-          c.width = img.naturalWidth || img.width;
-          c.height = img.naturalHeight || img.height;
-          c.getContext('2d').drawImage(img, 0, 0);
-          var data = c.toDataURL('image/jpeg', 0.92).split(',')[1];
-          if (!data) throw new Error('canvas kosong');
-          send({t:'cropImage', index:index, mime:'image/jpeg', data:data});
-        } catch(e2) { send({t:'toast', text:'Gagal membaca gambar untuk crop.'}); }
-      });
+      }).catch(function(){ send({t:'toast', text:'Gagal membaca gambar untuk crop.'}); });
     }
+    // Dipanggil native dari sentuhan asli di WebView (chat utama maupun
+    // browser kerja). Jalur ini tidak bergantung listener halaman yang
+    // mungkin tidak terpasang/tertelan SPA: native menyuntik ulang
+    // pendeteksi bila hook ini belum ada, lalu memanggilnya langsung.
+    window.__mhCropTapAt = function(x, y){
+      try {
+        lastGestureAt = Date.now();
+        var target = document.elementFromPoint ? document.elementFromPoint(x, y) : null;
+        var img = thumbAtPoint(x, y, target);
+        if (!img) return 'no_thumb';
+        var index = thumbs().indexOf(img);
+        if (index < 0) return 'no_thumb';
+        openCrop(img, index);
+        return 'opened';
+      } catch(e) { return 'error'; }
+    };
     function handleTap(e){
       try {
         if (!e.isTrusted) return;
@@ -983,13 +1004,43 @@ object Hub {
     /** Suntik ulang pendeteksi tema+crop ke chat slot ini (mis. setelah
      *  pindah slot / halaman selesai dimuat) dan minta cek tema sekarang. */
     fun refreshChatHelpers(accountId: Int) {
-        val view = chatViews[accountId] ?: return
+        val view = chatViews[accountId]
+        val work = workViews[accountId]
+        if (view == null && work == null) return
         mainHandler.post {
             try {
-                view.evaluateJavascript(CROP_JS, null)
-                view.evaluateJavascript(THEME_JS, null)
-                view.evaluateJavascript(
+                view?.evaluateJavascript(CROP_JS, null)
+                view?.evaluateJavascript(THEME_JS, null)
+                view?.evaluateJavascript(
                     "window.__mhThemeCheck && window.__mhThemeCheck()", null)
+                // Browser kerja yang membuka chat muse.ai juga dapat
+                // pendeteksi crop yang sama seperti chat utama.
+                work?.evaluateJavascript(CROP_JS, null)
+            } catch (_: Exception) { }
+        }
+    }
+
+    /** Tap asli user di WebView chat/browser kerja: tanya pendeteksi crop
+     *  di titik itu. Bila hook belum terpasang di dokumen ini (document-
+     *  start terlewat, SPA mengganti dokumen, restore), suntik ulang
+     *  lalu coba sekali lagi. Koordinat CSS px. */
+    fun handleCropTap(view: WebView, xCss: Float, yCss: Float) {
+        val host = try { Uri.parse(view.url ?: "").host?.lowercase() } catch (_: Exception) { null }
+        if (!(host == "muse.ai" || host?.endsWith(".muse.ai") == true)) return
+        val x = String.format(java.util.Locale.US, "%.1f", xCss)
+        val y = String.format(java.util.Locale.US, "%.1f", yCss)
+        val call = "window.__mhCropTapAt ? window.__mhCropTapAt($x, $y) : 'no_hook'"
+        mainHandler.post {
+            try {
+                view.evaluateJavascript(call) { v ->
+                    if (v?.contains("no_hook") == true) {
+                        try {
+                            view.evaluateJavascript(CROP_JS) {
+                                try { view.evaluateJavascript(call, null) } catch (_: Exception) { }
+                            }
+                        } catch (_: Exception) { }
+                    }
+                }
             } catch (_: Exception) { }
         }
     }
@@ -1350,9 +1401,25 @@ object Hub {
 
         w.webChromeClient = createChromeClient(id, isWork = false)
         attachDownloadListener(w, app, id, isWork = false)
-        w.setOnTouchListener { _, event ->
+        var chatTapDown: Triple<Float, Float, Long>? = null
+        w.setOnTouchListener { view, event ->
             // Sentuhan di CHAT bukan ambil alih browser agent: tidak mem-pause.
-            if (event.action == MotionEvent.ACTION_DOWN) noteUserGesture()
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    noteUserGesture()
+                    chatTapDown = Triple(event.x, event.y, System.currentTimeMillis())
+                }
+                MotionEvent.ACTION_UP -> {
+                    noteUserGesture()
+                    val d = chatTapDown; chatTapDown = null
+                    val density = view.resources.displayMetrics.density
+                    if (d != null && System.currentTimeMillis() - d.third < 800 &&
+                        kotlin.math.abs(event.x - d.first) + kotlin.math.abs(event.y - d.second) < 24 * density &&
+                        event.y > view.height - 620 * density
+                    ) handleCropTap(w, event.x / density, event.y / density)
+                }
+                MotionEvent.ACTION_CANCEL -> chatTapDown = null
+            }
             false
         }
         try {
@@ -1436,16 +1503,34 @@ object Hub {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 onUrlChanged?.invoke(id)
+                // Chat muse.ai di browser kerja: pendeteksi crop sama
+                // seperti chat utama (hostname dijaga di dalam CROP_JS).
+                view?.evaluateJavascript(CROP_JS, null)
             }
         }
         w.webChromeClient = createChromeClient(id, isWork = true)
         attachDownloadListener(w, app, id, isWork = true)
-        w.setOnTouchListener { _, event ->
-            if (event.action == MotionEvent.ACTION_DOWN) {
-                noteUserGesture()
-                // Klik/scroll user di halaman agent = ambil alih = pause.
-                // Hanya saat browser kerja memang sedang dilihat user.
-                if (workBrowserVisibleAccountId == id) onUserPageInteraction?.invoke(id)
+        var workTapDown: Triple<Float, Float, Long>? = null
+        w.setOnTouchListener { view, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    noteUserGesture()
+                    workTapDown = Triple(event.x, event.y, System.currentTimeMillis())
+                    // Klik/scroll user di halaman agent = ambil alih = pause.
+                    // Hanya saat browser kerja memang sedang dilihat user.
+                    if (workBrowserVisibleAccountId == id) onUserPageInteraction?.invoke(id)
+                }
+                MotionEvent.ACTION_UP -> {
+                    noteUserGesture()
+                    val d = workTapDown; workTapDown = null
+                    val density = view.resources.displayMetrics.density
+                    if (workBrowserVisibleAccountId == id && d != null &&
+                        System.currentTimeMillis() - d.third < 800 &&
+                        kotlin.math.abs(event.x - d.first) + kotlin.math.abs(event.y - d.second) < 24 * density &&
+                        event.y > view.height - 620 * density
+                    ) handleCropTap(w, event.x / density, event.y / density)
+                }
+                MotionEvent.ACTION_CANCEL -> workTapDown = null
             }
             false
         }
@@ -1466,6 +1551,8 @@ object Hub {
                     handleToolsMessage(app, view, message.data, sourceOrigin)
                 }
                 WebViewCompat.addDocumentStartJavaScript(w, TOOLS_JS, setOf("*", "https://muse.ai", "https://*.muse.ai"))
+                WebViewCompat.addDocumentStartJavaScript(
+                    w, CROP_JS, setOf("https://muse.ai", "https://*.muse.ai"))
             } catch (e: Exception) { }
         }
         w.visibility = View.GONE
@@ -2393,9 +2480,11 @@ object Hub {
                 }
                 "cropImage" -> {
                     // Hanya thumbnail typing box chat muse.ai yang diklik
-                    // user sendiri; browser kerja agent tidak ikut.
+                    // user sendiri (gesture asli wajib), di chat utama
+                    // maupun browser kerja yang sedang ditonton user.
                     val pageHost = try { Uri.parse(webView.url ?: "").host?.lowercase() } catch (_: Exception) { null }
                     val chatId = chatViews.entries.firstOrNull { it.value === webView }?.key
+                        ?: workViews.entries.firstOrNull { it.value === webView }?.key
                     if (!gesture || chatId == null ||
                         !(pageHost == "muse.ai" || pageHost?.endsWith(".muse.ai") == true)) return
                     if (!toolsRateOk("$originKey|cropImage", 12)) return

@@ -212,34 +212,34 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             setTextColor(textSub)
         }
-        // Komposisi kanan atas rapi: dua kolom tetap selebar sama, kedua
-        // switch sejajar pada baris atas yang sama (28dp), titik hijau
-        // berjarak tetap dari switch Kendali, label nama agent terpusat
-        // di bawah switch-nya. Jarak dari deretan slot konsisten.
+        // Komposisi kanan atas rapat ke tepi kanan: titik hijau mepet
+        // switch Kendali (jarak 2dp), label "Kendali"/nama agent center
+        // persis terhadap switch di atasnya (lebar label = lebar switch,
+        // rata kanan), kolom kontrol sesempit mungkin agar deretan slot
+        // dapat ruang lebih dan tidak terpotong berlebihan.
         val remoteTopRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
+            gravity = Gravity.CENTER_VERTICAL or Gravity.END
             addView(remoteDot, LinearLayout.LayoutParams(dp(8), dp(8)).apply {
-                marginEnd = dp(6)
+                marginEnd = dp(2)
             })
             addView(remoteSwitch, LinearLayout.LayoutParams(dp(44), dp(28)))
         }
-        val remoteHolder = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            addView(remoteTopRow, LinearLayout.LayoutParams(MATCH_PARENT, dp(28)))
-            addView(remoteLabel, LinearLayout.LayoutParams(MATCH_PARENT, dp(12)))
+        val remoteHolder = FrameLayout(this).apply {
+            addView(remoteTopRow, FrameLayout.LayoutParams(MATCH_PARENT, dp(28), Gravity.TOP))
+            addView(remoteLabel, FrameLayout.LayoutParams(dp(44), dp(12),
+                Gravity.BOTTOM or Gravity.END))
             setOnLongClickListener { showRemoteSettings(); true }
         }
         remoteSwitch.setOnLongClickListener { showRemoteSettings(); true }
 
         header.addView(stripScroll, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        header.addView(remoteHolder, LinearLayout.LayoutParams(dp(64), dp(40)).apply {
-            marginStart = dp(8)
-        })
-        header.addView(switchHolder, LinearLayout.LayoutParams(dp(52), dp(40)).apply {
+        header.addView(remoteHolder, LinearLayout.LayoutParams(dp(54), dp(40)).apply {
             marginStart = dp(4)
-            marginEnd = dp(2)
+        })
+        header.addView(switchHolder, LinearLayout.LayoutParams(dp(46), dp(40)).apply {
+            marginStart = dp(2)
+            marginEnd = dp(0)
         })
 
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {

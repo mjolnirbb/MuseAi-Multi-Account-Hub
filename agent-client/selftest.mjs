@@ -596,12 +596,14 @@ try {
     // Ikon globe: kalibrasi screenshot (turun 4dp, kiri 6dp, glyph kecil).
     assert.ok(mainKt.includes("topMargin = dp(12); marginEnd = dp(98)"), "posisi ikon globe terkalibrasi");
     assert.ok(mainKt.includes("setPadding(dp(10), dp(10), dp(10), dp(10))"), "glyph globe diperkecil");
-    // Kontrol kanan atas rapi: kolom tetap, switch sejajar baris 28dp,
-    // titik hijau berjarak tetap, jarak dari deretan slot konsisten.
-    assert.ok(mainKt.includes("LinearLayout.LayoutParams(dp(64), dp(40))"), "kolom Kendali tetap");
-    assert.ok(mainKt.includes("LinearLayout.LayoutParams(dp(52), dp(40))"), "kolom switch kanan tetap");
-    assert.ok(mainKt.includes("Gravity.TOP or Gravity.CENTER_HORIZONTAL"), "switch kanan sejajar Kendali");
-    assert.ok(mainKt.includes("marginEnd = dp(6)"), "jarak titik hijau tetap");
+    // Kontrol kanan atas rapat ke tepi kanan: titik hijau mepet switch
+    // Kendali (2dp), label center persis terhadap switch (lebar label =
+    // lebar switch, rata kanan), kolom sempit agar slot dapat ruang.
+    assert.ok(mainKt.includes("LinearLayout.LayoutParams(dp(54), dp(40))"), "kolom Kendali rapat");
+    assert.ok(mainKt.includes("LinearLayout.LayoutParams(dp(46), dp(40))"), "kolom switch kanan rapat");
+    assert.ok(mainKt.includes("marginEnd = dp(2)"), "titik hijau mepet switch Kendali");
+    assert.ok(mainKt.includes("FrameLayout.LayoutParams(dp(44), dp(12)"), "label selebar switch");
+    assert.ok(mainKt.includes("Gravity.BOTTOM or Gravity.END"), "label center terhadap switch");
     // Crop hanya dari klik thumbnail, bukan dari file chooser.
     assert.ok(hubKt.includes("cropImage"), "aksi cropImage ada");
     const m = hubKt.match(/private val CROP_JS = """([\s\S]*?)"""\.trimIndent\(\)/);
@@ -640,6 +642,7 @@ try {
         addEventListener: (type, fn, capture) => { listeners[type + ":" + capture] = fn; },
         querySelectorAll: (sel) => (sel === "img" ? [thumb]
           : sel.includes("button") ? [removeBtnReal] : []),
+        elementFromPoint: () => composer,
       },
       fetch: () => Promise.reject(new Error("no")),
       MuseToolsNative: { postMessage: () => {} },
@@ -665,6 +668,20 @@ try {
       "tombol hapus lampiran tidak direbut crop");
     assert.equal(sandbox.__mhCropTest.thumbAtPoint(126, 715, composer), null,
       "tap titik tombol hapus tidak membuka crop walau target composer");
+    // Jalur tap native (chat utama + browser kerja): hook terpanggil
+    // langsung dari sentuhan WebView, tanpa listener halaman.
+    assert.equal(sandbox.__mhCropTapAt(50, 730), "opened",
+      "tap native thumbnail membuka crop");
+    assert.equal(sandbox.__mhCropTapAt(126, 715), "no_thumb",
+      "tap native titik hapus tidak membuka crop");
+    assert.equal(sandbox.__mhCropTapAt(300, 730), "no_thumb",
+      "tap native di luar thumbnail tidak membuka crop");
+    assert.ok(hubKt.includes("handleCropTap"), "tap native WebView diteruskan ke pendeteksi");
+    assert.ok(hubKt.includes("__mhCropTapAt"), "hook tap native ada");
+    assert.ok((hubKt.match(/addDocumentStartJavaScript\(\s*w, CROP_JS/g) || []).length >= 2,
+      "crop disuntik document-start di chat utama dan browser kerja");
+    assert.ok(hubKt.includes("2048 / Math.max(nw, nh)"),
+      "gambar diperkecil sebelum lewat bridge");
     // Gagal aman: tanpa tombol hapus/input, lampiran asli tidak disentuh.
     assert.equal(
       sandbox.__mhReplaceAttachment(0, Buffer.from("x").toString("base64"), "image/jpeg", "crop.jpg"),

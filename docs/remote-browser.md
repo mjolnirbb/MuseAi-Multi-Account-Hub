@@ -242,10 +242,18 @@ Mode background tidak mengubah protokol/relay (1.3) maupun keamanan
   mode Bebas atau 1:1, Batal/Selesai. Hasil crop (JPEG maks sisi 2048)
   menggantikan lampiran di typing box, lalu kirim seperti biasa.
   Pendeteksi thumbnail disisipkan di halaman chat muse.ai (document-start
-  + setelah halaman selesai) dan rapuh terhadap perubahan layout chat:
-  bila thumbnail/composer/tombol hapus/input file tidak dikenali, klik
-  dibiarkan atau penggantian dibatalkan dengan lampiran asli tetap utuh,
-  tanpa duplikat. Lampiran non-gambar dan browser kerja agent tidak ikut.
+  + setelah halaman selesai + suntik ulang saat pindah slot), di WebView
+  chat utama maupun browser kerja yang membuka chat muse.ai. Tap asli
+  user juga ditangkap native di WebView dan diteruskan ke pendeteksi
+  (`__mhCropTapAt`); bila hook belum terpasang di dokumen itu, native
+  menyuntik ulang lalu mencoba sekali lagi, jadi crop tidak bergantung
+  listener halaman yang mungkin terlewat/tertelan SPA. Gambar diperkecil
+  lewat canvas (maks sisi 2048) sebelum lewat bridge agar payload
+  screenshot besar tidak gagal diam-diam. Pendeteksi rapuh terhadap
+  perubahan layout chat: bila thumbnail/composer/tombol hapus/input file
+  tidak dikenali, klik dibiarkan atau penggantian dibatalkan dengan
+  lampiran asli tetap utuh, tanpa duplikat. Lampiran non-gambar tidak
+  ikut; klik agent (tanpa gesture user asli) tidak membuka crop.
   Catatan struktur nyata: composer adalah div `role="button"` besar yang
   memuat thumbnail, textarea, dan tombol "Remove attachment"; tap
   thumbnail mengenai div composer itu, jadi tombol hapus dikenali dari
