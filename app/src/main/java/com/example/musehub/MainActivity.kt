@@ -65,6 +65,8 @@ class MainActivity : Activity() {
     private var allActive = false
     private var bgEnabled = false
     private var resumedFlag = false
+    /** Keyboard layar sedang terbuka (dari window insets). */
+    private var imeVisible = false
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var pendingCameraUri: Uri? = null
     private var pendingCameraFile: java.io.File? = null
@@ -771,6 +773,15 @@ class MainActivity : Activity() {
         updateCropChipVisibility()
     }
 
+    private fun imeVisibleNow(): Boolean {
+        if (imeVisible) return true
+        if (Build.VERSION.SDK_INT >= 30 || !::rootView.isInitialized) return false
+        // API <30: bandingkan frame terlihat dengan tinggi root.
+        val rect = android.graphics.Rect()
+        rootView.getWindowVisibleDisplayFrame(rect)
+        return rootView.height > 0 && rect.height() < rootView.height * 0.85
+    }
+
     private fun pollPendingCrop() {
         val pending = pendingCrop ?: return
         if (System.currentTimeMillis() - pending.sinceMs > 10 * 60_000L) {
@@ -1027,6 +1038,7 @@ class MainActivity : Activity() {
                     android.view.WindowInsets.Type.displayCutout()
             )
             val ime = insets.getInsets(android.view.WindowInsets.Type.ime())
+            imeVisible = ime.bottom > 0
             if (ime.bottom <= 0) {
                 imeStable = 0
             } else if (imeStable == 0 || ime.bottom > imeStable + dp(12)) {
@@ -1340,6 +1352,13 @@ class MainActivity : Activity() {
             clearPendingCrop("pindah slot")
         }
         updateCropChipVisibility()
+        // Balik ke slot ini saat keyboard masih terbuka (mis. habis
+        // pindah slot buat approval agent lain): kursor composer mati
+        // karena fokus hilang saat pindah, ketikan keyboard layar
+        // tidak masuk. Pulihkan fokus composer supaya langsung bisa
+        // ngetik tanpa klik box dulu. Keyboard tertutup = tidak
+        // fokus otomatis, tidak memunculkan keyboard sendiri.
+        if (imeVisibleNow()) Hub.refocusComposer(id)
     }
 
     @Suppress("DEPRECATION")

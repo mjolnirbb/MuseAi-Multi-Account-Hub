@@ -926,6 +926,21 @@ try {
     assert.equal(sc({ key: "a", ctrlKey: true }), false);
     assert.equal(sc({ key: "Enter" }), false);
     assert.equal(sc({ key: "a", isComposing: true }), false);
+    // Skenario Jasa: ngetik di slot -> pindah slot (approval) -> balik,
+    // keyboard masih terbuka tapi composer blur. Refocus memulihkan
+    // kursor, lalu karakter pertama masuk. Dialog/input lain: skip.
+    assert.ok(mainKt.includes("imeVisibleNow()") && mainKt.includes("Hub.refocusComposer(id)"),
+      "balik slot + keyboard terbuka -> refocus composer");
+    assert.ok(hubKt.includes("fun refocusComposer"), "Hub refocusComposer ada");
+    const f = runType();
+    f.sandbox.document.activeElement = f.composer;
+    f.sandbox.document.activeElement = { tagName: "BODY", nodeType: 1, getAttribute: () => null };
+    assert.equal(f.sandbox.__mhRefocusComposer(), "ok", "refocus setelah balik slot");
+    assert.equal(f.sandbox.document.activeElement, f.composer, "kursor aktif lagi");
+    assert.equal(runType({ modal: true }).sandbox.__mhRefocusComposer(), "skip",
+      "dialog modal tidak dicuri fokusnya");
+    assert.equal(runType({ activeTag: "INPUT" }).sandbox.__mhRefocusComposer(), "skip",
+      "input lain fokus tidak dicuri");
     ok("ketik-untuk-fokus: karakter pertama masuk, dialog/input lain aman, tanpa polling");
   }
 

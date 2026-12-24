@@ -240,6 +240,21 @@ private val TYPE_TO_FOCUS_JS = """
     }
     window.__mhTypeFirst = typeFirst;
 
+    // Balik ke slot ini saat keyboard layar masih terbuka: composer
+    // kehilangan fokus karena pindah slot (focus guard mem-blur), dan
+    // ketikan keyboard layar tidak lewat listener keydown halaman
+    // selama tidak ada elemen fokus. Native memanggil ini hanya bila
+    // keyboard memang sudah terbuka, jadi tidak memunculkan keyboard
+    // sendiri dan tidak fokus otomatis saat buka chat biasa.
+    window.__mhRefocusComposer = function() {
+      if (isEditable(document.activeElement) || modalOpen()) return 'skip';
+      var el = findComposer();
+      if (!el) return 'no_composer';
+      if (window.__mhAllowFocus) window.__mhAllowFocus(2000);
+      try { el.focus(); } catch (e) {}
+      return document.activeElement === el ? 'ok' : 'focus_failed';
+    };
+
     window.addEventListener('keydown', function(e) {
       if (!shouldCapture(e)) return;
       if (typeFirst(e.key) === 'ok') {
@@ -250,7 +265,8 @@ private val TYPE_TO_FOCUS_JS = """
 
     window.__mhTypeTest = {
       shouldCapture: shouldCapture, findComposer: findComposer,
-      typeFirst: typeFirst, isEditable: isEditable, modalOpen: modalOpen
+      typeFirst: typeFirst, isEditable: isEditable, modalOpen: modalOpen,
+      refocusComposer: window.__mhRefocusComposer
     };
   } catch (e) {}
 })();
@@ -1272,6 +1288,33 @@ object Hub {
                 }
             } catch (_: Exception) { }
         }
+    }
+
+    /** User kembali ke slot ini sementara keyboard layar masih terbuka:
+     *  pulihkan fokus composer agar kursor aktif dan ketikan langsung
+     *  masuk, tanpa klik box dulu. Hanya dipanggil native bila keyboard
+     *  memang sudah terbuka, jadi tidak memunculkan keyboard sendiri. */
+    fun refocusComposer(accountId: Int) {
+        val view = chatViews[accountId] ?: return
+        val host = try { Uri.parse(view.url ?: "").host?.lowercase() } catch (_: Exception) { null }
+        if (!(host == "muse.ai" || host?.endsWith(".muse.ai") == true)) return
+        val call = "window.__mhRefocusComposer ? window.__mhRefocusComposer() : 'no_hook'"
+        mainHandler.postDelayed({
+            try {
+                if (view.visibility != View.VISIBLE) return@postDelayed
+                view.requestFocus()
+                view.evaluateJavascript(call) { v ->
+                    if (v?.contains("no_hook") == true) {
+                        try {
+                            view.evaluateJavascript(FOCUS_GUARD_JS, null)
+                            view.evaluateJavascript(TYPE_TO_FOCUS_JS) {
+                                try { view.evaluateJavascript(call, null) } catch (_: Exception) { }
+                            }
+                        } catch (_: Exception) { }
+                    }
+                }
+            } catch (_: Exception) { }
+        }, 120)
     }
 
     /** Tema chat terakhir per slot (null = belum terdeteksi, fallback sistem). */
