@@ -255,6 +255,13 @@ Mode background tidak mengubah protokol/relay (1.3) maupun keamanan
   terbukti tidak andal: listener SPA/overlay composer/payload besar).
   Checkpoint diagnostik di logcat tag `MuseHubCrop`: chooser tertangkap,
   salinan cache, chip tampil/hilang, tap chip, hasil ganti lampiran.
+- **Ketik-untuk-fokus.** Kursor kotak ketik chat tidak aktif sendiri dan
+  keyboard tidak dimunculkan saat buka/pindah slot, tetapi begitu user
+  mulai mengetik, ketikan pertama ditangkap, composer diaktifkan, dan
+  karakternya dimasukkan tanpa hilang; ketikan berikutnya normal.
+  Ketikan tidak dicuri bila input lain sedang fokus, dialog modal
+  terbuka, atau user sedang di browser kerja. Tanpa polling; gagal
+  aman ke perilaku biasa bila composer tidak ditemukan.
 - **Tema mengikuti chat Muse.** Chrome MuseHub (header, deretan slot,
   pill, ikon Browser, dialog) mengikuti tema terang/gelap chat slot yang
   sedang dilihat, terdeteksi dari halaman chat (kelas dark, color-scheme,

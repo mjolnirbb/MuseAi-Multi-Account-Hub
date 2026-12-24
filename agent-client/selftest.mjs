@@ -856,6 +856,80 @@ try {
     ok("tutup otomatis 20 menit: timer, penghalang, pin agent/user");
   }
 
+  // --- ketik-untuk-fokus: ketikan pertama masuk composer ---
+  {
+    const hubKt = fs.readFileSync(
+      new URL("../app/src/main/java/com/example/musehub/Hub.kt", import.meta.url), "utf8");
+    const mainKt = fs.readFileSync(
+      new URL("../app/src/main/java/com/example/musehub/MainActivity.kt", import.meta.url), "utf8");
+    const m = hubKt.match(/private val TYPE_TO_FOCUS_JS = """([\s\S]*?)"""\.trimIndent\(\)/);
+    assert.ok(m, "TYPE_TO_FOCUS_JS ditemukan");
+    assert.ok(!m[1].includes("setInterval"), "tanpa polling: ringan");
+    assert.ok(hubKt.includes("window.__mhAllowFocus"), "focus guard memberi izin fokus ketikan");
+    assert.ok(mainKt.includes("override fun dispatchKeyEvent"), "keyboard fisik ditangkap native");
+    assert.ok(mainKt.includes("viewingWorkId == -1"), "browser kerja tidak dicuri ketikannya");
+    assert.ok(!mainKt.includes("showSoftInput"), "keyboard tidak dimunculkan sendiri");
+
+    function runType({ activeTag = "BODY", modal = false, withComposer = true } = {}) {
+      const listeners = {};
+      const composer = {
+        tagName: "TEXTAREA", value: "halo", selectionStart: 4, selectionEnd: 4,
+        disabled: false, readOnly: false, nodeType: 1,
+        getBoundingClientRect: () => ({ width: 320, height: 44, bottom: 760 }),
+        getAttribute: () => null,
+        focus() { sandbox.document.activeElement = composer; },
+        setSelectionRange(a) { composer.selectionStart = a; },
+        dispatchEvent() { return true; },
+      };
+      const active = { tagName: activeTag, nodeType: 1, type: "text",
+        getAttribute: () => null, isContentEditable: false };
+      const sandbox = {
+        location: { hostname: "muse.ai" },
+        document: {
+          activeElement: active,
+          querySelectorAll: (sel) => {
+            if (sel.includes("dialog")) return modal
+              ? [{ getBoundingClientRect: () => ({ width: 300, height: 200 }) }] : [];
+            return withComposer ? [composer] : [];
+          },
+          execCommand: () => false,
+        },
+        InputEvent: class { constructor(type, opts) { this.type = type; Object.assign(this, opts); } },
+        console,
+      };
+      sandbox.window = sandbox;
+      sandbox.addEventListener = (type, fn) => { listeners[type] = fn; };
+      vm.createContext(sandbox);
+      vm.runInContext(m[1], sandbox);
+      return { sandbox, composer, listeners };
+    }
+
+    // Ketikan pertama: composer belum fokus -> fokus + karakter masuk.
+    const a = runType();
+    assert.equal(a.sandbox.__mhTypeFirst("!"), "ok");
+    assert.equal(a.composer.value, "halo!", "karakter pertama tidak hilang");
+    assert.equal(a.sandbox.document.activeElement, a.composer, "composer jadi fokus");
+    // Input lain sedang fokus: tidak dicuri.
+    const b = runType({ activeTag: "INPUT" });
+    assert.equal(b.sandbox.__mhTypeFirst("x"), "skip");
+    assert.equal(b.composer.value, "halo");
+    // Dialog modal terbuka: tidak dicuri.
+    const c = runType({ modal: true });
+    assert.equal(c.sandbox.__mhTypeFirst("x"), "skip");
+    // Composer tidak ditemukan: gagal aman, tidak melempar.
+    const d = runType({ withComposer: false });
+    assert.equal(d.sandbox.__mhTypeFirst("x"), "no_composer");
+    // shouldCapture: hanya karakter tercetak tanpa modifier.
+    const e = runType();
+    const sc = e.sandbox.__mhTypeTest.shouldCapture;
+    assert.equal(sc({ key: "a" }), true);
+    assert.equal(sc({ key: "a", ctrlKey: true }), false);
+    assert.equal(sc({ key: "Enter" }), false);
+    assert.equal(sc({ key: "a", isComposing: true }), false);
+    ok("ketik-untuk-fokus: karakter pertama masuk, dialog/input lain aman, tanpa polling");
+  }
+
+
   console.log(`\nSELFTEST LULUS (${passed} grup pemeriksaan)`);
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });

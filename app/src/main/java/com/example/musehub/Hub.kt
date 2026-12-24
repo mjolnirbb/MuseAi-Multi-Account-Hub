@@ -129,6 +129,11 @@ private val FOCUS_GUARD_JS = """
     }
   }
 
+  // Ketikan pertama (TYPE_TO_FOCUS_JS) boleh mengaktifkan fokus composer.
+  window.__mhAllowFocus = function(ms) {
+    allowFocusUntil = Date.now() + (ms || 1200);
+  };
+
   document.addEventListener('touchstart', onTapStart, { capture: true, passive: true });
   document.addEventListener('pointerdown', onTapStart, { capture: true, passive: true });
   document.addEventListener('click', function(e) {
@@ -138,6 +143,116 @@ private val FOCUS_GUARD_JS = """
       blurIfEditable();
     }
   }, true);
+})();
+""".trimIndent()
+
+/**
+ * Ketik-untuk-fokus: kursor kotak ketik chat memang tidak aktif sendiri
+ * (focus guard mem-blur, keyboard tidak dimunculkan saat buka/pindah
+ * slot), tetapi begitu user mulai mengetik, ketikan pertama ditangkap,
+ * composer diaktifkan, dan karakternya dimasukkan tanpa hilang.
+ * Ketikan berikutnya normal karena composer sudah fokus.
+ *
+ * Tidak mencuri ketikan bila: elemen input lain sedang fokus (pencarian,
+ * form, dialog), dialog modal terbuka, atau tombolnya bukan karakter
+ * tercetak (Ctrl/Meta/Alt, tombol fungsi, komposisi IME).
+ */
+private val TYPE_TO_FOCUS_JS = """
+(function(){
+  try {
+    if (!/(^|\.)muse\.ai$/.test(location.hostname)) return;
+    if (window.__mhTypeToFocus) return;
+    window.__mhTypeToFocus = true;
+
+    function isEditable(el) {
+      if (!el || el.nodeType !== 1) return false;
+      var tag = el.tagName;
+      if (tag === 'INPUT') {
+        var t = (el.type || '').toLowerCase();
+        return t !== 'button' && t !== 'submit' && t !== 'reset' &&
+          t !== 'checkbox' && t !== 'radio' && t !== 'file' && t !== 'hidden';
+      }
+      return tag === 'TEXTAREA' || tag === 'SELECT' || !!el.isContentEditable ||
+        el.getAttribute('role') === 'textbox';
+    }
+
+    function modalOpen() {
+      var ds = document.querySelectorAll('[role="dialog"][aria-modal="true"], dialog[open]');
+      for (var i = 0; i < ds.length; i++) {
+        var r = ds[i].getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) return true;
+      }
+      return false;
+    }
+
+    function findComposer() {
+      var els = document.querySelectorAll(
+        'textarea, [contenteditable="true"], [contenteditable=""], [role="textbox"]');
+      var best = null, bestBottom = -1;
+      for (var i = 0; i < els.length; i++) {
+        var el = els[i];
+        if (el.disabled || el.readOnly) continue;
+        var r = el.getBoundingClientRect();
+        if (r.width <= 120 || r.height <= 0 || r.height >= 220) continue;
+        if (r.bottom > bestBottom) { best = el; bestBottom = r.bottom; }
+      }
+      return best;
+    }
+
+    function shouldCapture(e) {
+      if (!e || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return false;
+      if (!e.key || e.key.length !== 1) return false;
+      if (isEditable(document.activeElement)) return false;
+      if (modalOpen()) return false;
+      return true;
+    }
+
+    function insertText(el, text) {
+      try {
+        if (document.execCommand && document.execCommand('insertText', false, text)) return true;
+      } catch (e) {}
+      try {
+        if (typeof el.value === 'string') {
+          var start = (typeof el.selectionStart === 'number') ? el.selectionStart : el.value.length;
+          var end = (typeof el.selectionEnd === 'number') ? el.selectionEnd : el.value.length;
+          el.value = el.value.slice(0, start) + text + el.value.slice(end);
+          try { el.setSelectionRange(start + text.length, start + text.length); } catch (e) {}
+          el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+          return true;
+        }
+        el.textContent = (el.textContent || '') + text;
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+        return true;
+      } catch (e) { return false; }
+    }
+
+    function typeFirst(text) {
+      if (!text || isEditable(document.activeElement) || modalOpen()) return 'skip';
+      var el = findComposer();
+      if (!el) return 'no_composer';
+      if (window.__mhAllowFocus) window.__mhAllowFocus(2000);
+      try { el.focus(); } catch (e) {}
+      if (document.activeElement !== el) {
+        // Focus guard lama tanpa __mhAllowFocus: coba sekali lagi.
+        try { el.focus(); } catch (e) {}
+      }
+      return insertText(el, text) ? 'ok' : 'insert_failed';
+    }
+    window.__mhTypeFirst = typeFirst;
+
+    window.addEventListener('keydown', function(e) {
+      if (!shouldCapture(e)) return;
+      if (typeFirst(e.key) === 'ok') {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    }, true);
+
+    window.__mhTypeTest = {
+      shouldCapture: shouldCapture, findComposer: findComposer,
+      typeFirst: typeFirst, isEditable: isEditable, modalOpen: modalOpen
+    };
+  } catch (e) {}
 })();
 """.trimIndent()
 
@@ -1096,6 +1211,8 @@ object Hub {
         if (view == null && work == null) return
         mainHandler.post {
             try {
+                view?.evaluateJavascript(FOCUS_GUARD_JS, null)
+                view?.evaluateJavascript(TYPE_TO_FOCUS_JS, null)
                 view?.evaluateJavascript(CROP_JS, null)
                 view?.evaluateJavascript(THEME_JS, null)
                 view?.evaluateJavascript(
@@ -1131,6 +1248,32 @@ object Hub {
             } catch (_: Exception) { }
         }
     }
+    /** Ketikan pertama dari keyboard fisik saat WebView chat belum fokus
+     *  native: teruskan ke composer chat slot ini. Keyboard layar yang
+     *  sudah terbuka ditangani listener keydown di halaman. */
+    fun typeFirstChar(accountId: Int, text: String) {
+        val view = chatViews[accountId] ?: return
+        val host = try { Uri.parse(view.url ?: "").host?.lowercase() } catch (_: Exception) { null }
+        if (!(host == "muse.ai" || host?.endsWith(".muse.ai") == true)) return
+        val quoted = JSONObject.quote(text)
+        val call = "window.__mhTypeFirst ? window.__mhTypeFirst($quoted) : 'no_hook'"
+        mainHandler.post {
+            try {
+                view.requestFocus()
+                view.evaluateJavascript(call) { v ->
+                    if (v?.contains("no_hook") == true) {
+                        try {
+                            view.evaluateJavascript(FOCUS_GUARD_JS, null)
+                            view.evaluateJavascript(TYPE_TO_FOCUS_JS) {
+                                try { view.evaluateJavascript(call, null) } catch (_: Exception) { }
+                            }
+                        } catch (_: Exception) { }
+                    }
+                }
+            } catch (_: Exception) { }
+        }
+    }
+
     /** Tema chat terakhir per slot (null = belum terdeteksi, fallback sistem). */
     val chatThemes = ConcurrentHashMap<Int, Boolean>()
     /** Akun yang browser kerjanya sedang dilihat user (-1 = sedang di chat). */
@@ -1479,6 +1622,7 @@ object Hub {
                     pushVisibility(view, id)
                     view.evaluateJavascript(LAYOUT_FIX_JS, null)
                     view.evaluateJavascript(FOCUS_GUARD_JS, null)
+                    view.evaluateJavascript(TYPE_TO_FOCUS_JS, null)
                     view.evaluateJavascript(COMPOSER_FIX_JS, null)
                     view.evaluateJavascript(CROP_JS, null)
                     view.evaluateJavascript(THEME_JS, null)
@@ -1528,6 +1672,10 @@ object Hub {
                 // guard __mhCrop mencegah listener ganda.
                 WebViewCompat.addDocumentStartJavaScript(
                     w, CROP_JS, setOf("https://muse.ai", "https://*.muse.ai"))
+                WebViewCompat.addDocumentStartJavaScript(
+                    w, FOCUS_GUARD_JS, setOf("https://muse.ai", "https://*.muse.ai"))
+                WebViewCompat.addDocumentStartJavaScript(
+                    w, TYPE_TO_FOCUS_JS, setOf("https://muse.ai", "https://*.muse.ai"))
             } catch (e: Exception) { }
             if (captureEnabled(app)) {
                 try {

@@ -161,6 +161,34 @@ class MainActivity : Activity() {
         if (::strip.isInitialized) buildStrip()
     }
 
+    /**
+     * Ketik-untuk-fokus (keyboard fisik): kursor kotak ketik chat tidak
+     * aktif sendiri dan keyboard tidak dimunculkan saat buka/pindah slot,
+     * tetapi ketikan pertama user tetap masuk ke composer. Hanya bila
+     * chat yang sedang dilihat, bukan browser kerja, tidak ada input
+     * native lain yang fokus, dan WebView chat belum fokus native
+     * (bila sudah, listener keydown di halaman yang menangani, jadi
+     * tidak dobel). Gagal aman: karakter diteruskan ke perilaku biasa.
+     */
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (event.action == android.view.KeyEvent.ACTION_DOWN &&
+            event.repeatCount == 0 &&
+            !event.isCtrlPressed && !event.isMetaPressed && !event.isAltPressed &&
+            viewingWorkId == -1 && currentId != -1
+        ) {
+            val ch = event.unicodeChar
+            val focused = currentFocus
+            val chat = Hub.chatView(currentId)
+            if (ch > 0 && !Character.isISOControl(ch) &&
+                focused !is EditText && focused !== chat && chat != null
+            ) {
+                Hub.typeFirstChar(currentId, ch.toChar().toString())
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         styleSystemBars()
