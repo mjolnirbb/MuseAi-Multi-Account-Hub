@@ -494,6 +494,9 @@ class MainActivity : Activity() {
         RemoteControl.onPaymentApprovalRequest = { name, accountId, label, url, respond ->
             showPaymentApprovalDialog(name, accountId, label, url, respond)
         }
+        RemoteControl.onSlotAssignRequest = { agentId, name, respond ->
+            showSlotAssignDialog(name, respond)
+        }
         RemoteControl.onActivityChanged = { updateAgentPill(); updateBrowserButton() }
         RemoteControl.onAgentCursor = { name, accountId, rect, viewport ->
             showAgentCursor(name, accountId, rect, viewport)
@@ -1858,6 +1861,55 @@ class MainActivity : Activity() {
             .show()
     }
 
+    /**
+     * Penetapan slot pertama kali: agent approved yang belum punya slot
+     * (pairing lama/agent baru tak dikenal) tidak bisa beroperasi sampai
+     * user memilih slot kerjanya di sini. Batal = tetap belum ditetapkan.
+     */
+    private fun showSlotAssignDialog(name: String, respond: (Int?) -> Unit) {
+        if (isFinishing || isDestroyed) { respond(null); return }
+        var decided = false
+        fun decide(slot: Int?) {
+            if (decided) return
+            decided = true
+            respond(slot)
+        }
+        val accounts = Hub.accounts.toList()
+        AlertDialog.Builder(this, dialogThemeRes())
+            .setTitle("Penetapan slot agent")
+            .setMessage(
+                "$name belum punya slot kerja. Pilih slot yang boleh " +
+                    "dioperasikan agent ini (slot lain tidak bisa ia baca/" +
+                    "operasikan). Shopee tetap hanya Milo di slot 1."
+            )
+            .setItems(accounts.map { "Slot ${it.id} — ${it.name}" }.toTypedArray()) { _, which ->
+                decide(accounts[which].id)
+            }
+            .setNegativeButton("Nanti saja") { _, _ -> decide(null) }
+            .setOnCancelListener { decide(null) }
+            .show()
+    }
+
+    /** Ubah penetapan slot agent dari pengaturan Kendali. */
+    private fun showAgentSlotPicker(agentId: String, name: String, onDone: () -> Unit) {
+        val accounts = Hub.accounts.toList()
+        AlertDialog.Builder(this, dialogThemeRes())
+            .setTitle("Slot kerja $name")
+            .setMessage(
+                "Agent ini hanya boleh mengoperasikan slot pilihannya. " +
+                    "Shopee tetap hanya Milo di slot 1."
+            )
+            .setItems(accounts.map { "Slot ${it.id} — ${it.name}" }.toTypedArray()) { _, which ->
+                val slot = accounts[which].id
+                if (RemoteControl.setAgentSlot(agentId, slot)) {
+                    toast("$name sekarang slot $slot", false)
+                }
+                onDone()
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
     /** Satu-satunya tempat pengaturan kendali: tekan lama switch. */
     private fun showRemoteSettings() {
         val pad = dp(20)
@@ -1907,6 +1959,19 @@ class MainActivity : Activity() {
         codeRow.addView(copyBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
         content.addView(codeRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
+        // Sidik jari kunci device: agent mem-pin kunci ini saat pairing
+        // dan menampilkannya; cocokkan bila agent melaporkan pin baru.
+        content.addView(sectionTitle("Sidik jari device"))
+        val deviceFp = RemoteControl.deviceFingerprint()
+        content.addView(TextView(this).apply {
+            text = if (deviceFp.isNotEmpty()) deviceFp
+                else "(belum ada — nyalakan Kendali Browser sekali)"
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            setTextColor(textMain)
+        })
+
         content.addView(sectionTitle("Kursor agent"))
         val cursorSwitch = Switch(this).apply {
             text = "Tampilkan kursor agent di browser kerja"
@@ -1936,11 +2001,21 @@ class MainActivity : Activity() {
                 gravity = Gravity.CENTER_VERTICAL
             }
             val label = TextView(this).apply {
-                text = if (agent.always) "${agent.name} (selalu)" else "${agent.name} (sekali)"
+                val slotText = agent.assignedSlot?.let { "slot $it" } ?: "slot belum ditetapkan"
+                text = if (agent.always) "${agent.name} (selalu, $slotText)"
+                    else "${agent.name} (sekali, $slotText)"
                 textSize = 13f
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
                 setTextColor(textMain)
+            }
+            val slotBtn = Button(this).apply {
+                text = "Slot"
+                setOnClickListener {
+                    RemoteControl.setRelayUrl(urlInput.text.toString())
+                    dialogRef?.dismiss()
+                    showAgentSlotPicker(agent.agentId, agent.name) { showRemoteSettings() }
+                }
             }
             val revokeBtn = Button(this).apply {
                 text = "Cabut"
@@ -1953,6 +2028,7 @@ class MainActivity : Activity() {
                 }
             }
             row.addView(label, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            row.addView(slotBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
             row.addView(revokeBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
             content.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
@@ -2237,6 +2313,7 @@ class MainActivity : Activity() {
         RemoteControl.onStateChanged = null
         RemoteControl.onPairRequest = null
         RemoteControl.onPaymentApprovalRequest = null
+        RemoteControl.onSlotAssignRequest = null
         RemoteControl.onActivityChanged = null
         RemoteControl.currentAccountProvider = null
         pillHandler.removeCallbacks(pillTicker)

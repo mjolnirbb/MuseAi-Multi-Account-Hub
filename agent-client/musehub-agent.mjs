@@ -48,6 +48,23 @@
 //   - Plaintext JSON: {seq, ts, kind:"command"|"result"|"event", id,
 //       cmd?, args?, ok?, data?, error?}. seq is a per-sender counter
 //       starting at 1 and strictly increasing; ts is epoch milliseconds.
+//   - Device key pinning: the device sign+enc public keys received at
+//       pairing (pair_result) are pinned per deviceId in keys.json
+//       (devicePins). Later connections (auth_ok) must present the exact
+//       same keys or connect() fails, so a relay cannot substitute its
+//       own device keys and MITM the ECDH session. Legacy pairings
+//       without a pin pin on the first verified connection after upgrade
+//       (TOFU, logged with the device fingerprint to compare on the
+//       phone) instead of locking the user out.
+//   - Pairing fingerprint (shown in the phone popup and by this client
+//       while waiting for approval): first 8 bytes of
+//       sha256("musehub-pairing-fingerprint-v1|" || signPubBytes ||
+//       encPubBytes), uppercase hex grouped by 4. Must match
+//       RemoteControl.agentFingerprint on Android exactly.
+//   - pair_decision/revoke carry a v2 signature (sig2) binding the
+//       agent's sign+enc keys plus a single-use nonce and timestamp;
+//       see pairDecisionMessage/revokeMessage below. The legacy sig is
+//       still sent so an old relay keeps working during rollout.
 
 import { EventEmitter } from "node:events";
 import crypto from "node:crypto";
@@ -364,6 +381,67 @@ export function fingerprint(signPubB64url) {
     .slice(0, 16);
 }
 
+// Sidik jari pairing yang dicocokkan user: popup di HP menampilkan nilai
+// ini untuk kunci agent, agent client menampilkan nilai yang sama saat
+// menunggu persetujuan; untuk kunci device, HP menampilkannya di
+// pengaturan Kendali Browser dan agent menampilkannya saat mem-pin.
+// Derivasi atas BYTES kunci (bukan string base64url) supaya varian
+// encoding (padding dsb.) tidak mengubah sidik jari. Harus persis sama
+// dengan RemoteControl.agentFingerprint di Android.
+export function pairingFingerprint(signPubB64url, encPubB64url) {
+  const digest = crypto
+    .createHash("sha256")
+    .update(Buffer.from("musehub-pairing-fingerprint-v1|", "utf8"))
+    .update(unb64url(signPubB64url))
+    .update(unb64url(encPubB64url))
+    .digest();
+  return digest
+    .subarray(0, 8)
+    .toString("hex")
+    .toUpperCase()
+    .replace(/(.{4})(?=.)/g, "$1-");
+}
+
+// Cek kunci device yang diterima dari relay terhadap pin tersimpan.
+// pin null/rusak -> "pin" (simpan sekarang: pairing baru, atau migrasi
+// pairing lama pada koneksi pertama setelah upgrade). Kunci persis sama
+// -> "ok". Beda -> "mismatch" (relay menyubstitusi kunci, atau kunci
+// device memang berganti; koneksi harus ditolak).
+export function checkDevicePin(pin, deviceSignPub, deviceEncPub) {
+  if (!pin || typeof pin.signPub !== "string" || typeof pin.encPub !== "string") {
+    return "pin";
+  }
+  return pin.signPub === deviceSignPub && pin.encPub === deviceEncPub
+    ? "ok"
+    : "mismatch";
+}
+
+// Pesan yang ditandatangani device untuk keputusan pairing (v2): mengikat
+// agentId ke kunci sign+enc agent yang persis disetujui user, plus nonce
+// sekali pakai + ts anti-replay. Relay menolak keputusan yang kuncinya
+// tidak cocok dengan socket pending, nonce-nya sudah dipakai, atau ts
+// basi. Format harus persis sama di Android (RemoteControl) dan relay.
+export function pairDecisionMessage({
+  deviceId, agentId, approve, always,
+  agentSignPub, agentEncPub, nonce, ts,
+}) {
+  return (
+    `pair_decision2|${deviceId}|${agentId}|${approve}|${always}|` +
+    `${agentSignPub}|${agentEncPub}|${nonce}|${ts}`
+  );
+}
+
+// Sama untuk pencabutan: replay revoke lama tidak bisa mencabut agent
+// yang sudah pairing ulang dengan kunci baru, karena kuncinya terikat.
+export function revokeMessage({
+  deviceId, agentId, agentSignPub, agentEncPub, nonce, ts,
+}) {
+  return (
+    `revoke_agent2|${deviceId}|${agentId}|` +
+    `${agentSignPub}|${agentEncPub}|${nonce}|${ts}`
+  );
+}
+
 function generateKeypair() {
   const { publicKey, privateKey } = crypto.generateKeyPairSync("ec", {
     namedCurve: "P-256",
@@ -581,7 +659,16 @@ export class MuseHubAgent extends EventEmitter {
     this.onLog = options.onLog || (() => {});
 
     this.keys = options.keys || loadOrCreateKeys(this.keyDir);
+    // Pin hanya ditulis ke keys.json bila kunci memang dimuat dari disk;
+    // kunci injeksi (options.keys) tetap di-pin di object-nya untuk
+    // disimpan pemanggil, tanpa menimpa file kunci lain.
+    this.keysFromDisk = !options.keys;
     this.agentId = this.keys.agentId || fingerprint(this.keys.sign.publicKey);
+    // Sidik jari pairing agent ini: harus sama persis dengan popup di HP.
+    this.pairingFingerprint = pairingFingerprint(
+      this.keys.sign.publicKey,
+      this.keys.enc.publicKey,
+    );
 
     this.ws = null;
     this.connected = false;
@@ -681,8 +768,10 @@ export class MuseHubAgent extends EventEmitter {
           }
           case "pair_pending": {
             this.onLog(
-              `Menunggu persetujuan pairing di HP (agent "${this.name}", id ${this.agentId})… ` +
-                `setujui popup di app MuseHub dalam ${Math.round(this.pairTimeoutMs / 1000)} detik.`,
+              `Menunggu persetujuan pairing di HP (agent "${this.name}", id ${this.agentId}, ` +
+                `sidik jari agent ${this.pairingFingerprint})… ` +
+                `setujui popup di app MuseHub dalam ${Math.round(this.pairTimeoutMs / 1000)} detik ` +
+                `hanya bila sidik jari di popup HP sama persis.`,
             );
             pairTimer = setTimeout(() => {
               fail(
@@ -700,7 +789,7 @@ export class MuseHubAgent extends EventEmitter {
               break;
             }
             try {
-              this.finishAuth(msg.deviceSignPub, msg.deviceEncPub, true);
+              this.finishAuth(msg.deviceSignPub, msg.deviceEncPub, true, "pairing");
             } catch (err) {
               fail(err);
               break;
@@ -710,7 +799,7 @@ export class MuseHubAgent extends EventEmitter {
           }
           case "auth_ok": {
             try {
-              this.finishAuth(msg.deviceSignPub, msg.deviceEncPub, msg.deviceOnline !== false);
+              this.finishAuth(msg.deviceSignPub, msg.deviceEncPub, msg.deviceOnline !== false, "auth_ok");
             } catch (err) {
               fail(err);
               break;
@@ -740,16 +829,78 @@ export class MuseHubAgent extends EventEmitter {
     return this;
   }
 
-  finishAuth(deviceSignPub, deviceEncPub, deviceOnline) {
+  // Selesaikan auth dengan kunci device dari relay, dengan pinning:
+  // kunci pertama yang diterima (pairing baru, atau koneksi pertama
+  // pairing lama yang belum punya pin) disimpan per deviceId di
+  // keys.json; koneksi berikutnya wajib kunci yang persis sama, kalau
+  // tidak ditolak sebelum kunci sesi diturunkan — relay tidak bisa
+  // menyubstitusi kunci device untuk MITM. source: "pairing"|"auth_ok".
+  finishAuth(deviceSignPub, deviceEncPub, deviceOnline, source = "auth_ok") {
     if (!deviceSignPub || !deviceEncPub) {
       throw new Error("Relay tidak mengirim kunci device (deviceSignPub/deviceEncPub kosong).");
     }
-    this.deviceSignPub = deviceSignPub;
-    this.deviceEncPub = deviceEncPub;
+    // Validasi + kanonikalisasi encoding dulu: varian padding base64url
+    // dari kunci yang sama tidak boleh dianggap kunci berbeda, dan kunci
+    // rusak tidak boleh ter-pin.
+    publicKeyObject(deviceSignPub);
+    publicKeyObject(deviceEncPub);
+    const signPub = b64url(unb64url(deviceSignPub));
+    const encPub = b64url(unb64url(deviceEncPub));
+    const deviceFp = pairingFingerprint(signPub, encPub);
+    const pin = this.keys.devicePins?.[this.deviceId] || null;
+    const pinStatus = checkDevicePin(pin, signPub, encPub);
+    if (pinStatus === "mismatch") {
+      const pinnedFp = pairingFingerprint(pin.signPub, pin.encPub);
+      throw new Error(
+        `Kunci device tidak cocok dengan pin tersimpan (device_key_pin_mismatch): ` +
+          `ter-pin ${pinnedFp}, relay mengirim ${deviceFp}. Koneksi ditolak — ` +
+          `relay mungkin menyubstitusi kunci device. Bila kunci HP memang ` +
+          `berganti (reinstall/reset), hapus devicePins["${this.deviceId}"] dari ` +
+          `${path.join(this.keyDir, "keys.json")} lalu pairing ulang; ` +
+          `jangan hapus bila kamu tidak mengganti kunci HP.`,
+      );
+    }
+    if (pinStatus === "pin") {
+      if (!this.keys.devicePins || typeof this.keys.devicePins !== "object") {
+        this.keys.devicePins = {};
+      }
+      this.keys.devicePins[this.deviceId] = {
+        signPub,
+        encPub,
+        fingerprint: deviceFp,
+        pinnedAt: new Date().toISOString(),
+        source,
+      };
+      if (this.keysFromDisk) {
+        try {
+          const file = path.join(this.keyDir, "keys.json");
+          fs.mkdirSync(this.keyDir, { recursive: true, mode: 0o700 });
+          fs.writeFileSync(file, JSON.stringify(this.keys, null, 2) + "\n", { mode: 0o600 });
+          fs.chmodSync(file, 0o600);
+        } catch (err) {
+          // Pin gagal disimpan = perlindungan hilang diam-diam; gagalkan
+          // koneksi supaya user tahu, bukan jalan tanpa pin.
+          delete this.keys.devicePins[this.deviceId];
+          throw new Error(`Gagal menyimpan pin kunci device ke keys.json: ${err.message}`);
+        }
+      }
+      this.onLog(
+        source === "pairing"
+          ? `Kunci device di-pin dari pairing (sidik jari device ${deviceFp}). ` +
+              `Cocokkan dengan sidik jari device di pengaturan Kendali Browser di HP.`
+          : `Pairing lama belum punya pin: kunci device di-pin sekarang (TOFU, ` +
+              `sidik jari device ${deviceFp}). Cocokkan dengan sidik jari device ` +
+              `di pengaturan Kendali Browser di HP; koneksi berikutnya ditolak ` +
+              `bila kuncinya berubah.`,
+      );
+    }
+    this.deviceSignPub = signPub;
+    this.deviceEncPub = encPub;
+    this.deviceFingerprint = deviceFp;
     this.deviceOnline = deviceOnline;
     this.sharedKey = deriveSharedKey(
       this.keys.enc.privateKey,
-      deviceEncPub,
+      encPub,
       this.deviceId,
       this.agentId,
     );
@@ -1145,6 +1296,10 @@ function describeRelayError(error) {
       return "Kunci device tidak cocok dengan yang terdaftar di relay (device_key_mismatch).";
     case "agent_id_mismatch":
       return "agentId tidak cocok dengan fingerprint kunci (agent_id_mismatch).";
+    case "agent_key_mismatch":
+      return "Kunci agent tidak cocok dengan keputusan pairing device (agent_key_mismatch). Connect ulang untuk pairing lagi.";
+    case "replayed_decision":
+      return "Keputusan pairing/pencabutan basi atau sudah dipakai (replayed_decision). Connect ulang untuk pairing lagi.";
     case "bad_signature":
       return "Signature ditolak relay (bad_signature).";
     case "not_approved":

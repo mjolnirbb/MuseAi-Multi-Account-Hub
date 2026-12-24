@@ -73,6 +73,17 @@ import javax.net.ssl.SSLSocketFactory
  *   ada di AndroidKeyStore. User tidak mengurus token apa pun.
  * - Agent hanya dilayani setelah user menyetujui popup pairing
  *   ("sekali" = sesi memori 1 jam, "selalu" = tersimpan di prefs).
+ *   agentId wajib sama dengan sidik jari kunci sign agent
+ *   (base64url(sha256(signPubBytes)).take(16)); pair_request yang
+ *   agentId-nya tidak terikat ke kuncinya ditolak tanpa popup, supaya
+ *   relay/agent lain tidak bisa mengaku sebagai agent yang sudah
+ *   disetujui (termasuk identitas khusus seperti Milo/Shopee) dengan
+ *   kunci berbeda. Keputusan pairing/pencabutan ditandatangani v2
+ *   (sig2) yang mengikat kunci sign+enc agent persis yang
+ *   disetujui/dicabut + nonce sekali pakai + ts anti-replay; tanda
+ *   tangan lama tetap dikirim agar relay lama tetap jalan selama
+ *   rollout. Agent mem-pin kunci device saat pairing, jadi relay juga
+ *   tidak bisa menyubstitusi kunci device ke agent.
  * - Anti-replay per agent: seq harus naik terus (tersimpan di prefs supaya
  *   replay lintas restart juga ditolak) dan ts tidak boleh meleset >5 menit.
  *   ts adalah epoch milidetik. seq keluar device juga persisten per agent.
@@ -80,10 +91,12 @@ import javax.net.ssl.SSLSocketFactory
  *   agent per sesi. Agent lain yang memerintah WebView yang sama langsung
  *   ditolak dengan error "busy" (tanpa antre). Lock lepas saat switch OFF,
  *   agent dicabut/kedaluwarsa, atau idle >5 menit.
- * - Background: tiap agent punya slot kerja sendiri (dipilih lewat
- *   switch_account) dengan browser KERJA WebView terpisah dari WebView
- *   chat slot itu (profil/cookies sama). Perintah agent TIDAK memindah
- *   slot yang sedang dilihat user dan tidak menavigasi chat pergi.
+ * - Background: tiap agent punya slot kerja sendiri yang DITETAPKAN user
+ *   (ACL per agent; switch_account hanya boleh ke slot penetapannya,
+ *   status/popup/download slot lain tidak terlihat) dengan browser KERJA
+ *   WebView terpisah dari WebView chat slot itu (profil/cookies sama).
+ *   Perintah agent TIDAK memindah slot yang sedang dilihat user dan
+ *   tidak menavigasi chat pergi.
  *   Saat agent aktif, UI menampilkan pill melayang; pill hilang sendiri
  *   setelah 60 detik tanpa perintah browser. User tap pill = MELIHAT
  *   browser kerja agent (halaman terakhir utuh) dalam mode NONTON: agent
@@ -125,6 +138,12 @@ object RemoteControl {
     private const val SHOPEE_AGENT_NAME = "Milo"
     private const val SHOPEE_AGENT_ID = "8LYXcdpBWXTNXljc"
     private const val SHOPEE_ACCOUNT_ID = 1
+    /** Penetapan slot bawaan agent yang dikenal (migrasi pairing lama
+     *  yang belum punya penetapan tersimpan). User bisa mengubahnya di
+     *  pengaturan Kendali; penetapan tersimpan selalu menang. */
+    private val KNOWN_AGENT_SLOTS = mapOf(
+        "milo" to 1, "piw" to 2, "teddy" to 3, "abeng" to 4
+    )
     private const val MAX_WS_MESSAGE = 2 * 1024 * 1024
     // --- Jembatan file dua arah (upload agent->halaman, download halaman->HP).
     // Frame relay maks 2 MB dan rate-limit 120 pesan/menit per koneksi, jadi
@@ -145,7 +164,10 @@ object RemoteControl {
     /** URL relay bawaan; bisa diubah lewat tekan-lama switch. */
     const val DEFAULT_RELAY_URL = "https://musehub-relay.dani-ridwan0893.workers.dev"
 
-    data class AgentInfo(val agentId: String, val name: String, val always: Boolean, val expiresAt: Long)
+    data class AgentInfo(
+        val agentId: String, val name: String, val always: Boolean,
+        val expiresAt: Long, val assignedSlot: Int?
+    )
 
     /** Keadaan aktivitas agent untuk pill melayang di UI. */
     data class ActivityInfo(
@@ -159,7 +181,11 @@ object RemoteControl {
         var signPub: String,
         var encPub: String,
         var always: Boolean,
-        var expiresAt: Long // 0 = selalu (tanpa kedaluwarsa)
+        var expiresAt: Long, // 0 = selalu (tanpa kedaluwarsa)
+        // Slot kerja yang ditetapkan user (ACL); null = belum ditetapkan
+        // (pairing lama/agent baru tak dikenal -> user diminta menetapkan
+        // saat pertama kali agent mencoba beroperasi, bukan terkunci).
+        var assignedSlot: Int? = null
     )
 
     private class PendingPair(
@@ -195,6 +221,13 @@ object RemoteControl {
         val url: String, val respond: (Boolean) -> Unit
     )
     @Volatile private var pendingPaymentApproval: PaymentApproval? = null
+    /** Dialog penetapan slot pertama kali: (agentId, nama, jawab slot/null). */
+    var onSlotAssignRequest: ((String, String, (Int?) -> Unit) -> Unit)? = null
+
+    data class SlotAssignment(
+        val agentId: String, val agentName: String, val respond: (Int?) -> Unit
+    )
+    @Volatile private var pendingSlotAssignment: SlotAssignment? = null
     /** Dipanggil tiap aktivitas/pause agent berubah; UI memperbarui pill. */
     var onActivityChanged: (() -> Unit)? = null
     /**
@@ -242,7 +275,10 @@ object RemoteControl {
     private val pausedAgents = ConcurrentHashMap<String, Int>()
     // Aktivitas perintah browser terakhir per agent (untuk pill 60 detik).
     private val lastActivityMs = ConcurrentHashMap<String, Long>()
-    private val pendingRevokes = LinkedHashMap<String, Boolean>()
+    // Pencabutan tertunda saat offline: agentId -> (signPub, encPub) agent
+    // yang dicabut (keduanya "" untuk antrean lama sebelum upgrade, yang
+    // belum menyimpan kunci). Kunci ikut ditandatangani v2 saat terkirim.
+    private val pendingRevokes = LinkedHashMap<String, Pair<String, String>>()
     // Sesi upload jembatan file per uploadId; armedUploads: akun -> uploadId
     // yang menunggu file-chooser halaman berikutnya di browser kerja akun itu.
     private val uploads = ConcurrentHashMap<String, UploadSession>()
@@ -293,8 +329,21 @@ object RemoteControl {
         }
         deviceIdValue = id
         loadAgents()
+        // Format baru: [{"agentId","signPub","encPub"}]; format lama
+        // (array string agentId) tetap dibaca, kuncinya kosong.
         val revokes = JSONArray(p.getString("remote_pending_revokes", "[]") ?: "[]")
-        for (i in 0 until revokes.length()) pendingRevokes[revokes.optString(i)] = true
+        for (i in 0 until revokes.length()) {
+            val o = revokes.optJSONObject(i)
+            if (o != null) {
+                val id = o.optString("agentId")
+                if (id.isNotEmpty()) {
+                    pendingRevokes[id] = o.optString("signPub") to o.optString("encPub")
+                }
+            } else {
+                val id = revokes.optString(i)
+                if (id.isNotEmpty()) pendingRevokes[id] = "" to ""
+            }
+        }
         enabled = p.getBoolean("remote_enabled", false) && relayUrl().isNotBlank()
         if (enabled) startLoop()
         mainHandler.postDelayed(workIdleCheck, WORK_IDLE_CHECK_MS)
@@ -318,6 +367,13 @@ object RemoteControl {
                 mainHandler.post {
                     cb(pending.agentName, pending.accountId, pending.label,
                         pending.url, pending.respond)
+                }
+            }
+            val pendingSlot = pendingSlotAssignment
+            val slotCb = onSlotAssignRequest
+            if (pendingSlot != null && slotCb != null) {
+                mainHandler.post {
+                    slotCb(pendingSlot.agentId, pendingSlot.agentName, pendingSlot.respond)
                 }
             }
         }
@@ -404,7 +460,10 @@ object RemoteControl {
         pruneExpired()
         return agents.values
             .sortedBy { it.name.lowercase() }
-            .map { AgentInfo(it.agentId, it.name, it.always, it.expiresAt) }
+            .map {
+                AgentInfo(it.agentId, it.name, it.always, it.expiresAt,
+                    resolveAssignedSlot(it))
+            }
     }
 
     private fun pruneExpired() {
@@ -425,11 +484,23 @@ object RemoteControl {
             val arr = JSONArray(prefs().getString("remote_agents", "[]") ?: "[]")
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
+                val slot = o.optInt("slot", -1)
                 val rec = AgentRecord(
                     o.getString("agentId"), o.optString("name", "Agent"),
                     o.getString("signPub"), o.getString("encPub"),
-                    always = true, expiresAt = 0L
+                    always = true, expiresAt = 0L,
+                    // Pairing lama tanpa "slot": null, dimigrasi malas
+                    // oleh resolveAssignedSlot (nama dikenal/slot kerja
+                    // tercatat) atau diminta ke user saat pertama operasi.
+                    assignedSlot = if (slot > 0) slot else null
                 )
+                // Record sah selalu agentId == sidik jari kunci sign-nya;
+                // yang tidak cocok (mis. hasil substitusi sebelum upgrade)
+                // dibuang, agent itu pairing ulang lewat popup.
+                if (agentIdForKey(rec.signPub) != rec.agentId) {
+                    Log.w(TAG, "agent tersimpan dibuang: agentId ${rec.agentId} tidak terikat ke kuncinya")
+                    continue
+                }
                 agents[rec.agentId] = rec
             }
         } catch (e: Exception) {
@@ -444,6 +515,7 @@ object RemoteControl {
                 JSONObject()
                     .put("agentId", it.agentId).put("name", it.name)
                     .put("signPub", it.signPub).put("encPub", it.encPub)
+                    .apply { it.assignedSlot?.let { slot -> put("slot", slot) } }
             )
         }
         prefs().edit().putString("remote_agents", arr.toString()).commit()
@@ -451,19 +523,120 @@ object RemoteControl {
 
     private fun persistPendingRevokes() {
         val arr = JSONArray()
-        synchronized(pendingRevokes) { pendingRevokes.keys.forEach { arr.put(it) } }
+        synchronized(pendingRevokes) {
+            pendingRevokes.forEach { (agentId, keys) ->
+                arr.put(
+                    JSONObject().put("agentId", agentId)
+                        .put("signPub", keys.first).put("encPub", keys.second)
+                )
+            }
+        }
         prefs().edit().putString("remote_pending_revokes", arr.toString()).commit()
     }
 
-    /** Sidik jari pendek dari kedua public key agent, untuk dicocokkan user. */
+    /**
+     * Sidik jari pairing dari kedua public key, untuk dicocokkan user:
+     * 8 byte pertama sha256("musehub-pairing-fingerprint-v1|" ||
+     * signPubBytes || encPubBytes), hex huruf besar berkelompok 4.
+     * Derivasi atas BYTES kunci (bukan string base64url) dan harus persis
+     * sama dengan pairingFingerprint di agent-client, yang menampilkan
+     * nilai ini saat menunggu persetujuan popup ini.
+     */
     private fun agentFingerprint(signPub: String, encPub: String): String {
         return try {
-            val digest = MessageDigest.getInstance("SHA-256")
-                .digest((signPub + "|" + encPub).toByteArray(Charsets.UTF_8))
+            val digest = MessageDigest.getInstance("SHA-256").apply {
+                update("musehub-pairing-fingerprint-v1|".toByteArray(Charsets.UTF_8))
+                update(b64uDecode(signPub))
+                update(b64uDecode(encPub))
+            }.digest()
             digest.take(8).joinToString("") { "%02x".format(it) }
                 .uppercase().chunked(4).joinToString("-")
         } catch (e: Exception) {
             "????-????-????-????"
+        }
+    }
+
+    /** agentId yang sah untuk kunci sign ini: 16 char pertama
+     *  base64url(sha256(signPubBytes)). Sama dengan derivasi agent/relay. */
+    private fun agentIdForKey(signPub: String): String? = try {
+        b64u(MessageDigest.getInstance("SHA-256").digest(b64uDecode(signPub))).take(16)
+    } catch (e: Exception) {
+        null
+    }
+
+    /** Sidik jari kunci device ini (derivasi sama dengan popup pairing),
+     *  untuk dicocokkan user dengan pin yang ditampilkan agent. Kosong
+     *  bila kunci device belum pernah dibuat (kendali belum dinyalakan). */
+    fun deviceFingerprint(): String {
+        val p = appCtx?.let { prefs() } ?: return ""
+        val sPub = p.getString("remote_sign_pub", "") ?: ""
+        val ePub = p.getString("remote_enc_pub", "") ?: ""
+        if (sPub.isEmpty() || ePub.isEmpty()) return ""
+        return agentFingerprint(sPub, ePub)
+    }
+
+    /**
+     * Kirim keputusan pairing bertanda tangan. sig2 (v2) mengikat kunci
+     * sign+enc agent yang persis diputuskan + nonce sekali pakai + ts,
+     * supaya keputusan ini tidak bisa di-replay relay untuk menyetujui
+     * kunci lain di bawah agentId yang sama. sig lama tetap dikirim agar
+     * relay lama (yang belum kenal sig2) tetap menerima selama rollout.
+     * Format pesan sig2 harus persis sama dengan relay/agent-client.
+     */
+    private fun sendPairDecision(
+        agentId: String, approve: Boolean, always: Boolean,
+        agentSignPub: String, agentEncPub: String
+    ): Boolean {
+        if (!connected) return false
+        return try {
+            val nonce = b64u(ByteArray(16).also { random.nextBytes(it) })
+            val ts = System.currentTimeMillis()
+            sendJson(
+                JSONObject()
+                    .put("t", "pair_decision").put("agentId", agentId)
+                    .put("approve", approve).put("always", always)
+                    .put("agentSignPub", agentSignPub).put("agentEncPub", agentEncPub)
+                    .put("decisionNonce", nonce).put("decisionTs", ts)
+                    .put("sig", signRaw("pair_decision|$deviceIdValue|$agentId|$approve|$always"))
+                    .put(
+                        "sig2",
+                        signRaw(
+                            "pair_decision2|$deviceIdValue|$agentId|$approve|$always|" +
+                                "$agentSignPub|$agentEncPub|$nonce|$ts"
+                        )
+                    )
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "gagal menandatangani/kirim pair_decision: ${e.message}")
+            false
+        }
+    }
+
+    /** Sama untuk pencabutan: replay revoke lama tidak mencabut agent
+     *  yang pairing ulang dengan kunci baru. Kunci kosong hanya untuk
+     *  antrean revoke lama sebelum upgrade (nonce tetap anti-replay). */
+    private fun sendRevoke(agentId: String, agentSignPub: String, agentEncPub: String): Boolean {
+        if (!connected) return false
+        return try {
+            val nonce = b64u(ByteArray(16).also { random.nextBytes(it) })
+            val ts = System.currentTimeMillis()
+            sendJson(
+                JSONObject()
+                    .put("t", "revoke_agent").put("agentId", agentId)
+                    .put("agentSignPub", agentSignPub).put("agentEncPub", agentEncPub)
+                    .put("decisionNonce", nonce).put("decisionTs", ts)
+                    .put("sig", signRaw("revoke_agent|$deviceIdValue|$agentId"))
+                    .put(
+                        "sig2",
+                        signRaw(
+                            "revoke_agent2|$deviceIdValue|$agentId|" +
+                                "$agentSignPub|$agentEncPub|$nonce|$ts"
+                        )
+                    )
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "gagal menandatangani/kirim revoke_agent: ${e.message}")
+            false
         }
     }
 
@@ -490,15 +663,15 @@ object RemoteControl {
             activeAgentName = pending.name
             notifyState()
         }
-        sendSigned(
-            JSONObject()
-                .put("t", "pair_decision").put("agentId", agentId)
-                .put("approve", approve).put("always", approve && always),
-            "pair_decision|$deviceIdValue|$agentId|$approve|${approve && always}"
+        sendPairDecision(
+            agentId, approve, approve && always, pending.signPub, pending.encPub
         )
     }
 
     fun revokeAgent(agentId: String) {
+        // Tangkap kunci agent yang dicabut sebelum record dihapus, supaya
+        // revoke terikat ke kunci itu (bukan ke agentId saja).
+        val revoked = agents[agentId]
         agents.remove(agentId)
         workAgentPins.values.forEach { it.remove(agentId) }
         sessionKeys.remove(agentId)
@@ -509,13 +682,12 @@ object RemoteControl {
             activeAgentName = null
             notifyState()
         }
-        // Kirim sekarang bila terhubung; bila tidak, antre untuk auth_ok berikutnya.
-        val sent = sendSigned(
-            JSONObject().put("t", "revoke_agent").put("agentId", agentId),
-            "revoke_agent|$deviceIdValue|$agentId"
-        )
-        if (!sent) {
-            synchronized(pendingRevokes) { pendingRevokes[agentId] = true }
+        // Kirim sekarang bila terhubung; bila tidak, antre (beserta kunci
+        // agentnya) untuk auth_ok berikutnya.
+        val signPub = revoked?.signPub ?: ""
+        val encPub = revoked?.encPub ?: ""
+        if (!sendRevoke(agentId, signPub, encPub)) {
+            synchronized(pendingRevokes) { pendingRevokes[agentId] = signPub to encPub }
             persistPendingRevokes()
         }
     }
@@ -661,6 +833,9 @@ object RemoteControl {
             args.optInt("accountId", -1) != workId
         ) {
             fail("forbidden: agent hanya bisa pin slot kerjanya sendiri ($workId)")
+        }
+        if (resolveAssignedSlot(agent) != workId) {
+            fail("forbidden: slot kerja agent bukan slot penetapannya lagi; switch_account dulu")
         }
         if (pin) {
             workAgentPins.getOrPut(workId) {
@@ -990,18 +1165,6 @@ object RemoteControl {
         }
     }
 
-    /** Tambahkan sig lalu kirim. False bila sedang tidak terhubung. */
-    private fun sendSigned(obj: JSONObject, signOver: String): Boolean {
-        if (!connected) return false
-        return try {
-            obj.put("sig", signRaw(signOver))
-            sendJson(obj)
-        } catch (e: Exception) {
-            Log.w(TAG, "gagal menandatangani/kirim: ${e.message}")
-            false
-        }
-    }
-
     @Synchronized
     private fun sendResult(agent: AgentRecord, id: Any?, ok: Boolean, data: JSONObject?, error: String?) {
         try {
@@ -1134,19 +1297,17 @@ object RemoteControl {
                 authedAt.set(System.currentTimeMillis())
                 Log.i(TAG, "auth_ok, agents=${obj.optJSONArray("agents")}")
                 notifyState()
-                // Kirim pencabutan yang tertunda saat offline.
-                val toRevoke: List<String>
+                // Kirim pencabutan yang tertunda saat offline (nonce/ts
+                // dibuat sekarang, saat benar-benar terkirim).
+                val toRevoke: List<Pair<String, Pair<String, String>>>
                 synchronized(pendingRevokes) {
-                    toRevoke = pendingRevokes.keys.toList()
+                    toRevoke = pendingRevokes.entries.map { it.key to it.value }
                     pendingRevokes.clear()
                 }
                 if (toRevoke.isNotEmpty()) {
                     persistPendingRevokes()
-                    toRevoke.forEach { agentId ->
-                        sendSigned(
-                            JSONObject().put("t", "revoke_agent").put("agentId", agentId),
-                            "revoke_agent|$deviceIdValue|$agentId"
-                        )
+                    toRevoke.forEach { (agentId, keys) ->
+                        sendRevoke(agentId, keys.first, keys.second)
                     }
                 }
             }
@@ -1159,14 +1320,29 @@ object RemoteControl {
     private fun onPairRequestMessage(obj: JSONObject) {
         val agentId = obj.optString("agentId")
         val name = obj.optString("name", "Agent").take(60).ifBlank { "Agent" }
-        val signPub = obj.optString("signPub")
-        val encPub = obj.optString("encPub")
-        if (agentId.isEmpty() || signPub.isEmpty() || encPub.isEmpty()) return
+        val rawSignPub = obj.optString("signPub")
+        val rawEncPub = obj.optString("encPub")
+        if (agentId.isEmpty() || rawSignPub.isEmpty() || rawEncPub.isEmpty()) return
+        // Kanonikalisasi encoding kunci (varian padding base64url dari
+        // kunci yang sama tidak boleh lolos sebagai "kunci berbeda"),
+        // lalu verifikasi ikatan agentId<->kunci sign: agentId wajib
+        // sidik jari kunci sign-nya. Tanpa ini relay/agent lain bisa
+        // mengaku sebagai agent yang sudah disetujui (nama+agentId
+        // dikenal, mis. Milo) dengan kunci miliknya sendiri dan, bila
+        // popup disetujui, mewarisi identitas/izin agent itu.
+        val signPub: String
+        val encPub: String
         try {
-            parseEcPublic(signPub)
-            parseEcPublic(encPub)
+            parseEcPublic(rawSignPub)
+            parseEcPublic(rawEncPub)
+            signPub = b64u(b64uDecode(rawSignPub))
+            encPub = b64u(b64uDecode(rawEncPub))
         } catch (e: Exception) {
             Log.w(TAG, "pair_request dengan public key tidak valid dari $agentId")
+            return
+        }
+        if (agentIdForKey(signPub) != agentId) {
+            Log.w(TAG, "pair_request ditolak: agentId $agentId tidak terikat ke kunci sign-nya")
             return
         }
         pruneExpired()
@@ -1174,11 +1350,7 @@ object RemoteControl {
         if (cooldown > System.currentTimeMillis() && agents[agentId] == null) {
             // Baru ditolak user: jangan tampilkan popup lagi, jawab tolak
             // supaya agent tidak menunggu.
-            sendSigned(
-                JSONObject().put("t", "pair_decision").put("agentId", agentId)
-                    .put("approve", false).put("always", false),
-                "pair_decision|$deviceIdValue|$agentId|false|false"
-            )
+            sendPairDecision(agentId, approve = false, always = false, signPub, encPub)
             return
         }
         val existing = agents[agentId]
@@ -1187,11 +1359,7 @@ object RemoteControl {
             // setujui ulang tanpa mengganggu user.
             existing.name = name
             if (existing.always) persistAgents()
-            sendSigned(
-                JSONObject().put("t", "pair_decision").put("agentId", agentId)
-                    .put("approve", true).put("always", existing.always),
-                "pair_decision|$deviceIdValue|$agentId|true|${existing.always}"
-            )
+            sendPairDecision(agentId, approve = true, always = existing.always, signPub, encPub)
             return
         }
         val fingerprint = agentFingerprint(signPub, encPub)
@@ -1293,10 +1461,11 @@ object RemoteControl {
                 try {
                     val cmdDeadline = started + when (cmd) {
                         "upload_commit" -> 120_000L
-                        // Klik/type/aksi semantik bisa menunggu approval
-                        // pembayaran di HP (120 dtk).
-                        "click", "type", "semantic_act" -> 180_000L
-                        else -> CMD_TIMEOUT_MS
+                        // Perintah browser bisa menunggu dialog di HP
+                        // (approval pembayaran / penetapan slot, 120 dtk).
+                        "status", "list_accounts", "release",
+                        "pin_work", "unpin_work", "upload_chunk" -> CMD_TIMEOUT_MS
+                        else -> 180_000L
                     }
                     val data = executeCommand(agent, cmd, args, cmdDeadline)
                     // Bila izin dicabut di tengah perintah, hasil tidak dikirim.
@@ -1368,6 +1537,112 @@ object RemoteControl {
         } catch (e: Exception) { "https://shopee/" }
     }
 
+    // ------------------------------------------------- ACL slot per agent
+    //
+    // Agent approved hanya boleh mengoperasikan slot yang ditetapkan
+    // untuknya. Penetapan tersimpan di record agent (persisten untuk
+    // pairing "selalu"); user mengubahnya di pengaturan Kendali.
+    // Migrasi pairing lama tanpa penetapan (tidak terkunci keluar):
+    // 1) Milo (agentId dikenal) -> slot 1; nama dikenal -> slotnya;
+    // 2) slot kerja tercatat (sesi berjalan / switch terakhir tersimpan);
+    // 3) selain itu user diminta menetapkan lewat dialog di HP saat
+    //    pertama kali agent mencoba beroperasi. Default aman selama
+    //    belum ditetapkan: agent tidak bisa switch/membaca slot mana pun
+    //    (status hanya melaporkan assignedSlot=null), dan penolakan/
+    //    timeout dialog = tetap belum ditetapkan, bukan bebas memilih.
+
+    /** Slot penetapan agent bila sudah ada/dapat dimigrasi, else null. */
+    private fun resolveAssignedSlot(agent: AgentRecord): Int? {
+        agent.assignedSlot?.let { return it }
+        val migrated = when {
+            agent.agentId == SHOPEE_AGENT_ID -> SHOPEE_ACCOUNT_ID
+            KNOWN_AGENT_SLOTS.containsKey(agent.name.trim().lowercase()) ->
+                KNOWN_AGENT_SLOTS[agent.name.trim().lowercase()]
+            workAccounts.containsKey(agent.agentId) -> workAccounts[agent.agentId]
+            else -> appCtx?.let {
+                prefs().getInt("remote_last_work_${agent.agentId}", -1)
+                    .takeIf { slot -> slot > 0 }
+            }
+        } ?: return null
+        agent.assignedSlot = migrated
+        if (agent.always) persistAgents()
+        Log.i(TAG, "slot agent ${agent.name} dimigrasi ke slot $migrated")
+        return migrated
+    }
+
+    /** User menetapkan/mengubah slot agent dari pengaturan Kendali. */
+    fun setAgentSlot(agentId: String, slot: Int): Boolean {
+        val agent = agents[agentId] ?: return false
+        if (Hub.accounts.none { it.id == slot }) return false
+        agent.assignedSlot = slot
+        if (agent.always) persistAgents()
+        // Sesi di slot lama tidak boleh lanjut: agent harus switch ulang
+        // ke slot barunya (upload lama di slot lain akan ditolak ACL).
+        if (workAccounts[agentId] != null && workAccounts[agentId] != slot) {
+            workAccounts.remove(agentId)
+            pausedAgents.remove(agentId)
+            releaseLocks(agentId)
+            notifyActivity()
+        }
+        Log.i(TAG, "slot agent ${agent.name} ditetapkan user ke slot $slot")
+        return true
+    }
+
+    /**
+     * Slot penetapan agent, meminta user menetapkannya bila belum ada.
+     * Menunggu dialog di HP maks 120 dtk; ditolak/timeout = fail
+     * slot_unassigned (agent tetap tidak bisa beroperasi di slot mana pun).
+     */
+    private fun requireAssignedSlot(agent: AgentRecord, deadline: Long): Int {
+        resolveAssignedSlot(agent)?.let { return it }
+        val latch = CountDownLatch(1)
+        val answer = AtomicReference<Int?>(null)
+        val answered = AtomicBoolean(false)
+        val respond: (Int?) -> Unit = { slot ->
+            if (answered.compareAndSet(false, true)) {
+                answer.set(slot)
+                pendingSlotAssignment = null
+                latch.countDown()
+            }
+        }
+        pendingSlotAssignment = SlotAssignment(agent.agentId, agent.name, respond)
+        Log.i(TAG, "penetapan slot diminta untuk agent ${agent.name}")
+        val cb = onSlotAssignRequest
+        if (foreground && cb != null) {
+            mainHandler.post { cb(agent.agentId, agent.name, respond) }
+        } else {
+            showApprovalNotification(
+                agent.name, "pilih slot kerja untuk agent ini",
+                title = "Penetapan slot agent"
+            )
+        }
+        val waitMs = minOf(120_000L, deadline - System.currentTimeMillis())
+        val done = waitMs > 0 && latch.await(waitMs, TimeUnit.MILLISECONDS)
+        pendingSlotAssignment = null
+        val slot = if (done) answer.get() else null
+        if (slot == null || !setAgentSlot(agent.agentId, slot)) {
+            fail(
+                "slot_unassigned: agent ${agent.name} belum punya slot kerja; " +
+                    "user harus menetapkannya di HP (dialog penetapan slot " +
+                    "atau tekan lama switch Kendali > Agent yang diizinkan), " +
+                    "lalu coba lagi"
+            )
+        }
+        return slot!!
+    }
+
+    /** Tolak operasi di slot yang bukan penetapan agent ini. */
+    private fun checkSlotAcl(agent: AgentRecord, accountId: Int, deadline: Long): Int {
+        val assigned = requireAssignedSlot(agent, deadline)
+        if (accountId != assigned) {
+            fail(
+                "forbidden: agent ${agent.name} hanya boleh mengoperasikan " +
+                    "slot $assigned (penetapannya), bukan slot $accountId"
+            )
+        }
+        return assigned
+    }
+
     private fun acquireLock(agent: AgentRecord, t: Target) {
         val now = System.currentTimeMillis()
         locks.entries.removeAll { now - it.value.lastUsedMs > LOCK_IDLE_MS || it.value.view.get() == null }
@@ -1379,17 +1654,21 @@ object RemoteControl {
         locks[key] = LockEntry(agent.agentId, WeakReference(t.view), now)
     }
 
-    private fun resolveTarget(agent: AgentRecord, args: JSONObject, deadline: Long): Target = onMain(deadline) {
+    private fun resolveTarget(agent: AgentRecord, args: JSONObject, deadline: Long): Target {
         // Background: target adalah slot kerja agent itu sendiri, BUKAN slot
-        // yang sedang dilihat user. accountId eksplisit menetapkan slot kerja.
+        // yang sedang dilihat user. ACL: accountId eksplisit pun harus slot
+        // penetapan agent ini (dicek sebelum keberadaan slot, dan di luar
+        // main thread karena penetapan pertama menunggu dialog user).
         val accountId = when {
             args.has("accountId") && !args.isNull("accountId") -> args.optInt("accountId", -1)
             workAccounts.containsKey(agent.agentId) -> workAccounts[agent.agentId]!!
             else -> fail(
                 "no_work_account: pilih slot kerja background dulu lewat " +
-                    "switch_account {\"accountId\":N} (slot agent sendiri, bukan slot user)"
+                    "switch_account {\"accountId\":N} (slot penetapan agent ini)"
             )
         }
+        checkSlotAcl(agent, accountId, deadline)
+        return onMain(deadline) {
         if (Hub.accounts.none { it.id == accountId }) fail("not_found: akun $accountId tidak ada")
         val target = args.optString("target", "main").lowercase()
         when (target) {
@@ -1404,6 +1683,7 @@ object RemoteControl {
                 Target(accountId, target, idx, popups[idx])
             }
             else -> fail("bad_args: target harus \"main\" atau \"popup\"")
+        }
         }
     }
 
@@ -1681,9 +1961,12 @@ object RemoteControl {
         }
     }
 
+    /** Hanya slot penetapan agent ini yang terlihat (ACL): slot lain
+     *  tidak muncul sama sekali, bukan sekadar URL/judulnya disamarkan. */
     private fun accountsSnapshot(agent: AgentRecord, deadline: Long): JSONArray = onMain(deadline) {
         val arr = JSONArray()
-        Hub.accounts.forEach { acc ->
+        val assigned = resolveAssignedSlot(agent)
+        Hub.accounts.filter { it.id == assigned }.forEach { acc ->
             val view = Hub.chatView(acc.id)
             val revealShopee = canUseShopee(agent, acc.id)
             val chatShopee = isShopeeUrl(view?.url)
@@ -1713,10 +1996,9 @@ object RemoteControl {
             .put("background", true)
             .put("paused", pausedAgents.containsKey(agent.agentId))
             .put("workAccountId", workId ?: JSONObject.NULL)
+            .put("assignedSlot", resolveAssignedSlot(agent) ?: JSONObject.NULL)
             .put("workPinned", workId != null && isWorkPinned(workId))
             .put("workAutoCloseMs", WORK_AUTO_CLOSE_MS)
-            .put("visibleAccountId", Hub.visibleAccountId)
-            .put("currentAccountId", currentAccountProvider?.invoke() ?: Hub.visibleAccountId)
             .put("userViewingWorkAccount", workId != null && workId == Hub.workBrowserVisibleAccountId)
             .put("watching", workId != null && workId == Hub.workBrowserVisibleAccountId &&
                 !pausedAgents.containsKey(agent.agentId))
@@ -1732,16 +2014,17 @@ object RemoteControl {
             workAccounts[agent.agentId] == Hub.workBrowserVisibleAccountId &&
             !pausedAgents.containsKey(agent.agentId))
         .put("workAccountId", workAccounts[agent.agentId] ?: JSONObject.NULL)
-        .put("visibleAccountId", Hub.visibleAccountId)
+        .put("assignedSlot", resolveAssignedSlot(agent) ?: JSONObject.NULL)
         .put("accounts", accountsSnapshot(agent, deadline))
 
     /**
      * switch_account = memilih slot kerja BACKGROUND agent itu sendiri.
-     * Layar user TIDAK dipindah; visibleAccountId user tidak berubah.
-     * WebView slot itu disiapkan (ensure) tanpa ditampilkan.
+     * ACL: hanya slot penetapan agent ini yang diterima. Layar user
+     * TIDAK dipindah. WebView slot itu disiapkan tanpa ditampilkan.
      */
     private fun switchAccount(agent: AgentRecord, args: JSONObject, deadline: Long): JSONObject {
         val accountId = args.optInt("accountId", -1)
+        checkSlotAcl(agent, accountId, deadline)
         Log.i(TAG, "switch_account (slot kerja background) oleh agent ${agent.agentId} (${agent.name}) ke akun $accountId")
         onMain(deadline) {
             if (Hub.accounts.none { it.id == accountId }) fail("not_found: akun $accountId tidak ada")
@@ -1750,26 +2033,29 @@ object RemoteControl {
         // Pindah slot kerja: lock lama di slot lain dilepas.
         locks.entries.removeAll { it.value.agentId == agent.agentId }
         workAccounts[agent.agentId] = accountId
+        // Catat slot kerja terakhir (bahan migrasi penetapan bila perlu).
+        prefs().edit().putInt("remote_last_work_${agent.agentId}", accountId).apply()
         touchWork(accountId)
         markActivity(agent)
         return JSONObject()
             .put("accountId", accountId)
             .put("workAccountId", accountId)
+            .put("assignedSlot", accountId)
             .put("background", true)
             .put("paused", pausedAgents.containsKey(agent.agentId))
-            .put("visibleAccountId", Hub.visibleAccountId)
     }
 
     private fun popupList(agent: AgentRecord, args: JSONObject, deadline: Long): JSONObject {
-        // Tanpa accountId: semua akun. URL/judul popup Shopee disamarkan
-        // untuk agent/slot lain (index tetap diberikan supaya bisa
-        // popup_close); Milo di slot 1 melihat popup Shopee-nya apa adanya.
+        // ACL: hanya popup slot penetapan agent ini. URL/judul popup
+        // Shopee disamarkan untuk agent/slot lain; Milo di slot 1
+        // melihat popup Shopee-nya apa adanya.
         val onlyAccount = if (args.has("accountId") && !args.isNull("accountId")) {
             args.optInt("accountId", -1)
-        } else null
+        } else requireAssignedSlot(agent, deadline)
+        checkSlotAcl(agent, onlyAccount, deadline)
         val popups = onMain(deadline) {
             val arr = JSONArray()
-            Hub.accounts.filter { onlyAccount == null || it.id == onlyAccount }.forEach { acc ->
+            Hub.accounts.filter { it.id == onlyAccount }.forEach { acc ->
                 Hub.popupWebViews(acc.id).forEachIndexed { index, view ->
                     val shopee = isShopeeUrl(view.url)
                     val revealShopee = canUseShopee(agent, acc.id)
@@ -2005,13 +2291,36 @@ object RemoteControl {
         } catch (e: CmdException) {
             val msg = e.message ?: ""
             if (!msg.startsWith("approval_required:")) throw e
-            val label = msg.removePrefix("approval_required:").trim()
+            // JS mengikat approval ke elemen persis lewat token sekali
+            // pakai [mhpay:...] (anti-TOCTOU: elemen/label/URL berubah
+            // saat dialog tampil = token tidak berlaku, aksi batal).
+            // Token tidak ditampilkan ke user dan tidak bocor ke agent.
+            val raw = msg.removePrefix("approval_required:").trim()
+            val token = Regex("""\[mhpay:([A-Za-z0-9_-]+)]""")
+                .find(raw)?.groupValues?.get(1)
+            val label = raw.replace(Regex("""\[mhpay:[A-Za-z0-9_-]+]\s*"""), "")
                 .ifBlank { "aksi pembayaran" }.take(160)
+            if (token == null) {
+                fail("approval_denied: guard pembayaran tidak memberi token elemen; aksi dibatalkan")
+            }
             if (!requestPaymentApproval(agent, t, label, deadline)) {
                 fail("approval_denied: user tidak menyetujui $label di HP; aksi pembayaran dibatalkan")
             }
-            payload.put("approved", true)
-            evalRemoteJs(agent, t, payload, deadline)
+            payload.put("approvedToken", token)
+            try {
+                evalRemoteJs(agent, t, payload, deadline)
+            } catch (e2: CmdException) {
+                val msg2 = (e2.message ?: "")
+                    .replace(Regex("""\[mhpay:[A-Za-z0-9_-]+]\s*"""), "")
+                if (msg2.startsWith("approval_required:")) {
+                    fail(
+                        "approval_stale: elemen pembayaran berubah setelah " +
+                            "persetujuan; aksi dibatalkan, ulangi dari awal " +
+                            "agar user menyetujui elemen yang persis"
+                    )
+                }
+                fail(msg2)
+            }
         }
     }
 
@@ -2036,7 +2345,7 @@ object RemoteControl {
         } else {
             // App di background: notifikasi; dialog tampil saat app dibuka
             // (setForeground men-drain pendingPaymentApproval).
-            showPaymentApprovalNotification(agent.name, label)
+            showApprovalNotification(agent.name, label)
         }
         val waitMs = minOf(120_000L, deadline - System.currentTimeMillis())
         val answered = waitMs > 0 && latch.await(waitMs, TimeUnit.MILLISECONDS)
@@ -2048,7 +2357,9 @@ object RemoteControl {
         return answer.get() == true
     }
 
-    private fun showPaymentApprovalNotification(agentName: String, label: String) {
+    private fun showApprovalNotification(
+        agentName: String, label: String, title: String = "Persetujuan pembayaran"
+    ) {
         try {
             val ctx = appCtx ?: return
             val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
@@ -2067,7 +2378,7 @@ object RemoteControl {
             )
             val n = NotificationCompat.Builder(ctx, NOTIF_CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_dialog_alert)
-                .setContentTitle("Persetujuan pembayaran")
+                .setContentTitle(title)
                 .setContentText("$agentName minta izin: $label")
                 .setContentIntent(pi)
                 .setAutoCancel(true)
@@ -2704,7 +3015,11 @@ object RemoteControl {
     //   (satu persetujuan = satu aksi). Tanpa persetujuan aksi batal.
     // - click pada tautan ke domain Shopee ditolak, kecuali payload
     //   allowShopee (Milo di slot 1) dari cek native.
-    // - dom/read_text tidak pernah menyertakan value input password.
+    // - dom/read_text/semantik tidak pernah mengembalikan value input
+    //   sensitif (password/OTP/PIN/kartu/token): elText hanya memakai
+    //   value sebagai label tombol button/submit/reset.
+    // - Approval pembayaran terikat elemen persis lewat token sekali
+    //   pakai [mhpay:...]: elemen/label/URL berubah = approval batal.
 
     private val REMOTE_JS = """
 (function(){
@@ -2712,7 +3027,8 @@ object RemoteControl {
   function ok(data){ return JSON.stringify({ok:true, data:data}); }
   function err(m){ return JSON.stringify({ok:false, error:m}); }
   function clean(t){ return String(t == null ? '' : t).replace(/\s+/g,' ').trim(); }
-  var PAY_RE = /(pay\s*now|bayar\s*sekarang|checkout|place\s*order|buat\s*pesanan|konfirmasi\s*pembayaran)/i;
+  // PAY_SENSITIVE_GUARD_BEGIN
+  var PAY_RE = /(bayar\s*sekarang|beli\s*sekarang|buy\s*now|pay\s*now|checkout|check\s*out|place\s*order|buat\s*pesanan|pesan\s*sekarang|order\s*now|lanjut(?:kan)?\s+(?:ke\s+)?pembayaran|proceed\s+to\s+(?:payment|checkout)|konfirmasi\s+(?:pembayaran|pesanan)|selesaikan\s+pembayaran|proses\s+pembayaran|complete\s+(?:payment|purchase|order)|confirm\s+(?:payment|purchase|order))/i;
   var CAPTCHA_RE = /(recaptcha|hcaptcha|turnstile|captcha)/i;
   function attr(el, n){ try { return el.getAttribute(n) || ''; } catch(e){ return ''; } }
   function classStr(el){
@@ -2729,20 +3045,78 @@ object RemoteControl {
     }
     return false;
   }
+  // Field sensitif: value-nya tidak pernah dikembalikan ke agent lewat
+  // jalur mana pun (elText/dom/read_text/semantik/konteks). Mengisi
+  // password/OTP tetap boleh (kebijakan user); membaca balik tidak.
+  var SENSITIVE_RE = /(password|passwd|kata\s*sandi|one[-_ ]?time|\botp\b|kode\s*(verifikasi|otp|pin)|\bpin\b|cvv|cvc|card[-_ ]?number|nomor[-_ ]?kartu|cc[-_]|\btoken\b|secret|rahasia)/i;
+  function isSensitiveField(el){
+    if (!el || !el.tagName) return false;
+    var tag = el.tagName;
+    if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
+      // Kolom ketik contenteditable/role=textbox berlabel sensitif
+      // (mis. kotak OTP) diperlakukan sama: isinya tidak dibaca balik.
+      var role = attr(el, 'role').toLowerCase();
+      if (!el.isContentEditable && role !== 'textbox' && role !== 'searchbox') return false;
+      var meta0 = [el.name || '', el.id || '', attr(el, 'aria-label'),
+        attr(el, 'data-testid')].join(' ');
+      return SENSITIVE_RE.test(meta0);
+    }
+    if (String(el.type || '').toLowerCase() === 'password') return true;
+    var ac = attr(el, 'autocomplete').toLowerCase();
+    if (/(one-time-code|current-password|new-password|(^|\s)cc-)/.test(ac)) return true;
+    var meta = [el.name || '', el.id || '', attr(el, 'placeholder'),
+      attr(el, 'aria-label'), attr(el, 'data-testid')].join(' ');
+    return SENSITIVE_RE.test(meta);
+  }
+  // Klon elemen tanpa field sensitif/textarea/select (isi ketikan user),
+  // supaya teks kontainer tidak membocorkan value di dalamnya.
+  function stripSensitiveClone(el){
+    try {
+      if (!el.querySelector || !el.querySelector('input, textarea, select')) return null;
+      var clone = el.cloneNode(true);
+      var fields = clone.querySelectorAll('input, textarea, select');
+      var removed = false;
+      for (var i = 0; i < fields.length; i++) {
+        var f = fields[i];
+        if (isSensitiveField(f) || f.tagName === 'TEXTAREA' || f.tagName === 'SELECT') {
+          f.remove();
+          removed = true;
+        }
+      }
+      return removed ? clone : null;
+    } catch(e){ return null; }
+  }
+  function safeText(el){
+    if (!el || isSensitiveField(el)) return '';
+    var tag = el.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return '';
+    var clone = stripSensitiveClone(el);
+    var src = clone || el;
+    return clean(src.innerText || src.textContent || '');
+  }
   function elText(el){
-    return clean(el.innerText || el.textContent || attr(el,'aria-label') || attr(el,'title') || el.value || '');
+    if (!el) return '';
+    if (isSensitiveField(el)) {
+      return clean(attr(el, 'aria-label') || attr(el, 'title') ||
+        attr(el, 'placeholder'));
+    }
+    var tag = el.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+      var type = String(el.type || '').toLowerCase();
+      // Value hanya label tombol; value field isian (password/OTP/
+      // kartu/token/dll) tidak pernah keluar, apa pun tipenya.
+      if (tag === 'INPUT' && !isSensitiveField(el) &&
+          (type === 'button' || type === 'submit' || type === 'reset')) {
+        return clean(el.value || attr(el, 'aria-label') || attr(el, 'title'));
+      }
+      return clean(attr(el, 'aria-label') || attr(el, 'title') ||
+        attr(el, 'placeholder'));
+    }
+    return clean(safeText(el) || attr(el, 'aria-label') || attr(el, 'title'));
   }
   function isShopeeHref(href){
     try { var h = new URL(href, location.href).hostname.toLowerCase(); return h.indexOf('shopee.') >= 0 || h === 'shopee'; }
     catch(e){ return false; }
-  }
-  function guardClickable(el){
-    var label = clean(elText(el) + ' ' + attr(el,'aria-label') + ' ' + attr(el,'title'));
-    if (!A.approved && PAY_RE.test(label))
-      return 'approval_required: klik "' + label.slice(0, 80) + '" (checkout/pembayaran)';
-    var a = el.closest ? el.closest('a[href]') : null;
-    if (!A.allowShopee && a && isShopeeHref(a.href)) return 'forbidden: tautan ke domain Shopee';
-    return null;
   }
   // Hanya field kartu pembayaran yang butuh approval; password/OTP/PIN
   // boleh diisi agent langsung (kebijakan user).
@@ -2754,6 +3128,118 @@ object RemoteControl {
     if (/(cvv|cvc|card[-_ ]?number|nomor[-_ ]?kartu)/i.test(meta)) return 'field kartu pembayaran';
     return null;
   }
+  function payLabelReason(label){
+    var s = clean(label).toLowerCase();
+    if (!s) return null;
+    if (PAY_RE.test(s)) return 'label pembayaran';
+    // "Bayar" sebagai kata kerja (termasuk "Bayar Rp50.000"), kecuali
+    // halaman informasi ("Cara bayar", "Metode pembayaran", dst).
+    if (/^(cara|metode|pilihan|info|informasi|riwayat|status|panduan)\b/.test(s)) return null;
+    if (/\bbayar\b/.test(s)) return 'label pembayaran';
+    if (/^(bayar|pay|pembayaran|payment|beli|buy)(\s+(rp\.?|idr|usd)?\s*[0-9][0-9.,]*)?$/.test(s))
+      return 'label pembayaran';
+    return null;
+  }
+  // Tombol ikon tanpa teks: petunjuk dari testid/id/name/class/href/alt.
+  function payMetaReason(el){
+    var img = el.querySelector ? el.querySelector('img[alt]') : null;
+    var meta = [attr(el, 'data-testid'), attr(el, 'data-test-id'), el.id || '',
+      el.name || '', classStr(el), attr(el, 'href'), attr(el, 'aria-label'),
+      attr(el, 'title'), img ? attr(img, 'alt') : '']
+      .join(' ').toLowerCase().replace(/[-_/]+/g, ' ');
+    if (/\b(pay now|bayar|checkout|buy now|beli sekarang|place order)\b/.test(meta))
+      return 'tombol ikon pembayaran';
+    if (/\bpay\b/.test(meta)) return 'tombol ikon pembayaran';
+    if (/\bpayment\b/.test(meta) && !/\b(method|metode|cara|info)\b/.test(meta))
+      return 'tombol ikon pembayaran';
+    return null;
+  }
+  function formOf(el){
+    return el.form || (el.closest ? el.closest('form') : null);
+  }
+  function isPaymentForm(form){
+    if (!form) return false;
+    var meta = [attr(form, 'action'), form.id || '', form.name || '',
+      classStr(form)].join(' ').toLowerCase();
+    if (/(checkout|payment|pembayaran|bayar|\bpay\b)/.test(meta)) return true;
+    try {
+      var fields = form.querySelectorAll ? form.querySelectorAll('input') : [];
+      for (var i = 0; i < fields.length && i < 60; i++) {
+        if (cardReason(fields[i])) return true;
+      }
+    } catch(e){}
+    var text = safeText(form).slice(0, 3000);
+    return PAY_RE.test(text) ||
+      /\b(pembayaran|payment|checkout)\b/i.test(text);
+  }
+  function isSubmitEl(el){
+    var tag = el.tagName;
+    var type = String(el.type || '').toLowerCase();
+    if (tag === 'INPUT') return type === 'submit' || type === 'image';
+    if (tag === 'BUTTON') {
+      // <button> tanpa type di dalam form = submit secara default.
+      return type === 'submit' || (!attr(el, 'type') && !!formOf(el));
+    }
+    return false;
+  }
+  // Approval terikat elemen persis (anti-TOCTOU): token sekali pakai
+  // disimpan di halaman bersama elemen+label+URL+perintahnya. Native
+  // mengulang aksi dengan approvedToken; elemen/label/URL yang berubah
+  // selama dialog tampil membuat token tidak berlaku dan aksi batal.
+  function payApprovedFor(el, label){
+    var stored = window.__mhPayApproval;
+    if (!stored || !A.approvedToken || A.approvedToken !== stored.token) return false;
+    if (Date.now() > stored.expires || stored.cmd !== A.cmd) return false;
+    if (stored.url !== location.href) return false;
+    if (stored.el === el) return stored.label === label;
+    // Anak/induk elemen yang sama (guard dipanggil untuk clickable lalu
+    // target di dalamnya): elemen persisnya sudah diverifikasi pada
+    // panggilan pertama dalam eksekusi yang sama.
+    try {
+      return !!(stored.el.contains && stored.el.contains(el)) ||
+        !!(el.contains && el.contains(stored.el));
+    } catch(e){ return false; }
+  }
+  function payApprovalError(el, label){
+    if (payApprovedFor(el, label)) return null;
+    var token = Date.now().toString(36) + '-' +
+      Math.floor(Math.random() * 1e9).toString(36);
+    window.__mhPayApproval = {
+      token: token, el: el, label: label, url: location.href,
+      cmd: A.cmd, expires: Date.now() + 180000
+    };
+    return 'approval_required: [mhpay:' + token + '] ' + label;
+  }
+  function consumePayApproval(){
+    var stored = window.__mhPayApproval;
+    if (stored && A.approvedToken === stored.token) window.__mhPayApproval = null;
+  }
+  function guardClickable(el){
+    var a = el.closest ? el.closest('a[href]') : null;
+    if (!A.allowShopee && a && isShopeeHref(a.href)) return 'forbidden: tautan ke domain Shopee';
+    var label = clean(elText(el) + ' ' + attr(el,'aria-label') + ' ' + attr(el,'title'));
+    var reason = payLabelReason(label) || payMetaReason(el);
+    if (!reason && isSubmitEl(el) && isPaymentForm(formOf(el))) {
+      // Submit generik ("Lanjut", "OK", ikon) di form pembayaran.
+      reason = 'submit form pembayaran';
+    }
+    if (!reason) return null;
+    var shown = (label || attr(el, 'data-testid') || el.id || reason).slice(0, 80);
+    return payApprovalError(el, 'klik "' + shown + '" (' + reason + ')');
+  }
+  // Isi field kartu dan/atau submit form pembayaran: satu approval
+  // untuk keduanya, terikat elemen isian yang persis.
+  function guardFill(el, submit){
+    var reasons = [];
+    var card = cardReason(el);
+    if (card) reasons.push('mengisi ' + card);
+    if (submit && isPaymentForm(formOf(el))) {
+      reasons.push('submit form checkout/pembayaran');
+    }
+    if (!reasons.length) return null;
+    return payApprovalError(el, reasons.join(' + ') + ' (pembayaran)');
+  }
+  // PAY_SENSITIVE_GUARD_END
   function uniqueSelector(el){
     if (el.id) {
       var byId = '#' + (window.CSS && CSS.escape ? CSS.escape(el.id) : el.id);
@@ -2905,7 +3391,7 @@ object RemoteControl {
     if (labelledBy) {
       labelledBy.split(/\s+/).forEach(function(id){
         var n = document.getElementById(id);
-        if (n) texts.push(clean(n.innerText || n.textContent || ''));
+        if (n) texts.push(safeText(n));
       });
     }
     function labelOwnText(label) {
@@ -2917,7 +3403,7 @@ object RemoteControl {
         for (var i = 0; i < inner.length; i++) inner[i].remove();
         return clean(clone.innerText || clone.textContent || '');
       } catch(e) {
-        return clean(label.innerText || label.textContent || '');
+        return safeText(label);
       }
     }
     if (el.labels) {
@@ -2947,7 +3433,8 @@ object RemoteControl {
     var info = null;
     var raw = String(node.textContent || '');
     if (raw.length <= 900) {
-      var text = clean(node.innerText || raw);
+      var text = (typeof safeText === 'function') ? safeText(node)
+        : clean(node.innerText || raw);
       if (text.length >= 10 && text.length <= 340) {
         var interactive = node.querySelectorAll ?
           node.querySelectorAll('a[href],button,input,select,textarea,summary,' +
@@ -2965,11 +3452,13 @@ object RemoteControl {
           var titles = [];
           var i, t;
           for (i = 0; i < headings.length && titles.length < 2; i++) {
-            t = clean(headings[i].innerText || headings[i].textContent || '');
+            t = (typeof safeText === 'function') ? safeText(headings[i])
+              : clean(headings[i].innerText || headings[i].textContent || '');
             if (t && titles.indexOf(t) < 0) titles.push(t.slice(0, 90));
           }
           for (i = 0; i < links.length && titles.length < 2; i++) {
-            t = clean(links[i].innerText || links[i].textContent || '');
+            t = (typeof safeText === 'function') ? safeText(links[i])
+              : clean(links[i].innerText || links[i].textContent || '');
             if (t && t.length >= 3 && titles.indexOf(t) < 0) {
               titles.push(t.slice(0, 90));
             }
@@ -2989,7 +3478,8 @@ object RemoteControl {
     return info;
   }
   function semContext(el, cache){
-    var own = clean(el.innerText || el.textContent || '');
+    var own = (typeof elText === 'function') ? elText(el)
+      : clean(el.innerText || el.textContent || '');
     var best = null, bestScore = -1000000;
     var node = el.parentElement, depth = 0;
     while (node && depth < 8 &&
@@ -3052,13 +3542,14 @@ object RemoteControl {
     var tag = el.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
       var type = String(el.type || '').toLowerCase();
-      if (type === 'button' || type === 'submit' || type === 'reset') {
+      if ((type === 'button' || type === 'submit' || type === 'reset') &&
+          !isSensitiveField(el)) {
         push(el.value, 'value');
       }
       if (type === 'image') push(attr(el, 'alt'), 'alt');
       push(attr(el, 'placeholder'), 'placeholder');
     } else {
-      push(el.innerText || el.textContent, 'visible');
+      push(elText(el), 'visible');
       var img = el.querySelector ? el.querySelector('img[alt]') : null;
       if (img) push(attr(img, 'alt'), 'alt');
     }
@@ -3147,10 +3638,10 @@ object RemoteControl {
         item.options.push(clean(el.options[i].text).slice(0, 80));
       }
       var sel = el.options[el.selectedIndex];
-      if (sel) item.selectedValue = clean(sel.text).slice(0, 80);
+      if (sel && !isSensitiveField(el)) item.selectedValue = clean(sel.text).slice(0, 80);
     }
     if ((role === 'textbox' || role === 'searchbox' || role === 'spinbutton') &&
-        item.inputType !== 'password') {
+        !isSensitiveField(el)) {
       item.hasValue = clean(el.value || el.textContent || '').length > 0;
     }
     if (inCaptcha(el)) item.captcha = true;
@@ -3600,17 +4091,10 @@ object RemoteControl {
         if (blockedClick) return err(blockedClick);
       }
       if (action === 'fill' || action === 'type' || action === 'select') {
-        var card = cardReason(el);
-        if (!A.approved && card) {
-          return err('approval_required: mengisi ' + card + ' (pembayaran)');
-        }
-        if (!A.approved && A.submit) {
-          var payForm = el.form || (el.closest ? el.closest('form') : null);
-          if (payForm && PAY_RE.test(clean(payForm.innerText || ''))) {
-            return err('approval_required: submit form checkout/pembayaran');
-          }
-        }
+        var blockedFill = guardFill(el, !!A.submit);
+        if (blockedFill) return err(blockedFill);
       }
+      consumePayApproval();
       try { el.scrollIntoView({block:'center', inline:'center'}); } catch(e){}
       poke(el);
       var detail = {};
@@ -3705,10 +4189,14 @@ object RemoteControl {
         return err('forbidden: isi input password tidak boleh dibaca');
       }
       var text = '';
-      if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') {
+      if (isSensitiveField(el) || el.tagName === 'INPUT' ||
+          el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') {
+        // Value field isian tidak pernah dibaca, sensitif atau bukan.
         text = clean(attr(el,'placeholder') || attr(el,'aria-label'));
       } else {
-        text = String(el.innerText || el.textContent || '');
+        var stripped = stripSensitiveClone(el);
+        var srcEl = stripped || el;
+        text = String(srcEl.innerText || srcEl.textContent || '');
       }
       var truncated = text.length > 20000;
       return ok({url: location.href, title: document.title || '',
@@ -3791,6 +4279,7 @@ object RemoteControl {
       var blocked = guardClickable(clickable) || guardClickable(target);
       if (blocked) return err(blocked);
       if (clickable.disabled) return err('error: elemen nonaktif (disabled)');
+      consumePayApproval();
       try { clickable.scrollIntoView({block:'center', inline:'center'}); } catch(e){}
       poke(clickable);
       if (byCoords) {
@@ -3809,20 +4298,15 @@ object RemoteControl {
     if (A.cmd === 'type') {
       var input = document.querySelector(A.selector);
       if (!input) return err('not_found: selector tidak ditemukan');
-      // Password/OTP/CAPTCHA bebas diisi; field kartu butuh approval dulu.
-      var card = cardReason(input);
-      if (!A.approved && card)
-        return err('approval_required: mengisi ' + card + ' (pembayaran)');
-      // Submit form pembayaran: minta approval SEBELUM mengisi/mengirim.
-      if (!A.approved && A.submit) {
-        var payForm = input.form || (input.closest ? input.closest('form') : null);
-        if (payForm && PAY_RE.test(clean(payForm.innerText || '')))
-          return err('approval_required: submit form checkout/pembayaran');
-      }
+      // Password/OTP/CAPTCHA bebas diisi; field kartu dan submit form
+      // pembayaran butuh approval dulu (satu approval, elemen persis).
+      var blockedType = guardFill(input, !!A.submit);
+      if (blockedType) return err(blockedType);
       var tag = input.tagName;
       var editable = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || input.isContentEditable;
       if (!editable) return err('bad_args: elemen bukan input/textarea/contenteditable');
       if (input.disabled || input.readOnly) return err('error: input nonaktif/read-only');
+      consumePayApproval();
       try { input.scrollIntoView({block:'center', inline:'center'}); } catch(e){}
       poke(input);
       try { input.focus(); } catch(e){}

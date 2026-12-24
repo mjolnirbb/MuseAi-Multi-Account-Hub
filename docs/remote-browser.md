@@ -186,14 +186,33 @@ Alur satu perintah:
 Mode background tidak mengubah protokol/relay (1.3) maupun keamanan
 (bagian 4); yang berubah hanya semantik perintah di sisi device:
 
-- **Slot kerja per agent.** `switch_account {"accountId":N}` sekarang
-  memilih slot kerja background agent pemanggil itu sendiri — **bukan**
-  memindah slot yang dilihat user. Perintah browser tanpa `accountId`
-  menarget slot kerja tersebut; `accountId` eksplisit pada perintah
-  browser juga menetapkan slot kerja. Bila slot kerja belum dipilih,
-  device menolak perintah browser dengan error **`no_work_account`**
-  (agent harus `switch_account` dulu; `list_accounts` untuk daftar slot).
-  Perintah agent tidak pernah memindah slot yang dilihat user.
+- **Slot kerja per agent (ACL).** Tiap agent approved hanya boleh
+  mengoperasikan slot yang **ditetapkan user** untuknya (Milo slot 1,
+  agent lain slot masing-masing; Shopee tetap hanya Milo di slot 1).
+  `switch_account {"accountId":N}` memilih slot kerja background agent
+  itu sendiri — **bukan** memindah slot yang dilihat user — dan ditolak
+  `forbidden` bila N bukan slot penetapannya; `accountId` eksplisit pada
+  perintah browser kena ACL yang sama. `status`/`list_accounts` memuat
+  `assignedSlot` dan hanya slot itu (slot lain tidak muncul sama sekali:
+  status/URL/judul/popup/download-nya tidak terbaca agent lain).
+  Pairing lama tanpa penetapan dimigrasi dari nama dikenal/slot kerja
+  tercatat; agent tak dikenal diminta user menetapkan slot lewat dialog
+  di HP saat pertama kali mencoba beroperasi (default aman selama belum
+  ditetapkan: tidak bisa beroperasi di slot mana pun, error
+  `slot_unassigned`). User mengubah penetapan kapan pun lewat tekan lama
+  switch Kendali → Agent yang diizinkan → tombol **Slot**. Bila slot
+  kerja belum dipilih, device menolak perintah browser dengan error
+  **`no_work_account`** (agent harus `switch_account` dulu).
+- **Value sensitif tidak dibaca balik.** `dom`/`read_text`/semantik
+  tidak pernah mengembalikan value password/OTP/PIN/kartu/token (agent
+  tetap boleh mengisinya); value hanya dipakai sebagai label tombol
+  button/submit/reset.
+- **Guard pembayaran.** Label "Bayar"/"Beli Sekarang"/"Lanjut
+  Pembayaran" dan sejenisnya, tombol ikon pembayaran (testid/class/
+  aria), submit generik di form pembayaran, dan isi field kartu wajib
+  persetujuan user di HP. Persetujuan terikat elemen persis (token
+  sekali pakai): elemen/label/URL berubah saat dialog tampil = aksi
+  batal (`approval_stale`), ulangi dari awal.
 - **Pill aktivitas.** Saat agent aktif, pill melayang
   "● \<nama\> pakai browser — tap lihat" muncul di MuseHub dan hilang sendiri
   setelah ~60 detik tanpa perintah browser. Pill adalah penanda

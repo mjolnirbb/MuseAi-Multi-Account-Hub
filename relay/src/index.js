@@ -13,11 +13,25 @@
 //   agent -> {t:"auth", role:"agent", deviceId, agentId, signPub, encPub, name, sig}
 //            sig over "auth|agent|<deviceId>|<agentId>|<nonce>"
 //            agentId = base64url(sha256(signPubBytes)).slice(0,16)
-//   device-> {t:"pair_decision", agentId, approve, always, sig}
-//            sig over "pair_decision|<deviceId>|<agentId>|<approve>|<always>"
+//   device-> {t:"pair_decision", agentId, approve, always, sig,
+//             agentSignPub, agentEncPub, decisionNonce, decisionTs, sig2}
+//            sig  over "pair_decision|<deviceId>|<agentId>|<approve>|<always>"
+//            sig2 over "pair_decision2|<deviceId>|<agentId>|<approve>|<always>|
+//                       <agentSignPub>|<agentEncPub>|<decisionNonce>|<decisionTs>"
 //            (<approve>/<always> are the strings "true"/"false")
-//   device-> {t:"revoke_agent", agentId, sig}
-//            sig over "revoke_agent|<deviceId>|<agentId>"
+//   device-> {t:"revoke_agent", agentId, sig,
+//             agentSignPub, agentEncPub, decisionNonce, decisionTs, sig2}
+//            sig  over "revoke_agent|<deviceId>|<agentId>"
+//            sig2 over "revoke_agent2|<deviceId>|<agentId>|<agentSignPub>|
+//                       <agentEncPub>|<decisionNonce>|<decisionTs>"
+//            sig2 binds the decision to the exact agent keys the user
+//            approved/revoked and carries a single-use nonce + timestamp
+//            (anti-replay): a captured approval cannot later approve a
+//            different key under the same agentId, and a captured revoke
+//            cannot revoke an agent that re-paired with new keys. The
+//            legacy sig is still sent/accepted so old app + new relay and
+//            new app + old relay both keep working during rollout; when
+//            sig2 is present it is verified and enforced instead.
 //   either-> {t:"msg", to:"device"|<agentId>, iv, ct}
 //            relay forwards with an added `from` field ("device" or agentId).
 // Public keys are SPKI DER, base64url. Signatures are ECDSA P-256 SHA-256,
@@ -30,6 +44,7 @@ const PAIR_NOTIFY_MAX_PER_WINDOW = 5; // pair_request notifications to device
 const PAIR_NOTIFY_WINDOW_MS = 10 * 60 * 1000;
 const PAIR_NOTIFY_MIN_INTERVAL_MS = 30 * 1000; // per agent re-notify
 const PAIRING_TTL_MS = 60 * 60 * 1000; // non-"always" approvals last 1 hour
+const DECISION_TS_WINDOW_MS = 10 * 60 * 1000; // sig2 decision freshness window
 const ROOM_RE = /^[A-Za-z0-9_-]{8,128}$/;
 const B64URL_RE = /^[A-Za-z0-9_-]+={0,2}$/;
 
@@ -112,6 +127,39 @@ async function isValidPubKey(pubB64url, kind) {
   }
 }
 
+// Signed v2 decision messages; must match Android (RemoteControl) and
+// the agent client (pairDecisionMessage/revokeMessage) exactly.
+export function pairDecisionMessage({
+  deviceId, agentId, approve, always,
+  agentSignPub, agentEncPub, nonce, ts,
+}) {
+  return (
+    `pair_decision2|${deviceId}|${agentId}|${approve}|${always}|` +
+    `${agentSignPub}|${agentEncPub}|${nonce}|${ts}`
+  );
+}
+
+export function revokeMessage({
+  deviceId, agentId, agentSignPub, agentEncPub, nonce, ts,
+}) {
+  return (
+    `revoke_agent2|${deviceId}|${agentId}|` +
+    `${agentSignPub}|${agentEncPub}|${nonce}|${ts}`
+  );
+}
+
+// Anti-replay check for a sig2 decision nonce. `used` maps nonce ->
+// expiry epoch ms (persisted per room). Returns "ok" | "stale" |
+// "replayed" | "invalid". Pure: the caller records the nonce on "ok"
+// once the decision is actually applied.
+export function decisionNonceStatus(used, nonce, ts, now = Date.now()) {
+  if (!isNonEmptyString(nonce, 128) || nonce.length < 16) return "invalid";
+  if (typeof ts !== "number" || !Number.isFinite(ts)) return "invalid";
+  if (Math.abs(now - ts) > DECISION_TS_WINDOW_MS) return "stale";
+  if (used && typeof used === "object" && used[nonce] > now) return "replayed";
+  return "ok";
+}
+
 function isNonEmptyString(v, max = 4096) {
   return typeof v === "string" && v.length > 0 && v.length <= max;
 }
@@ -163,6 +211,7 @@ function json(body, status = 200) {
 // Storage keys:
 //   "device" -> {signPub, encPub, registeredAt}
 //   "agents" -> { [agentId]: {name, signPub, encPub, always, approvedAt, expiresAt?} }
+//   "decisionNonces" -> { [nonce]: expiryMs } single-use sig2 nonces
 // Per-socket session state lives in the WebSocket attachment so it survives
 // hibernation: {room, nonce, role, agentId, name, signPub, encPub, authed,
 // pending, winStart, winCount, lastRateErrAt}
@@ -340,6 +389,49 @@ export class Room {
     if (!a) return null;
     if (!a.always && a.expiresAt && a.expiresAt <= Date.now()) return null;
     return a;
+  }
+
+  // Verify a v2 (sig2) pair_decision/revoke frame: fields well-formed,
+  // agentId really is the fingerprint of agentSignPub, signature valid,
+  // nonce fresh and unused. Returns {ok:true, agentSignPub, agentEncPub,
+  // nonce} or {ok:false, error}. Does NOT consume the nonce; call
+  // consumeDecisionNonce once the decision is applied, so a decision
+  // that cannot be applied yet (agent socket gone) stays usable.
+  // Frames without sig2 are the legacy app: caller falls back to the
+  // legacy signature check (migration path, removed once apps update).
+  async verifyDecisionSig2(device, msg, signedMessage, { allowEmptyKeys = false } = {}) {
+    const { agentId, agentSignPub, agentEncPub, decisionNonce, decisionTs, sig2 } = msg;
+    // A revoke queued before the app upgrade may not know the agent keys
+    // (both empty): nonce anti-replay still applies, key binding cannot.
+    const emptyKeys = agentSignPub === "" && agentEncPub === "";
+    if (
+      !(emptyKeys && allowEmptyKeys) &&
+      (!isNonEmptyString(agentSignPub, 512) || !isNonEmptyString(agentEncPub, 512))
+    ) {
+      return { ok: false, error: "invalid_message" };
+    }
+    if (!isNonEmptyString(sig2, 256)) {
+      return { ok: false, error: "invalid_message" };
+    }
+    if (!emptyKeys && (await agentFingerprint(agentSignPub)) !== agentId) {
+      return { ok: false, error: "agent_id_mismatch" };
+    }
+    const ok = await verifySignature(device.signPub, sig2, signedMessage);
+    if (!ok) return { ok: false, error: "bad_signature" };
+    const used = (await this.ctx.storage.get("decisionNonces")) || {};
+    const status = decisionNonceStatus(used, decisionNonce, decisionTs);
+    if (status !== "ok") return { ok: false, error: "replayed_decision" };
+    return { ok: true, agentSignPub, agentEncPub, nonce: decisionNonce };
+  }
+
+  async consumeDecisionNonce(nonce) {
+    const now = Date.now();
+    const used = (await this.ctx.storage.get("decisionNonces")) || {};
+    for (const [n, expiry] of Object.entries(used)) {
+      if (!(expiry > now)) delete used[n]; // prune: window has passed
+    }
+    used[nonce] = now + DECISION_TS_WINDOW_MS;
+    await this.ctx.storage.put("decisionNonces", used);
   }
 
   // -- presence --------------------------------------------------------------
@@ -629,14 +721,40 @@ export class Room {
       this.sendError(ws, "device_not_registered");
       return;
     }
-    const ok = await verifySignature(
-      device.signPub,
-      sig,
-      `pair_decision|${state.room}|${agentId}|${approve}|${always}`,
-    );
-    if (!ok) {
-      this.sendError(ws, "bad_signature");
-      return;
+    // sig2 (new app) binds the exact agent keys + single-use nonce;
+    // without it this is the legacy app and only the legacy sig is
+    // checked (migration path).
+    let boundKeys = null;
+    if (msg.sig2 !== undefined) {
+      const v = await this.verifyDecisionSig2(
+        device,
+        msg,
+        pairDecisionMessage({
+          deviceId: state.room,
+          agentId,
+          approve,
+          always,
+          agentSignPub: msg.agentSignPub,
+          agentEncPub: msg.agentEncPub,
+          nonce: msg.decisionNonce,
+          ts: msg.decisionTs,
+        }),
+      );
+      if (!v.ok) {
+        this.sendError(ws, v.error, { agentId });
+        return;
+      }
+      boundKeys = v;
+    } else {
+      const ok = await verifySignature(
+        device.signPub,
+        sig,
+        `pair_decision|${state.room}|${agentId}|${approve}|${always}`,
+      );
+      if (!ok) {
+        this.sendError(ws, "bad_signature");
+        return;
+      }
     }
 
     const pendingWs = this.pendingAgentSocket(agentId);
@@ -645,6 +763,17 @@ export class Room {
       return;
     }
     const pendingState = this.getState(pendingWs);
+    // The decision only applies to the socket presenting the exact keys
+    // the user approved; a swapped pending socket gets nothing.
+    if (
+      boundKeys &&
+      (pendingState.signPub !== boundKeys.agentSignPub ||
+        pendingState.encPub !== boundKeys.agentEncPub)
+    ) {
+      this.sendError(ws, "agent_key_mismatch", { agentId });
+      return;
+    }
+    if (boundKeys) await this.consumeDecisionNonce(boundKeys.nonce);
 
     if (!approve) {
       this.setState(pendingWs, { ...pendingState, pending: false });
@@ -693,26 +822,68 @@ export class Room {
       this.sendError(ws, "device_not_registered");
       return;
     }
-    const ok = await verifySignature(
-      device.signPub,
-      sig,
-      `revoke_agent|${state.room}|${agentId}`,
-    );
-    if (!ok) {
-      this.sendError(ws, "bad_signature");
-      return;
+    // sig2 (new app) binds the revoked agent keys + single-use nonce;
+    // without it this is the legacy app (migration path).
+    let boundKeys = null;
+    if (msg.sig2 !== undefined) {
+      const v = await this.verifyDecisionSig2(
+        device,
+        msg,
+        revokeMessage({
+          deviceId: state.room,
+          agentId,
+          agentSignPub: msg.agentSignPub,
+          agentEncPub: msg.agentEncPub,
+          nonce: msg.decisionNonce,
+          ts: msg.decisionTs,
+        }),
+        { allowEmptyKeys: true },
+      );
+      if (!v.ok) {
+        this.sendError(ws, v.error, { agentId });
+        return;
+      }
+      boundKeys = v;
+    } else {
+      const ok = await verifySignature(
+        device.signPub,
+        sig,
+        `revoke_agent|${state.room}|${agentId}`,
+      );
+      if (!ok) {
+        this.sendError(ws, "bad_signature");
+        return;
+      }
     }
 
     const agents = await this.getAgents();
-    if (agents[agentId]) {
+    const record = agents[agentId];
+    // A revoke bound to old keys must not delete a re-paired agent that
+    // now holds different keys under the same agentId.
+    if (
+      boundKeys?.agentSignPub &&
+      record &&
+      (record.signPub !== boundKeys.agentSignPub ||
+        record.encPub !== boundKeys.agentEncPub)
+    ) {
+      this.sendError(ws, "agent_key_mismatch", { agentId });
+      return;
+    }
+    if (boundKeys) await this.consumeDecisionNonce(boundKeys.nonce);
+    if (record) {
       delete agents[agentId];
       await this.ctx.storage.put("agents", agents);
     }
-    // Drop any live or pending socket for that agent.
+    // Drop any live or pending socket for that agent (with key binding,
+    // only sockets presenting the revoked keys).
     for (const other of this.sockets()) {
       if (other === ws) continue;
       const s = this.getState(other);
-      if (s.role === "agent" && s.agentId === agentId && (s.authed || s.pending)) {
+      if (
+        s.role === "agent" && s.agentId === agentId && (s.authed || s.pending) &&
+        (!boundKeys?.agentSignPub ||
+          (s.signPub === boundKeys.agentSignPub && s.encPub === boundKeys.agentEncPub))
+      ) {
         this.setState(other, { ...s, authed: false, pending: false });
         this.sendError(other, "revoked");
         setTimeout(() => this.closeSocket(other, 1008, "revoked"), 50);

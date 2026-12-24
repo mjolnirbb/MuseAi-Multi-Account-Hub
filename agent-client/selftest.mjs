@@ -18,6 +18,7 @@ import vm from "node:vm";
 import {
   COMMANDS,
   MuseHubAgent,
+  checkDevicePin,
   checkSeqTs,
   contextMatchesSemantic,
   decryptMessage,
@@ -34,8 +35,11 @@ import {
   relayWsUrl,
   normalizeSemanticName,
   normalizeWaitMs,
+  pairDecisionMessage,
+  pairingFingerprint,
   parseSemanticRef,
   rankSemanticCandidates,
+  revokeMessage,
   sanitizeUploadName,
   scoreSemanticCandidate,
   semanticAmbiguity,
@@ -43,6 +47,9 @@ import {
   signString,
   verifyString,
 } from "./musehub-agent.mjs";
+// Relay diimpor langsung untuk menguji verifikasi sig2 + anti-replay
+// nonce pada implementasi aslinya (Room dengan storage/socket mock).
+import * as relay from "../relay/src/index.js";
 
 let passed = 0;
 function ok(name) {
@@ -202,6 +209,288 @@ try {
     true,
   );
   ok("signature device (auth/pair_decision/revoke) terverifikasi library");
+
+  // --- Batch keamanan kripto/pairing -----------------------------------
+  // Sidik jari pairing: derivasi independen (domain + bytes kunci, 8 byte
+  // pertama hex berkelompok 4) harus sama dengan library; inilah nilai
+  // yang ditampilkan popup HP (RemoteControl.agentFingerprint) dan agent
+  // client saat menunggu persetujuan. Varian padding encoding tidak
+  // mengubahnya; ganti salah satu kunci mengubahnya.
+  const expectedPairFp = crypto
+    .createHash("sha256")
+    .update(Buffer.from("musehub-pairing-fingerprint-v1|", "utf8"))
+    .update(Buffer.from(keys.sign.publicKey, "base64url"))
+    .update(Buffer.from(keys.enc.publicKey, "base64url"))
+    .digest()
+    .subarray(0, 8)
+    .toString("hex")
+    .toUpperCase()
+    .replace(/(.{4})(?=.)/g, "$1-");
+  assert.match(expectedPairFp, /^[0-9A-F]{4}(-[0-9A-F]{4}){3}$/);
+  assert.equal(pairingFingerprint(keys.sign.publicKey, keys.enc.publicKey), expectedPairFp);
+  const padded = (s) => s + "=".repeat((4 - (s.length % 4)) % 4);
+  assert.equal(
+    pairingFingerprint(padded(keys.sign.publicKey), padded(keys.enc.publicKey)),
+    expectedPairFp,
+  );
+  assert.notEqual(
+    pairingFingerprint(keys.sign.publicKey, deviceEncKeys.pub),
+    expectedPairFp,
+  );
+  ok("sidik jari pairing sama di agent & popup HP (derivasi bytes kanonis)");
+
+  // Ikatan agentId<->kunci sign (dicek device di pair_request): agentId
+  // hanya sah untuk kunci sign-nya sendiri, bukan kunci penyerang yang
+  // mengaku memakai agentId agent yang sudah disetujui.
+  const attackerSignKeys = deviceKeypair();
+  const attackerEncKeys = deviceKeypair();
+  assert.equal(fingerprint(keys.sign.publicKey), keys.agentId);
+  assert.notEqual(fingerprint(attackerSignKeys.pub), keys.agentId);
+  ok("agentId terikat ke kunci sign (kunci lain tidak bisa mengaku)");
+
+  // Pesan sig2 pair_decision/revoke: builder agent == builder relay,
+  // tanda tangan device terverifikasi, dan mengubah kunci agent/nonce
+  // di dalamnya membuat verifikasi gagal (keputusan terikat kunci).
+  const decisionNonce = crypto.randomBytes(16).toString("base64url");
+  const decisionTs = Date.now();
+  const pairMsgArgs = {
+    deviceId, agentId: keys.agentId, approve: true, always: false,
+    agentSignPub: keys.sign.publicKey, agentEncPub: keys.enc.publicKey,
+    nonce: decisionNonce, ts: decisionTs,
+  };
+  assert.equal(pairDecisionMessage(pairMsgArgs), relay.pairDecisionMessage(pairMsgArgs));
+  assert.equal(
+    pairDecisionMessage(pairMsgArgs),
+    `pair_decision2|${deviceId}|${keys.agentId}|true|false|` +
+      `${keys.sign.publicKey}|${keys.enc.publicKey}|${decisionNonce}|${decisionTs}`,
+  );
+  const pairSig2 = deviceSign(deviceSignKeys.privObj, pairDecisionMessage(pairMsgArgs));
+  assert.equal(verifyString(deviceSignKeys.pub, pairSig2, pairDecisionMessage(pairMsgArgs)), true);
+  assert.equal(
+    verifyString(deviceSignKeys.pub, pairSig2,
+      pairDecisionMessage({ ...pairMsgArgs, agentEncPub: attackerEncKeys.pub })),
+    false,
+  );
+  assert.equal(
+    verifyString(deviceSignKeys.pub, pairSig2,
+      pairDecisionMessage({ ...pairMsgArgs, nonce: crypto.randomBytes(16).toString("base64url") })),
+    false,
+  );
+  const revokeMsgArgs = {
+    deviceId, agentId: keys.agentId,
+    agentSignPub: keys.sign.publicKey, agentEncPub: keys.enc.publicKey,
+    nonce: decisionNonce, ts: decisionTs,
+  };
+  assert.equal(revokeMessage(revokeMsgArgs), relay.revokeMessage(revokeMsgArgs));
+  const revokeSig2 = deviceSign(deviceSignKeys.privObj, revokeMessage(revokeMsgArgs));
+  assert.equal(verifyString(deviceSignKeys.pub, revokeSig2, revokeMessage(revokeMsgArgs)), true);
+  assert.equal(
+    verifyString(deviceSignKeys.pub, revokeSig2,
+      revokeMessage({ ...revokeMsgArgs, agentSignPub: attackerSignKeys.pub })),
+    false,
+  );
+  ok("sig2 pair_decision/revoke mengikat kunci agent + nonce (agent == relay)");
+
+  // Pin kunci device di agent: pairing pertama mem-pin, koneksi berikut
+  // dengan kunci sama lolos, substitusi kunci sign/enc oleh relay
+  // ditolak. Pairing lama tanpa pin mem-pin pada koneksi pertama
+  // (migrasi TOFU), tidak terkunci keluar.
+  assert.equal(checkDevicePin(null, deviceSignKeys.pub, deviceEncKeys.pub), "pin");
+  assert.equal(
+    checkDevicePin(
+      { signPub: deviceSignKeys.pub, encPub: deviceEncKeys.pub },
+      deviceSignKeys.pub, deviceEncKeys.pub,
+    ),
+    "ok",
+  );
+  assert.equal(
+    checkDevicePin(
+      { signPub: deviceSignKeys.pub, encPub: deviceEncKeys.pub },
+      attackerSignKeys.pub, deviceEncKeys.pub,
+    ),
+    "mismatch",
+  );
+  const pinTmp = fs.mkdtempSync(path.join(os.tmpdir(), "musehub-agent-pin-"));
+  try {
+    const pinLogs = [];
+    const mkAgent = () => new MuseHubAgent({
+      relayUrl: "https://relay.example.invalid",
+      deviceId, name: "selftest-pin", keyDir: pinTmp,
+      onLog: (m) => pinLogs.push(m),
+    });
+    // Koneksi pertama pairing lama (auth_ok, belum ada pin) -> pin TOFU.
+    const legacy = mkAgent();
+    assert.equal(legacy.pairingFingerprint,
+      pairingFingerprint(legacy.keys.sign.publicKey, legacy.keys.enc.publicKey));
+    legacy.finishAuth(deviceSignKeys.pub, deviceEncKeys.pub, true, "auth_ok");
+    assert.equal(legacy.connected, true);
+    assert.match(pinLogs.join("\n"), /TOFU/);
+    const savedKeys = JSON.parse(fs.readFileSync(path.join(pinTmp, "keys.json"), "utf8"));
+    assert.equal(savedKeys.devicePins[deviceId].signPub, deviceSignKeys.pub);
+    assert.equal(savedKeys.devicePins[deviceId].encPub, deviceEncKeys.pub);
+    assert.equal(savedKeys.devicePins[deviceId].fingerprint,
+      pairingFingerprint(deviceSignKeys.pub, deviceEncKeys.pub));
+    // Instance baru (restart) dengan kunci device sama -> lolos.
+    const again = mkAgent();
+    again.finishAuth(deviceSignKeys.pub, deviceEncKeys.pub, true, "auth_ok");
+    assert.equal(again.connected, true);
+    // Relay menyubstitusi kunci enc (MITM) atau sign -> ditolak.
+    const mitmEnc = mkAgent();
+    assert.throws(
+      () => mitmEnc.finishAuth(deviceSignKeys.pub, attackerEncKeys.pub, true, "auth_ok"),
+      /device_key_pin_mismatch/,
+    );
+    assert.equal(mitmEnc.connected, false);
+    const mitmSign = mkAgent();
+    assert.throws(
+      () => mitmSign.finishAuth(attackerSignKeys.pub, deviceEncKeys.pub, true, "pairing"),
+      /device_key_pin_mismatch/,
+    );
+    ok("pin kunci device: TOFU pairing lama, kunci sama lolos, substitusi ditolak");
+  } finally {
+    fs.rmSync(pinTmp, { recursive: true, force: true });
+  }
+
+  // Anti-replay + ikatan kunci di relay asli (Room, storage/socket mock):
+  // keputusan sig2 hanya berlaku untuk socket berkunci persis yang
+  // disetujui dan nonce-nya sekali pakai; replay untuk kunci penyerang
+  // di bawah agentId yang sama ditolak; revoke lama tidak mencabut
+  // pairing ulang berkunci baru; frame lama tanpa sig2 tetap diterima
+  // (migrasi app lama).
+  {
+    const store = new Map([
+      ["device", { signPub: deviceSignKeys.pub, encPub: deviceEncKeys.pub, registeredAt: 1 }],
+      ["agents", {}],
+    ]);
+    const sockets = [];
+    const room = new relay.Room({
+      storage: {
+        get: async (k) => store.get(k),
+        put: async (k, v) => { store.set(k, v); },
+      },
+      getWebSockets: () => sockets,
+    }, {});
+    const mockSocket = (state) => {
+      const ws = {
+        attachment: state, sent: [], closed: false,
+        deserializeAttachment() { return this.attachment; },
+        serializeAttachment(s) { this.attachment = s; },
+        send(m) { this.sent.push(JSON.parse(m)); },
+        close() { this.closed = true; },
+      };
+      sockets.push(ws);
+      return ws;
+    };
+    const deviceWs = mockSocket({
+      room: deviceId, role: "device", agentId: null,
+      signPub: deviceSignKeys.pub, encPub: deviceEncKeys.pub,
+      authed: true, pending: false,
+    });
+    const pendingWs = (signPub, encPub) => mockSocket({
+      room: deviceId, role: "agent", agentId: keys.agentId, name: "Milo",
+      signPub, encPub, authed: false, pending: true,
+    });
+    const decisionFrame = (signPub, encPub, nonce, ts) => ({
+      t: "pair_decision", agentId: keys.agentId, approve: true, always: true,
+      agentSignPub: signPub, agentEncPub: encPub,
+      decisionNonce: nonce, decisionTs: ts,
+      sig: deviceSign(deviceSignKeys.privObj,
+        `pair_decision|${deviceId}|${keys.agentId}|true|true`),
+      sig2: deviceSign(deviceSignKeys.privObj, pairDecisionMessage({
+        deviceId, agentId: keys.agentId, approve: true, always: true,
+        agentSignPub: signPub, agentEncPub: encPub, nonce, ts,
+      })),
+    });
+    const revokeFrame = (signPub, encPub, nonce, ts) => ({
+      t: "revoke_agent", agentId: keys.agentId,
+      agentSignPub: signPub, agentEncPub: encPub,
+      decisionNonce: nonce, decisionTs: ts,
+      sig: deviceSign(deviceSignKeys.privObj, `revoke_agent|${deviceId}|${keys.agentId}`),
+      sig2: deviceSign(deviceSignKeys.privObj, revokeMessage({
+        deviceId, agentId: keys.agentId,
+        agentSignPub: signPub, agentEncPub: encPub, nonce, ts,
+      })),
+    });
+    const lastError = () =>
+      [...deviceWs.sent].reverse().find((m) => m.t === "error")?.error;
+
+    // Persetujuan sah untuk kunci agent asli.
+    const legitPending = pendingWs(keys.sign.publicKey, keys.enc.publicKey);
+    const approveFrame = decisionFrame(
+      keys.sign.publicKey, keys.enc.publicKey,
+      crypto.randomBytes(16).toString("base64url"), Date.now(),
+    );
+    await room.handlePairDecision(deviceWs, deviceWs.attachment, approveFrame);
+    assert.equal(store.get("agents")[keys.agentId].signPub, keys.sign.publicKey);
+    assert.equal(legitPending.attachment.authed, true);
+    assert.equal(legitPending.sent.at(-1).t, "pair_result");
+
+    // Replay frame persetujuan yang sama untuk socket penyerang yang
+    // mengaku agentId sama dengan kunci berbeda -> ditolak, record utuh.
+    legitPending.attachment = { ...legitPending.attachment, authed: false };
+    const attackerPending = pendingWs(attackerSignKeys.pub, attackerEncKeys.pub);
+    await room.handlePairDecision(deviceWs, deviceWs.attachment, approveFrame);
+    assert.equal(lastError(), "replayed_decision");
+    assert.equal(attackerPending.attachment.authed, false);
+    assert.equal(store.get("agents")[keys.agentId].encPub, keys.enc.publicKey);
+
+    // Nonce segar tapi keputusan terikat kunci asli sedangkan socket
+    // pending berkunci penyerang -> agent_key_mismatch.
+    await room.handlePairDecision(deviceWs, deviceWs.attachment, decisionFrame(
+      keys.sign.publicKey, keys.enc.publicKey,
+      crypto.randomBytes(16).toString("base64url"), Date.now(),
+    ));
+    assert.equal(lastError(), "agent_key_mismatch");
+    assert.equal(attackerPending.attachment.authed, false);
+    attackerPending.attachment = { ...attackerPending.attachment, pending: false };
+
+    // Ts basi ditolak walau nonce belum pernah dipakai.
+    const stalePending = pendingWs(keys.sign.publicKey, keys.enc.publicKey);
+    await room.handlePairDecision(deviceWs, deviceWs.attachment, decisionFrame(
+      keys.sign.publicKey, keys.enc.publicKey,
+      crypto.randomBytes(16).toString("base64url"), Date.now() - 60 * 60 * 1000,
+    ));
+    assert.equal(lastError(), "replayed_decision");
+    stalePending.attachment = { ...stalePending.attachment, pending: false };
+
+    // Revoke sah terikat kunci asli -> record hilang.
+    const revoke = revokeFrame(
+      keys.sign.publicKey, keys.enc.publicKey,
+      crypto.randomBytes(16).toString("base64url"), Date.now(),
+    );
+    await room.handleRevoke(deviceWs, deviceWs.attachment, revoke);
+    assert.equal(store.get("agents")[keys.agentId], undefined);
+
+    // Agent pairing ulang dengan kunci baru (record baru di bawah
+    // agentId yang sama untuk keperluan uji), lalu revoke lama
+    // di-replay -> ditolak nonce, record baru utuh.
+    store.get("agents")[keys.agentId] = {
+      name: "Milo", signPub: attackerSignKeys.pub,
+      encPub: attackerEncKeys.pub, always: true, approvedAt: Date.now(),
+    };
+    await room.handleRevoke(deviceWs, deviceWs.attachment, revoke);
+    assert.equal(lastError(), "replayed_decision");
+    assert.equal(store.get("agents")[keys.agentId].signPub, attackerSignKeys.pub);
+    // Revoke segar tapi terikat kunci lama -> mismatch, record utuh.
+    await room.handleRevoke(deviceWs, deviceWs.attachment, revokeFrame(
+      keys.sign.publicKey, keys.enc.publicKey,
+      crypto.randomBytes(16).toString("base64url"), Date.now(),
+    ));
+    assert.equal(lastError(), "agent_key_mismatch");
+    assert.equal(store.get("agents")[keys.agentId].signPub, attackerSignKeys.pub);
+
+    // Migrasi: frame lama tanpa sig2 (app lama) tetap diterima relay.
+    delete store.get("agents")[keys.agentId];
+    const legacyPending = pendingWs(keys.sign.publicKey, keys.enc.publicKey);
+    await room.handlePairDecision(deviceWs, deviceWs.attachment, {
+      t: "pair_decision", agentId: keys.agentId, approve: true, always: false,
+      sig: deviceSign(deviceSignKeys.privObj,
+        `pair_decision|${deviceId}|${keys.agentId}|true|false`),
+    });
+    assert.equal(legacyPending.attachment.authed, true);
+    assert.equal(store.get("agents")[keys.agentId].signPub, keys.sign.publicKey);
+    ok("relay: sig2 terikat kunci, nonce anti-replay, frame lama tetap jalan");
+  }
 
   // ECDH + HKDF: both sides derive the identical AES key.
   const agentKey = deriveSharedKey(keys.enc.privateKey, deviceEncKeys.pub, deviceId, keys.agentId);
@@ -944,6 +1233,182 @@ try {
     ok("ketik-untuk-fokus: karakter pertama masuk, dialog/input lain aman, tanpa polling");
   }
 
+
+  // --- ACL slot + elText sensitif + guard pembayaran (Batch 1) ---
+  {
+    const remoteKt = fs.readFileSync(
+      new URL("../app/src/main/java/com/example/musehub/RemoteControl.kt", import.meta.url), "utf8");
+    const mainKt = fs.readFileSync(
+      new URL("../app/src/main/java/com/example/musehub/MainActivity.kt", import.meta.url), "utf8");
+    // ACL: penetapan persisten, migrasi nama dikenal, prompt pertama kali,
+    // snapshot/status/popup hanya slot sendiri, slot user tidak bocor.
+    for (const needle of [
+      '"milo" to 1, "piw" to 2, "teddy" to 3, "abeng" to 4',
+      "checkSlotAcl(agent, accountId, deadline)",
+      "checkSlotAcl(agent, onlyAccount, deadline)",
+      "Hub.accounts.filter { it.id == assigned }",
+      '.put("assignedSlot", resolveAssignedSlot(agent) ?: JSONObject.NULL)',
+      "slot_unassigned:", "fun setAgentSlot(agentId: String, slot: Int)",
+      "remote_last_work_", 'payload.put("approvedToken", token)',
+      "approval_stale:",
+    ]) assert.ok(remoteKt.includes(needle), `ACL/guard native: ${needle}`);
+    assert.ok(!remoteKt.includes('"visibleAccountId"'),
+      "slot yang dilihat user tidak dikirim ke agent");
+    assert.ok(!remoteKt.includes('"currentAccountId"'),
+      "slot aktif user tidak dikirim ke agent");
+    for (const needle of [
+      "showSlotAssignDialog", "showAgentSlotPicker", "onSlotAssignRequest",
+      "RemoteControl.setAgentSlot(agentId, slot)",
+    ]) assert.ok(mainKt.includes(needle), `UI slot: ${needle}`);
+
+    // Guard JS persis dari RemoteControl.kt di DOM palsu minimal.
+    const guardJs = extractBetween(
+      "// PAY_SENSITIVE_GUARD_BEGIN", "// PAY_SENSITIVE_GUARD_END");
+    function fakeEl(o = {}) {
+      const el = {
+        tagName: o.tag || "BUTTON", type: o.type || "", value: o.value || "",
+        name: o.name || "", id: o.id || "", className: o.cls || "",
+        form: o.form || null, children: o.children || [], removed: false,
+        href: (o.attrs && o.attrs.href) || "",
+        _attrs: o.attrs || {}, _text: o.text || "",
+        getAttribute(k) { return k in this._attrs ? this._attrs[k] : null; },
+        closest(sel) {
+          if (sel === "form") return this.form;
+          if (sel.includes("a[href]")) return this._attrs.href ? this : null;
+          return null;
+        },
+        contains(other) { return other === this || this.children.includes(other); },
+        querySelector(sel) {
+          return this.children.find((c) => sel.includes("img")
+            ? c.tagName === "IMG"
+            : ["INPUT", "TEXTAREA", "SELECT"].includes(c.tagName)) || null;
+        },
+        querySelectorAll(sel) {
+          return this.children.filter((c) => sel === "input"
+            ? c.tagName === "INPUT"
+            : ["INPUT", "TEXTAREA", "SELECT"].includes(c.tagName));
+        },
+        cloneNode() {
+          const kids = this.children.map((c) => fakeEl({
+            tag: c.tagName, type: c.type, value: c.value, name: c.name,
+            id: c.id, attrs: c._attrs, text: c._text,
+          }));
+          const copy = fakeEl({ tag: this.tagName, text: this._text, children: kids });
+          kids.forEach((k) => { k.remove = () => { k.removed = true; }; });
+          return copy;
+        },
+        remove() { this.removed = true; },
+      };
+      Object.defineProperty(el, "innerText", {
+        get() {
+          return [this._text, ...this.children.filter((c) => !c.removed)
+            .map((c) => c.value || c._text)].filter(Boolean).join(" ");
+        },
+      });
+      Object.defineProperty(el, "textContent", { get() { return this.innerText; } });
+      return el;
+    }
+    const sandbox = {
+      A: { cmd: "click", allowShopee: false },
+      window: {}, location: { href: "https://contoh.test/checkout" },
+      clean: fakeClean, URL, console, Date, Math,
+    };
+    sandbox.window = sandbox;
+    vm.createContext(sandbox);
+    const guard = vm.runInContext(
+      `${guardJs}\n({ elText, safeText, isSensitiveField, payLabelReason,
+        guardClickable, guardFill, consumePayApproval })`, sandbox);
+
+    // elText tidak pernah mengembalikan value field isian.
+    assert.equal(guard.elText(fakeEl({ tag: "INPUT", type: "password", value: "rahasia123" })), "");
+    assert.equal(guard.elText(fakeEl({
+      tag: "INPUT", type: "text", name: "otp", value: "123456",
+      attrs: { placeholder: "Kode OTP" },
+    })), "Kode OTP");
+    assert.equal(guard.elText(fakeEl({ tag: "INPUT", type: "text", value: "isi bebas" })), "");
+    assert.equal(guard.elText(fakeEl({ tag: "TEXTAREA", name: "pin", value: "9999" })), "");
+    assert.equal(guard.elText(fakeEl({ tag: "SELECT", value: "terpilih" })), "");
+    // Value tombol tetap label (perlu untuk guard + semantik).
+    assert.equal(guard.elText(fakeEl({ tag: "INPUT", type: "submit", value: "Bayar" })), "Bayar");
+    // Kontainer berisi field sensitif: value tidak ikut teks kontainer.
+    const otpField = fakeEl({ tag: "INPUT", type: "text", name: "otp", value: "654321" });
+    const wrap = fakeEl({ tag: "DIV", text: "Masukkan kode", children: [otpField] });
+    assert.ok(!guard.elText(wrap).includes("654321"), "OTP tidak bocor lewat kontainer");
+    assert.ok(guard.elText(wrap).includes("Masukkan kode"));
+    assert.equal(guard.isSensitiveField(fakeEl({
+      tag: "INPUT", attrs: { autocomplete: "one-time-code" } })), true);
+    assert.equal(guard.isSensitiveField(fakeEl({
+      tag: "INPUT", attrs: { autocomplete: "cc-number" } })), true);
+    assert.equal(guard.isSensitiveField(fakeEl({ tag: "INPUT", name: "email" })), false);
+    const otpBox = fakeEl({ tag: "DIV", text: "135790", attrs: { "aria-label": "Kode OTP" } });
+    otpBox.isContentEditable = true;
+    assert.equal(guard.elText(otpBox), "Kode OTP", "isi kotak OTP contenteditable tidak bocor");
+
+    // Label pembayaran diperluas; halaman informasi tidak kena.
+    for (const label of ["Bayar", "Bayar Rp50.000", "Beli Sekarang",
+      "Lanjut Pembayaran", "Lanjut ke pembayaran", "Checkout", "Pay now"]) {
+      assert.ok(guard.payLabelReason(label), `label wajib approval: ${label}`);
+    }
+    for (const label of ["Metode pembayaran", "Cara bayar", "Lanjut", "Kembali", ""]) {
+      assert.equal(guard.payLabelReason(label), null, `label bebas: ${label}`);
+    }
+    const tokenOf = (err) => {
+      const m = String(err).match(/\[mhpay:([A-Za-z0-9_-]+)\]/);
+      assert.ok(m, `approval_required bertoken: ${err}`);
+      return m[1];
+    };
+    // Tombol teks, tombol ikon, submit generik di form pembayaran.
+    assert.ok(tokenOf(guard.guardClickable(fakeEl({ text: "Bayar" }))));
+    assert.ok(tokenOf(guard.guardClickable(fakeEl({ cls: "btn-pay-now" }))));
+    assert.ok(tokenOf(guard.guardClickable(fakeEl({ attrs: { "data-testid": "checkout-btn" } }))));
+    const payForm = fakeEl({ tag: "FORM", text: "Pembayaran Total Rp50.000" });
+    const genericSubmit = fakeEl({ text: "Lanjut", form: payForm });
+    payForm.children = [genericSubmit];
+    assert.ok(tokenOf(guard.guardClickable(genericSubmit)),
+      "submit generik form pembayaran wajib approval");
+    const loginForm = fakeEl({ tag: "FORM", text: "Masuk Email Kata sandi" });
+    assert.equal(guard.guardClickable(fakeEl({ text: "Lanjut", form: loginForm })), null);
+    assert.equal(guard.guardClickable(fakeEl({ text: "Lanjut" })), null);
+    assert.match(guard.guardClickable(fakeEl({
+      tag: "A", text: "Buka", attrs: { href: "https://shopee.co.id/x" },
+    })), /forbidden: tautan ke domain Shopee/);
+
+    // Anti-TOCTOU: token hanya untuk elemen+label+URL persis, sekali pakai.
+    const payBtn = fakeEl({ text: "Bayar Rp50.000" });
+    const token = tokenOf(guard.guardClickable(payBtn));
+    sandbox.A.approvedToken = token;
+    assert.equal(guard.guardClickable(payBtn), null, "elemen persis lolos");
+    payBtn._text = "Bayar Rp60.000";
+    assert.ok(tokenOf(guard.guardClickable(payBtn)),
+      "label berubah setelah approval = approval batal");
+    payBtn._text = "Bayar Rp50.000";
+    const token2 = tokenOf(guard.guardClickable(payBtn));
+    sandbox.A.approvedToken = token2;
+    assert.ok(tokenOf(guard.guardClickable(fakeEl({ text: "Bayar Rp50.000" }))),
+      "elemen lain label sama tidak ikut ter-approve");
+    sandbox.A.approvedToken = tokenOf(guard.guardClickable(payBtn));
+    guard.consumePayApproval();
+    assert.ok(tokenOf(guard.guardClickable(payBtn)), "token sekali pakai");
+    sandbox.A.approvedToken = tokenOf(guard.guardClickable(payBtn));
+    sandbox.location.href = "https://contoh.test/lain";
+    assert.ok(tokenOf(guard.guardClickable(payBtn)), "URL berubah = approval batal");
+    sandbox.location.href = "https://contoh.test/checkout";
+    delete sandbox.A.approvedToken;
+
+    // Isi kartu / submit form pembayaran satu approval; password bebas.
+    sandbox.A.cmd = "type";
+    assert.ok(tokenOf(guard.guardFill(fakeEl({
+      tag: "INPUT", attrs: { autocomplete: "cc-number" } }), false)));
+    assert.ok(tokenOf(guard.guardFill(fakeEl({
+      tag: "INPUT", name: "alamat", form: payForm }), true)),
+      "submit generik form pembayaran via type wajib approval");
+    assert.equal(guard.guardFill(fakeEl({
+      tag: "INPUT", name: "alamat", form: payForm }), false), null);
+    assert.equal(guard.guardFill(fakeEl({
+      tag: "INPUT", type: "password", form: loginForm }), true), null,
+      "password di form login tetap bebas diisi+submit");
+    ok("ACL slot, elText sensitif, guard bayar ikon/submit, token anti-TOCTOU");
+  }
 
   console.log(`\nSELFTEST LULUS (${passed} grup pemeriksaan)`);
 } finally {

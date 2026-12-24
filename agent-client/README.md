@@ -302,6 +302,23 @@ hasil tetap terenkripsi end-to-end lewat relay (relay tidak diubah).
   Pair decision: `"pair_decision|<deviceId>|<agentId>|<approve>|<always>"`
   dengan `<approve>`/`<always>` string `"true"`/`"false"`.
   Revoke: `"revoke_agent|<deviceId>|<agentId>"`.
+  Keduanya juga membawa `sig2` yang mengikat kunci agent + nonce sekali
+  pakai + ts anti-replay:
+  `"pair_decision2|<deviceId>|<agentId>|<approve>|<always>|<agentSignPub>|<agentEncPub>|<nonce>|<ts>"`
+  dan `"revoke_agent2|<deviceId>|<agentId>|<agentSignPub>|<agentEncPub>|<nonce>|<ts>"`
+  (field frame: `agentSignPub`, `agentEncPub`, `decisionNonce`,
+  `decisionTs`, `sig2`). Relay baru memverifikasi `sig2` bila ada dan
+  menolak nonce ulangan/ts basi/kunci tidak cocok; tanda tangan lama
+  tetap dikirim agar relay lama tetap jalan selama rollout.
+- Device menolak `pair_request` yang `agentId`-nya bukan sidik jari
+  kunci sign-nya. Agent mem-pin kunci sign+enc device per `deviceId`
+  di `keys.json` (`devicePins`) saat pairing — pairing lama tanpa pin
+  mem-pin pada koneksi pertama setelah upgrade (TOFU, sidik jari device
+  dicatat di log) — dan menolak koneksi bila relay mengirim kunci
+  device berbeda. Sidik jari pairing (popup HP = yang ditampilkan
+  agent saat menunggu): 8 byte pertama
+  `sha256("musehub-pairing-fingerprint-v1|" || signPubBytes || encPubBytes)`,
+  hex huruf besar berkelompok 4.
 - Pesan: `{t:"msg", to:"device"|<agentId>, iv, ct}`; relay menambahkan
   `from` (`"device"` atau agentId) saat meneruskan.
   Kunci AES-256-GCM = HKDF-SHA256(ikm = ECDH shared secret 32 byte,
