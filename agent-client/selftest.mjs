@@ -703,6 +703,17 @@ try {
     assert.ok(mainKt.includes("lampiran terkirim/dihapus"), "chip hilang saat terkirim/dihapus");
     assert.ok(mainKt.includes("uris.size != 1"), "multi-file tidak diganggu chip");
     assert.ok(hubKt.includes("__mhAttachmentCount"), "hitung lampiran untuk chip");
+    // Chip tidak boleh mengganggu ngetik: jauh dari typing box/keyboard,
+    // tidak mencuri fokus, hierarki view tidak disentuh tiap poll.
+    assert.ok(mainKt.includes("Gravity.CENTER_VERTICAL or Gravity.START"),
+      "chip di tepi kiri tengah, bukan di atas typing box");
+    assert.ok(!mainKt.includes("bottomMargin = dp(208)"),
+      "posisi bawah lama yang menutupi typing box sudah hilang");
+    assert.ok(mainKt.includes("isFocusable = false") &&
+      mainKt.includes("isFocusableInTouchMode = false"),
+      "chip tidak mencuri fokus textarea");
+    assert.ok(mainKt.includes("cropChip.visibility != target"),
+      "bringChildToFront hanya saat visibilitas berubah");
     assert.ok(hubKt.includes("__mhCropBegin") && hubKt.includes("__mhCropChunk"),
       "bytes hasil crop chunked");
     assert.ok(hubKt.includes("cropReplaceResult"), "hasil ganti lampiran via token");

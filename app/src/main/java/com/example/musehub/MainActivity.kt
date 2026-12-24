@@ -371,15 +371,24 @@ class MainActivity : Activity() {
             textSize = 13f
             typeface = android.graphics.Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            setPadding(dp(14), dp(8), dp(14), dp(8))
+            setPadding(dp(12), dp(7), dp(12), dp(7))
             elevation = dp(6).toFloat()
+            // Chip tidak boleh mencuri fokus dari textarea WebView.
+            isFocusable = false
+            isFocusableInTouchMode = false
             setOnClickListener { onCropChipClicked() }
         }
         styleCropChip()
+        // Di tepi kiri tengah layar, jauh dari typing box dan keyboard:
+        // posisi bawah lama (208dp dari bawah container) mendarat tepat
+        // di atas typing box saat keyboard terbuka (adjustResize
+        // menyusutkan container), sehingga menutupi area ketik dan
+        // membuat ngetik susah selama chip tampil.
         container.addView(
             cropChip,
-            FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.START)
-                .apply { bottomMargin = dp(208); marginStart = dp(16) }
+            FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT,
+                Gravity.CENTER_VERTICAL or Gravity.START)
+                .apply { marginStart = dp(8) }
         )
 
         root.addView(header, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
@@ -715,8 +724,14 @@ class MainActivity : Activity() {
         if (!::cropChip.isInitialized) return
         val show = pendingCrop != null && pendingCrop!!.accountId == currentId &&
             viewingWorkId == -1
-        cropChip.visibility = if (show) View.VISIBLE else View.GONE
-        if (show) container.bringChildToFront(cropChip)
+        val target = if (show) View.VISIBLE else View.GONE
+        // Hanya sentuh hierarki view saat berubah: bringChildToFront di
+        // tiap poll (1,5 dtk) memicu layout berulang di atas WebView
+        // yang sedang dipakai mengetik.
+        if (cropChip.visibility != target) {
+            cropChip.visibility = target
+            if (show) container.bringChildToFront(cropChip)
+        }
     }
 
     private fun clearPendingCrop(reason: String) {
@@ -753,7 +768,7 @@ class MainActivity : Activity() {
                     }
                 }
                 updateCropChipVisibility()
-                cropPollHandler.postDelayed(cropPoll, 1_500L)
+                cropPollHandler.postDelayed(cropPoll, 3_000L)
             }
         }
     }
@@ -830,7 +845,7 @@ class MainActivity : Activity() {
                         "chip tampil akun=$accountId bytes=${bytes.size} mime=$mime")
                     updateCropChipVisibility()
                     cropPollHandler.removeCallbacks(cropPoll)
-                    cropPollHandler.postDelayed(cropPoll, 1_500L)
+                    cropPollHandler.postDelayed(cropPoll, 3_000L)
                 }
             } catch (e: Exception) {
                 android.util.Log.d("MuseHubCrop", "salinan cache error: ${e.message}")
