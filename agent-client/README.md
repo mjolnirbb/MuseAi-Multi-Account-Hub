@@ -278,9 +278,11 @@ dan agent tidak bisa mem-bypass-nya:
 - **password, OTP, dan CAPTCHA boleh** diisi/diselesaikan agent langsung
   (kebijakan user); nilai password tetap tidak pernah dikembalikan lewat
   `dom`/`read_text`;
-- akses **Shopee** untuk agent/slot selain Milo di slot 1 (Milo di slot 1
-  boleh mengoperasikan Shopee untuk Shopee Affiliate; batas
-  approval pembayaran tetap berlaku untuknya).
+- akses **Shopee** untuk agent/slot yang tidak berizin. Yang berizin di
+  slot kerjanya sendiri: Milo slot 1, dan Bodhi slot 5 setelah user
+  mengizinkannya sekali lewat dialog "Izin Shopee agent" di HP (izin
+  terikat agentId/kunci pairing, bukan nama; bisa dicabut di pengaturan
+  Kendali). Batas approval pembayaran tetap berlaku untuk agent berizin.
 
 Untuk hal-hal itu user harus melakukannya sendiri di HP. Agent sebaiknya
 berhenti dan meminta user, bukan mencoba mengakali.

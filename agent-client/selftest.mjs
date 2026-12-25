@@ -1243,7 +1243,7 @@ try {
     // ACL: penetapan persisten, migrasi nama dikenal, prompt pertama kali,
     // snapshot/status/popup hanya slot sendiri, slot user tidak bocor.
     for (const needle of [
-      '"milo" to 1, "piw" to 2, "teddy" to 3, "abeng" to 4',
+      '"milo" to 1, "piw" to 2, "teddy" to 3, "abeng" to 4, "bodhi" to 5',
       "checkSlotAcl(agent, accountId, deadline)",
       "checkSlotAcl(agent, onlyAccount, deadline)",
       "Hub.accounts.filter { it.id == assigned }",
@@ -1260,6 +1260,19 @@ try {
       "showSlotAssignDialog", "showAgentSlotPicker", "onSlotAssignRequest",
       "RemoteControl.setAgentSlot(agentId, slot)",
     ]) assert.ok(mainKt.includes(needle), `UI slot: ${needle}`);
+    // Izin Shopee per agent: Milo ter-pin, Bodhi slot 5 lewat dialog
+    // sekali di HP, izin terikat agentId dan persisten, lain diblokir.
+    for (const needle of [
+      "SHOPEE_GRANT_SLOT = 5", "fun setAgentShopee(agentId: String, allowed: Boolean)",
+      "agent.shopeeAllowed && resolveAssignedSlot(agent) == accountId",
+      'optBoolean("shopee", false)', 'put("shopee", true)',
+      "requireShopee(agent, t.accountId, deadline)",
+      "onShopeeGrantRequest", "agentFingerprint(agent.signPub, agent.encPub)",
+    ]) assert.ok(remoteKt.includes(needle), `izin Shopee native: ${needle}`);
+    for (const needle of [
+      "showShopeeGrantDialog", "onShopeeGrantRequest",
+      "RemoteControl.setAgentShopee(agent.agentId, now)",
+    ]) assert.ok(mainKt.includes(needle), `UI izin Shopee: ${needle}`);
 
     // Guard JS persis dari RemoteControl.kt di DOM palsu minimal.
     const guardJs = extractBetween(

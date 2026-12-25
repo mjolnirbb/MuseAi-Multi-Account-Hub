@@ -69,8 +69,9 @@ Prinsip yang disetujui user:
 - Kebijakan ditegakkan di app (lihat 4.5): agent boleh mengisi
   password/OTP dan menyelesaikan CAPTCHA langsung; checkout/pembayaran
   wajib persetujuan user lewat dialog di HP dulu. Domain Shopee hanya
-  boleh dioperasikan agent Milo di
-  slot 1 untuk mengelola Shopee Affiliate; agent/slot lain tetap ditolak.
+  boleh dioperasikan agent berizin di slot kerjanya sendiri (Milo
+  slot 1; Bodhi slot 5 setelah izin user di HP); agent/slot lain tetap
+  ditolak.
   Keamanan tidak berubah oleh mode
   background: izin per agent+fingerprint, switch on/off total, dan
   enkripsi end-to-end lewat relay tetap sama; relay tidak diubah.
@@ -188,7 +189,7 @@ Mode background tidak mengubah protokol/relay (1.3) maupun keamanan
 
 - **Slot kerja per agent (ACL).** Tiap agent approved hanya boleh
   mengoperasikan slot yang **ditetapkan user** untuknya (Milo slot 1,
-  agent lain slot masing-masing; Shopee tetap hanya Milo di slot 1).
+  agent lain slot masing-masing; Shopee hanya agent berizin di slotnya).
   `switch_account {"accountId":N}` memilih slot kerja background agent
   itu sendiri — **bukan** memindah slot yang dilihat user — dan ditolak
   `forbidden` bila N bukan slot penetapannya; `accountId` eksplisit pada
@@ -544,12 +545,20 @@ perlu dipercaya untuk menegakkannya:
   background; dialog tampil saat app dibuka). Satu persetujuan hanya
   untuk satu aksi itu; ditolak/ditutup/timeout 120 detik berarti aksi
   batal dan agent menerima error `approval_denied`.
-- **Domain Shopee hanya untuk Milo slot 1** — agent bernama Milo yang
-  bekerja di slot akun 1 boleh membuka/mengoperasikan domain Shopee untuk
-  mengelola Shopee Affiliate. Agent lain, atau Milo di slot lain, tetap
+- **Domain Shopee hanya untuk agent berizin di slotnya** — Milo
+  (nama + agentId pairing ter-pin) di slot 1 boleh membuka/
+  mengoperasikan domain Shopee untuk mengelola Shopee Affiliate.
+  Bodhi di slot 5 juga boleh, setelah user mengizinkannya sekali di HP:
+  percobaan Shopee pertamanya memicu dialog "Izin Shopee agent" berisi
+  sidik jari pairing untuk dicocokkan; persetujuan menyimpan izin
+  terikat agentId/kunci pairing-nya (bukan nama, jadi agent palsu
+  bernama Bodhi tidak lolos), dan izin bisa dicabut kapan pun lewat
+  tekan lama switch Kendali > Agent yang diizinkan > tombol
+  **Shopee: Ya/Tidak** (tombol yang sama bisa memberi izin ke agent
+  lain di slot penetapannya bila user mau). Agent/slot lain tetap
   ditolak app dan URL/judul Shopee-nya disamarkan di status/popup_list,
   supaya akses Shopee tidak tercampur antar-agent/slot. Batas
-  approval pembayaran di atas tetap berlaku juga untuk Milo.
+  approval pembayaran di atas tetap berlaku juga untuk agent berizin.
 
 Perintah yang melanggar batas ditolak dengan hasil error ke agent, bukan
 dieksekusi sebagian.

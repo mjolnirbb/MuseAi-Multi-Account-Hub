@@ -111,9 +111,11 @@ import javax.net.ssl.SSLSocketFactory
  *   submit form pembayaran, isi field kartu) TIDAK boleh langsung: app
  *   meminta persetujuan user lewat dialog di HP dulu (satu persetujuan =
  *   satu aksi, timeout 120 dtk = ditolak). Domain Shopee hanya
- *   boleh dioperasikan agent Milo di slot kerjanya sendiri (akun 1) untuk
- *   mengelola Shopee Affiliate; agent/slot lain tetap ditolak dan URL
- *   Shopee-nya disamarkan, supaya tidak tercampur antar-agent.
+ *   boleh dioperasikan agent yang diizinkan user di slot kerjanya
+ *   sendiri: Milo (slot 1, agentId ter-pin) dan agent lain yang izin
+ *   Shopee-nya diberikan user di HP (terikat agentId pairing, mis.
+ *   Bodhi slot 5); agent/slot lain tetap ditolak dan URL Shopee-nya
+ *   disamarkan, supaya tidak tercampur antar-agent.
  */
 object RemoteControl {
     private const val TAG = "RemoteControl"
@@ -131,18 +133,26 @@ object RemoteControl {
     const val WORK_AUTO_CLOSE_MS = 20 * 60_000L
     private const val WORK_IDLE_CHECK_MS = 60_000L
     private const val CMD_TIMEOUT_MS = 30_000L
-    /** Shopee Affiliate hanya untuk Milo di slot 1; agent/slot lain tetap
-     *  diblokir. Nama saja tidak cukup: agentId (sidik jari kunci agent
-     *  yang sudah di-pairing) juga harus cocok, supaya agent lain tidak
-     *  bisa mengaku bernama Milo. */
+    /** Shopee hanya untuk agent berizin di slot kerjanya sendiri.
+     *  Milo ter-pin permanen (nama + agentId pairing + slot 1). Agent
+     *  lain (keputusan Jasa: Bodhi slot 5) mendapat izin lewat dialog
+     *  persetujuan sekali di HP atau tombol Shopee di pengaturan
+     *  Kendali; izin tersimpan terikat agentId (sidik jari kunci
+     *  pairing), bukan nama, jadi agent palsu bernama sama tidak lolos.
+     *  Agent/slot lain tetap diblokir dan URL-nya disamarkan. */
     private const val SHOPEE_AGENT_NAME = "Milo"
     private const val SHOPEE_AGENT_ID = "8LYXcdpBWXTNXljc"
     private const val SHOPEE_ACCOUNT_ID = 1
+    /** Agent yang boleh meminta izin Shopee lewat dialog pertama kali:
+     *  nama Bodhi yang slot penetapannya 5. Dialog menampilkan sidik
+     *  jari pairing untuk dicocokkan user sebelum izin terikat. */
+    private const val SHOPEE_GRANT_NAME = "bodhi"
+    private const val SHOPEE_GRANT_SLOT = 5
     /** Penetapan slot bawaan agent yang dikenal (migrasi pairing lama
      *  yang belum punya penetapan tersimpan). User bisa mengubahnya di
      *  pengaturan Kendali; penetapan tersimpan selalu menang. */
     private val KNOWN_AGENT_SLOTS = mapOf(
-        "milo" to 1, "piw" to 2, "teddy" to 3, "abeng" to 4
+        "milo" to 1, "piw" to 2, "teddy" to 3, "abeng" to 4, "bodhi" to 5
     )
     private const val MAX_WS_MESSAGE = 2 * 1024 * 1024
     // --- Jembatan file dua arah (upload agent->halaman, download halaman->HP).
@@ -166,7 +176,8 @@ object RemoteControl {
 
     data class AgentInfo(
         val agentId: String, val name: String, val always: Boolean,
-        val expiresAt: Long, val assignedSlot: Int?
+        val expiresAt: Long, val assignedSlot: Int?,
+        val shopeeAllowed: Boolean
     )
 
     /** Keadaan aktivitas agent untuk pill melayang di UI. */
@@ -185,7 +196,10 @@ object RemoteControl {
         // Slot kerja yang ditetapkan user (ACL); null = belum ditetapkan
         // (pairing lama/agent baru tak dikenal -> user diminta menetapkan
         // saat pertama kali agent mencoba beroperasi, bukan terkunci).
-        var assignedSlot: Int? = null
+        var assignedSlot: Int? = null,
+        // Izin mengoperasikan domain Shopee di slot penetapannya,
+        // diberikan user di HP dan terikat agentId record ini.
+        var shopeeAllowed: Boolean = false
     )
 
     private class PendingPair(
@@ -228,6 +242,14 @@ object RemoteControl {
         val agentId: String, val agentName: String, val respond: (Int?) -> Unit
     )
     @Volatile private var pendingSlotAssignment: SlotAssignment? = null
+    /** Dialog izin Shopee pertama kali: (agentId, nama, slot, sidik jari, jawab). */
+    var onShopeeGrantRequest: ((String, String, Int, String, (Boolean) -> Unit) -> Unit)? = null
+
+    data class ShopeeGrant(
+        val agentId: String, val agentName: String, val accountId: Int,
+        val fingerprint: String, val respond: (Boolean) -> Unit
+    )
+    @Volatile private var pendingShopeeGrant: ShopeeGrant? = null
     /** Dipanggil tiap aktivitas/pause agent berubah; UI memperbarui pill. */
     var onActivityChanged: (() -> Unit)? = null
     /**
@@ -376,6 +398,15 @@ object RemoteControl {
                     slotCb(pendingSlot.agentId, pendingSlot.agentName, pendingSlot.respond)
                 }
             }
+            val pendingGrant = pendingShopeeGrant
+            val grantCb = onShopeeGrantRequest
+            if (pendingGrant != null && grantCb != null) {
+                mainHandler.post {
+                    grantCb(pendingGrant.agentId, pendingGrant.agentName,
+                        pendingGrant.accountId, pendingGrant.fingerprint,
+                        pendingGrant.respond)
+                }
+            }
         }
     }
 
@@ -462,7 +493,8 @@ object RemoteControl {
             .sortedBy { it.name.lowercase() }
             .map {
                 AgentInfo(it.agentId, it.name, it.always, it.expiresAt,
-                    resolveAssignedSlot(it))
+                    resolveAssignedSlot(it),
+                    it.shopeeAllowed || it.agentId == SHOPEE_AGENT_ID)
             }
     }
 
@@ -492,7 +524,8 @@ object RemoteControl {
                     // Pairing lama tanpa "slot": null, dimigrasi malas
                     // oleh resolveAssignedSlot (nama dikenal/slot kerja
                     // tercatat) atau diminta ke user saat pertama operasi.
-                    assignedSlot = if (slot > 0) slot else null
+                    assignedSlot = if (slot > 0) slot else null,
+                    shopeeAllowed = o.optBoolean("shopee", false)
                 )
                 // Record sah selalu agentId == sidik jari kunci sign-nya;
                 // yang tidak cocok (mis. hasil substitusi sebelum upgrade)
@@ -516,6 +549,7 @@ object RemoteControl {
                     .put("agentId", it.agentId).put("name", it.name)
                     .put("signPub", it.signPub).put("encPub", it.encPub)
                     .apply { it.assignedSlot?.let { slot -> put("slot", slot) } }
+                    .apply { if (it.shopeeAllowed) put("shopee", true) }
             )
         }
         prefs().edit().putString("remote_agents", arr.toString()).commit()
@@ -1522,12 +1556,75 @@ object RemoteControl {
     }
 
     private fun canUseShopee(agent: AgentRecord, accountId: Int): Boolean =
-        accountId == SHOPEE_ACCOUNT_ID &&
+        (accountId == SHOPEE_ACCOUNT_ID &&
             agent.agentId == SHOPEE_AGENT_ID &&
-            agent.name.equals(SHOPEE_AGENT_NAME, ignoreCase = true)
+            agent.name.equals(SHOPEE_AGENT_NAME, ignoreCase = true)) ||
+            (agent.shopeeAllowed && resolveAssignedSlot(agent) == accountId)
+
+    /** User memberi/mencabut izin Shopee agent dari pengaturan Kendali.
+     *  Izin terikat agentId record (kunci pairing), bukan nama. */
+    fun setAgentShopee(agentId: String, allowed: Boolean): Boolean {
+        val agent = agents[agentId] ?: return false
+        agent.shopeeAllowed = allowed
+        if (agent.always) persistAgents()
+        Log.i(TAG, "izin Shopee agent ${agent.name} = $allowed (oleh user)")
+        return true
+    }
+
+    /**
+     * Pastikan agent boleh Shopee di slot ini. Bodhi slot 5 yang belum
+     * berizin memicu dialog persetujuan sekali di HP (sidik jari pairing
+     * ditampilkan); setuju = izin tersimpan terikat agentId-nya, tolak/
+     * timeout = tetap diblokir. Agent lain langsung ditolak.
+     */
+    private fun requireShopee(agent: AgentRecord, accountId: Int, deadline: Long) {
+        if (canUseShopee(agent, accountId)) return
+        val eligible = accountId == SHOPEE_GRANT_SLOT &&
+            resolveAssignedSlot(agent) == SHOPEE_GRANT_SLOT &&
+            agent.name.trim().lowercase().startsWith(SHOPEE_GRANT_NAME)
+        if (!eligible) {
+            fail("forbidden: domain Shopee hanya untuk agent berizin di slot " +
+                "kerjanya sendiri (Milo slot $SHOPEE_ACCOUNT_ID, Bodhi slot " +
+                "$SHOPEE_GRANT_SLOT setelah izin user di HP)")
+        }
+        val latch = CountDownLatch(1)
+        val answer = AtomicReference(false)
+        val answered = AtomicBoolean(false)
+        val respond: (Boolean) -> Unit = { ok ->
+            if (answered.compareAndSet(false, true)) {
+                answer.set(ok)
+                pendingShopeeGrant = null
+                latch.countDown()
+            }
+        }
+        val fingerprint = agentFingerprint(agent.signPub, agent.encPub)
+        pendingShopeeGrant = ShopeeGrant(
+            agent.agentId, agent.name, accountId, fingerprint, respond)
+        Log.i(TAG, "izin Shopee diminta untuk agent ${agent.name} slot $accountId")
+        val cb = onShopeeGrantRequest
+        if (foreground && cb != null) {
+            mainHandler.post {
+                cb(agent.agentId, agent.name, accountId, fingerprint, respond)
+            }
+        } else {
+            showApprovalNotification(
+                agent.name, "minta izin mengoperasikan Shopee di slot $accountId",
+                title = "Izin Shopee agent"
+            )
+        }
+        val waitMs = minOf(120_000L, deadline - System.currentTimeMillis())
+        val done = waitMs > 0 && latch.await(waitMs, TimeUnit.MILLISECONDS)
+        pendingShopeeGrant = null
+        if (!done || !answer.get() || !setAgentShopee(agent.agentId, true)) {
+            fail("forbidden: izin Shopee untuk agent ${agent.name} belum " +
+                "diberikan user di HP; user bisa mengizinkannya lewat dialog " +
+                "izin Shopee atau tekan lama switch Kendali > Agent yang " +
+                "diizinkan > tombol Shopee, lalu coba lagi")
+        }
+    }
 
     /** URL aman ditampilkan ke agent: path/query Shopee disembunyikan,
-     *  kecuali untuk Milo di slot Shopee-nya sendiri. */
+     *  kecuali untuk agent berizin di slot Shopee-nya sendiri. */
     private fun displayUrl(url: String?, revealShopee: Boolean = false): String {
         if (url.isNullOrEmpty()) return ""
         if (revealShopee || !isShopeeUrl(url)) return url
@@ -1696,13 +1793,13 @@ object RemoteControl {
             .put("title", t.view.title ?: "")
     }
 
-    /** Domain Shopee: hanya Milo di slot 1 yang boleh mengendalikan. */
+    /** Domain Shopee: hanya agent berizin di slotnya yang boleh kendalikan. */
     private fun checkShopeeBefore(agent: AgentRecord, cmd: String, t: Target, deadline: Long) {
         if (canUseShopee(agent, t.accountId)) return
         val url = onMain(deadline) { t.view.url }
         if (!isShopeeUrl(url)) return
         if (cmd in setOf("back", "popup_close", "navigate")) return
-        fail("forbidden: halaman Shopee hanya boleh dikendalikan Milo di slot $SHOPEE_ACCOUNT_ID (hanya back/popup_close/navigate keluar)")
+        requireShopee(agent, t.accountId, deadline)
     }
 
     /** Setelah click/type/navigate/forward/reload: agent/slot lain jangan
@@ -2047,8 +2144,8 @@ object RemoteControl {
 
     private fun popupList(agent: AgentRecord, args: JSONObject, deadline: Long): JSONObject {
         // ACL: hanya popup slot penetapan agent ini. URL/judul popup
-        // Shopee disamarkan untuk agent/slot lain; Milo di slot 1
-        // melihat popup Shopee-nya apa adanya.
+        // Shopee disamarkan untuk agent/slot lain; agent berizin
+        // melihat popup Shopee di slotnya apa adanya.
         val onlyAccount = if (args.has("accountId") && !args.isNull("accountId")) {
             args.optInt("accountId", -1)
         } else requireAssignedSlot(agent, deadline)
@@ -2081,9 +2178,7 @@ object RemoteControl {
         if (scheme != "http" && scheme != "https") fail("forbidden: url hanya boleh http/https")
         if (uri.host.isNullOrEmpty()) fail("bad_args: url tanpa host")
         if (uri.userInfo != null) fail("forbidden: url dengan kredensial tidak boleh")
-        if (isShopeeHost(uri.host) && !canUseShopee(agent, t.accountId)) {
-            fail("forbidden: domain Shopee hanya boleh dibuka Milo di slot $SHOPEE_ACCOUNT_ID")
-        }
+        if (isShopeeHost(uri.host)) requireShopee(agent, t.accountId, deadline)
         onMain(deadline) { t.view.loadUrl(url) }
         // Beri waktu redirect awal, lalu cek lagi domainnya secara native.
         sleepUntil(deadline, 700)
@@ -2427,9 +2522,7 @@ object RemoteControl {
         if (scheme != "http" && scheme != "https") fail("forbidden: url unduhan hanya boleh http/https")
         if (uri.host.isNullOrEmpty()) fail("bad_args: url tanpa host")
         if (uri.userInfo != null) fail("forbidden: url dengan kredensial tidak boleh")
-        if (isShopeeHost(uri.host) && !canUseShopee(agent, t.accountId)) {
-            fail("forbidden: unduhan dari domain Shopee hanya untuk Milo di slot $SHOPEE_ACCOUNT_ID")
-        }
+        if (isShopeeHost(uri.host)) requireShopee(agent, t.accountId, deadline)
         val rec = onMain(deadline) {
             Hub.startAgentDownload(
                 appCtx!!, t.accountId, url,
@@ -3014,7 +3107,7 @@ object RemoteControl {
     //   persetujuan user di HP, lalu mengulang aksi dengan approved=true
     //   (satu persetujuan = satu aksi). Tanpa persetujuan aksi batal.
     // - click pada tautan ke domain Shopee ditolak, kecuali payload
-    //   allowShopee (Milo di slot 1) dari cek native.
+    //   allowShopee (agent berizin di slotnya) dari cek native.
     // - dom/read_text/semantik tidak pernah mengembalikan value input
     //   sensitif (password/OTP/PIN/kartu/token): elText hanya memakai
     //   value sebagai label tombol button/submit/reset.

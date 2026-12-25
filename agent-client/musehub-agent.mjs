@@ -1056,10 +1056,13 @@ export class MuseHubAgent extends EventEmitter {
       from: this.agentId,
     });
 
-    // Klik/type bisa menunggu approval pembayaran di HP (maks 120 dtk).
+    // Klik/type bisa menunggu approval pembayaran di HP (maks 120 dtk);
+    // navigate/download/switch bisa menunggu dialog izin Shopee atau
+    // penetapan slot pertama kali (juga maks 120 dtk).
     const timeoutMs =
       options.timeoutMs ??
-      (cmd === "click" || cmd === "type" || cmd === "semantic_act"
+      (["click", "type", "semantic_act", "navigate", "download_file",
+        "switch_account"].includes(cmd)
         ? Math.max(this.commandTimeoutMs, 180_000)
         : this.commandTimeoutMs);
     const result = new Promise((resolve, reject) => {

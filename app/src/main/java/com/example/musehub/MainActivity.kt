@@ -497,6 +497,9 @@ class MainActivity : Activity() {
         RemoteControl.onSlotAssignRequest = { agentId, name, respond ->
             showSlotAssignDialog(name, respond)
         }
+        RemoteControl.onShopeeGrantRequest = { _, name, accountId, fingerprint, respond ->
+            showShopeeGrantDialog(name, accountId, fingerprint, respond)
+        }
         RemoteControl.onActivityChanged = { updateAgentPill(); updateBrowserButton() }
         RemoteControl.onAgentCursor = { name, accountId, rect, viewport ->
             showAgentCursor(name, accountId, rect, viewport)
@@ -1880,13 +1883,42 @@ class MainActivity : Activity() {
             .setMessage(
                 "$name belum punya slot kerja. Pilih slot yang boleh " +
                     "dioperasikan agent ini (slot lain tidak bisa ia baca/" +
-                    "operasikan). Shopee tetap hanya Milo di slot 1."
+                    "operasikan). Shopee hanya untuk agent berizin di slotnya."
             )
             .setItems(accounts.map { "Slot ${it.id} — ${it.name}" }.toTypedArray()) { _, which ->
                 decide(accounts[which].id)
             }
             .setNegativeButton("Nanti saja") { _, _ -> decide(null) }
             .setOnCancelListener { decide(null) }
+            .show()
+    }
+
+    /**
+     * Izin Shopee pertama kali (mis. Bodhi slot 5): persetujuan di sini
+     * mengikat izin ke agentId/kunci pairing agent ini, bukan namanya.
+     */
+    private fun showShopeeGrantDialog(
+        name: String, accountId: Int, fingerprint: String, respond: (Boolean) -> Unit
+    ) {
+        if (isFinishing || isDestroyed) { respond(false); return }
+        var decided = false
+        fun decide(ok: Boolean) {
+            if (decided) return
+            decided = true
+            respond(ok)
+        }
+        AlertDialog.Builder(this, dialogThemeRes())
+            .setTitle("Izin Shopee agent")
+            .setMessage(
+                "$name (slot $accountId) minta izin mengoperasikan Shopee " +
+                    "di slot kerjanya sendiri.\n\nSidik jari pairing: $fingerprint" +
+                    "\n\nIzin ini terikat ke kunci pairing agent ini, bukan " +
+                    "namanya, dan bisa dicabut di pengaturan Kendali. Agent/" +
+                    "slot lain tetap diblokir Shopee."
+            )
+            .setNegativeButton("Tolak") { _, _ -> decide(false) }
+            .setPositiveButton("Izinkan") { _, _ -> decide(true) }
+            .setOnCancelListener { decide(false) }
             .show()
     }
 
@@ -1897,7 +1929,7 @@ class MainActivity : Activity() {
             .setTitle("Slot kerja $name")
             .setMessage(
                 "Agent ini hanya boleh mengoperasikan slot pilihannya. " +
-                    "Shopee tetap hanya Milo di slot 1."
+                    "Shopee hanya untuk agent berizin di slotnya."
             )
             .setItems(accounts.map { "Slot ${it.id} — ${it.name}" }.toTypedArray()) { _, which ->
                 val slot = accounts[which].id
@@ -2017,6 +2049,20 @@ class MainActivity : Activity() {
                     showAgentSlotPicker(agent.agentId, agent.name) { showRemoteSettings() }
                 }
             }
+            val shopeeBtn = Button(this).apply {
+                text = if (agent.shopeeAllowed) "Shopee: Ya" else "Shopee: Tidak"
+                setOnClickListener {
+                    RemoteControl.setRelayUrl(urlInput.text.toString())
+                    val now = !agent.shopeeAllowed
+                    if (RemoteControl.setAgentShopee(agent.agentId, now)) {
+                        toast(
+                            if (now) "${agent.name} boleh Shopee di slotnya"
+                            else "Izin Shopee ${agent.name} dicabut", false)
+                    }
+                    dialogRef?.dismiss()
+                    showRemoteSettings()
+                }
+            }
             val revokeBtn = Button(this).apply {
                 text = "Cabut"
                 setOnClickListener {
@@ -2029,6 +2075,7 @@ class MainActivity : Activity() {
             }
             row.addView(label, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             row.addView(slotBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+            row.addView(shopeeBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
             row.addView(revokeBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
             content.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
@@ -2314,6 +2361,7 @@ class MainActivity : Activity() {
         RemoteControl.onPairRequest = null
         RemoteControl.onPaymentApprovalRequest = null
         RemoteControl.onSlotAssignRequest = null
+        RemoteControl.onShopeeGrantRequest = null
         RemoteControl.onActivityChanged = null
         RemoteControl.currentAccountProvider = null
         pillHandler.removeCallbacks(pillTicker)
