@@ -46,6 +46,11 @@ import {
   semanticNameVariants,
   signString,
   verifyString,
+  SPECIALIST_ACTIONS,
+  childNameFor,
+  assertOwnSpecialistTask,
+  validateSpecialistTask,
+  validateSpecialistAction,
 } from "./musehub-agent.mjs";
 // Relay diimpor langsung untuk menguji verifikasi sig2 + anti-replay
 // nonce pada implementasi aslinya (Room dengan storage/socket mock).
@@ -1137,8 +1142,10 @@ try {
     assert.ok(remoteKt.includes('"pin_work" -> pinWork(agent, args, pin = true)'));
     assert.ok(remoteKt.includes("agent hanya bisa pin slot kerjanya sendiri"),
       "pin tidak bocor antar slot");
-    assert.ok(remoteKt.includes('setOf("status", "list_accounts", "release", "pin_work", "unpin_work")'),
+    assert.ok(remoteKt.includes('setOf("status", "list_accounts", "release", "pin_work", "unpin_work",'),
       "pin/unpin boleh selama pause");
+    assert.ok(remoteKt.includes('"specialist_status", "specialist_report", "specialist_stop")'),
+      "status/laporan/stop spesialis boleh selama pause, langkah tidak");
     assert.ok(hubKt2.includes("fun closeWorkView(id: Int): Boolean"), "Hub bisa tutup jendela kerja saja");
     assert.ok(mainKt2.includes("toggleUserWorkPin"), "tekan lama globe pin manual");
     assert.ok(COMMANDS.includes("pin_work") && COMMANDS.includes("unpin_work"));
@@ -1421,6 +1428,124 @@ try {
       tag: "INPUT", type: "password", form: loginForm }), true), null,
       "password di form login tetap bebas diisi+submit");
     ok("ACL slot, elText sensitif, guard bayar ikon/submit, token anti-TOCTOU");
+  }
+
+
+  // Agen kecil 1.4: induk -> agen kecilnya, format tugas/aksi tanpa
+  // batasan spesialis (semua diatur induk), isolasi antar induk.
+  for (const c of ["specialist_start", "specialist_step",
+      "specialist_status", "specialist_report", "specialist_resume",
+      "specialist_stop"]) {
+    assert.ok(COMMANDS.includes(c), `COMMANDS harus memuat ${c}`);
+  }
+  const task = validateSpecialistTask({
+    goal: "masukkan ke keranjang dari toko haven.store: breadboard 830, " +
+      "jumper dupont. Jangan checkout.",
+    constraints: ["toko haven.store", "jangan checkout", ""],
+    stopConditions: ["captcha"],
+    snapshotLimit: 250,
+    startUrl: "https://haven.store",
+  });
+  assert.equal("brain" in task, false, "otak agen kecil selalu induk, tanpa pilihan model");
+  assert.equal("maxSteps" in task, false, "agen kecil tanpa batas langkah dari app");
+  assert.equal(task.snapshotLimit, 250, "ukuran snapshot diatur induk");
+  assert.deepEqual(task.constraints, ["toko haven.store", "jangan checkout"]);
+  assert.throws(() => validateSpecialistTask({}), /goal/);
+  assert.ok(SPECIALIST_ACTIONS.includes("semantic_act"));
+  assert.equal(validateSpecialistAction({ type: "SCROLL", dy: 600 }).type, "scroll");
+  assert.equal(validateSpecialistAction(
+    { type: "semantic_act", target: "popup", action: "click", role: "button", name: "Tutup" }
+  ).target, "popup", "popup tak terduga bisa ditangani di target popup");
+  assert.throws(() => validateSpecialistAction({ type: "checkout" }), /tidak dikenal/);
+  // Aksi menyentuh checkout/password/OTP/captcha tidak diblokir
+  // modul spesialis; induk yang mengatur, kendali user (approval
+  // pembayaran di HP) yang tetap menegakkan persetujuan.
+  for (const name of ["Checkout", "Password", "OTP", "reCAPTCHA"]) {
+    assert.equal(validateSpecialistAction(
+      { type: "semantic_act", action: "click", name }).name, name);
+  }
+  assert.equal(validateSpecialistAction(
+    { type: "scroll", dy: 5000 }).dy, 5000,
+    "scroll persis keputusan induk, tanpa potongan paksa app");
+  assert.equal(validateSpecialistAction(
+    { type: "click", text: "Lanjut", delayMs: 250 }).delayMs, 250,
+    "jeda hanya bila induk memintanya lewat delayMs");
+  ok("agen kecil: tugas induk, tanpa batasan spesialis sendiri");
+
+  // Penamaan + isolasi antar agen kecil dan alur induk->tugas->laporan:
+  // Bodhi kecil hanya milik Bodhi, Milo kecil hanya milik Milo.
+  assert.equal(childNameFor("Bodhi"), "Bodhi kecil");
+  assert.equal(childNameFor("Milo"), "Milo kecil");
+  const bodhiState = {
+    taskId: "spec-b", childName: "Bodhi kecil",
+    parentAgentId: "bodhi-id", parentAgentName: "Bodhi",
+    accountId: 5, brain: "induk", status: "done",
+    report: { summary: "keranjang terisi", evidence: { items: 2 } },
+  };
+  const miloState = {
+    taskId: "spec-m", childName: "Milo kecil",
+    parentAgentId: "milo-id", parentAgentName: "Milo",
+    accountId: 1, brain: "induk", status: "running",
+  };
+  assert.equal(assertOwnSpecialistTask(bodhiState, "bodhi-id"), bodhiState);
+  assert.equal(assertOwnSpecialistTask(miloState, "milo-id"), miloState);
+  assert.throws(() => assertOwnSpecialistTask(bodhiState, "milo-id"),
+    /milik induk lain/, "Milo tidak boleh membaca tugas Bodhi kecil");
+  assert.throws(() => assertOwnSpecialistTask(miloState, "bodhi-id"),
+    /milik induk lain/, "Bodhi tidak boleh membaca tugas Milo kecil");
+  assert.equal(bodhiState.report.summary, "keranjang terisi");
+  ok("isolasi agen kecil per induk + laporan kembali ke induk pemilik");
+
+  // Seri versi 1.4 selaras + penanda agen kecil di app: ACL tugas milik
+  // induk sendiri, nama agen kecil, popup/dialog tak terduga, dan
+  // TIDAK ada model AI/API key di app.
+  {
+    const gradle = fs.readFileSync(
+      new URL("../app/build.gradle.kts", import.meta.url), "utf8");
+    const workflow = fs.readFileSync(
+      new URL("../.github/workflows/bluild.yml", import.meta.url), "utf8");
+    assert.match(gradle, /versionName = "1\.4\./);
+    assert.match(workflow, /tag_name: v1\.4\./);
+    assert.match(gradle, /applicationId = "com\.example\.musehub"/);
+    const kotlinAll = fs.readFileSync(
+      new URL("../app/src/main/java/com/example/musehub/RemoteControl.kt",
+        import.meta.url), "utf8");
+    for (const marker of [
+      "specialist_start", "specialist_step", "ownSpecialistTask",
+      "tugas agen kecil itu milik induk lain",
+      "childName", "parentAgentId", "parentAgentName",
+      '"brain", "induk"', "otak induk via relay",
+      "popupSnapshot", "dialogPresent",
+      "specialistParentDelay", '"controls"', '"parent"', '"user"',
+      "pill_pause", "slot_acl", "shopee_permission", "payment_approval",
+      "actionError",
+    ]) {
+      assert.ok(kotlinAll.includes(marker),
+        `RemoteControl.kt harus memuat ${marker}`);
+    }
+    for (const banned of [
+      "generativelanguage", "x-goog-api-key", "waitingForKey",
+      "lastModelUsed", "setSpecialistGeminiConfig",
+      // Batasan spesialis yang dicabut tidak boleh kembali:
+      "maxSteps", "specialistActionBlock", "specialistSnapshotBlock",
+      "specialistHumanDelay", "SPECIALIST_BLOCKED",
+    ]) {
+      assert.ok(!kotlinAll.includes(banned),
+        `RemoteControl.kt tidak boleh memuat ${banned}`);
+    }
+    assert.ok(!/AIza[0-9A-Za-z_-]{20,}/.test(kotlinAll),
+      "tidak boleh ada API key hardcode di app");
+    const mainActivity = fs.readFileSync(
+      new URL("../app/src/main/java/com/example/musehub/MainActivity.kt",
+        import.meta.url), "utf8");
+    assert.ok(mainActivity.includes("Agen kecil browser"));
+    assert.ok(mainActivity.includes("specialistStatusText"));
+    assert.ok(!/gemini/i.test(mainActivity),
+      "pengaturan Kendali tidak boleh memuat model/API key");
+    const client = fs.readFileSync(
+      new URL("./musehub-agent.mjs", import.meta.url), "utf8");
+    assert.ok(!/gemini/i.test(client), "client tidak boleh memuat model AI");
+    ok("versi 1.4 selaras, agen kecil per induk, tanpa model/API key");
   }
 
   console.log(`\nSELFTEST LULUS (${passed} grup pemeriksaan)`);

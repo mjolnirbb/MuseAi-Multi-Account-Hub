@@ -116,6 +116,16 @@ import javax.net.ssl.SSLSocketFactory
  *   Shopee-nya diberikan user di HP (terikat agentId pairing, mis.
  *   Bodhi slot 5); agent/slot lain tetap ditolak dan URL Shopee-nya
  *   disamarkan, supaya tidak tercampur antar-agent.
+ * - Agen kecil browser (1.4): tiap agent induk punya agen kecilnya
+ *   sendiri yang nempel di WebView slotnya (mis. Bodhi kecil slot 5,
+ *   Milo kecil slot 1) dan tidak bisa masuk slot agent lain. Induk
+ *   memberi tugas bahasa biasa + aturan, otaknya tetap induk yang
+ *   memutuskan dari snapshot DOM ringkas lewat relay; badan di app
+ *   menjalankan aksi keputusan induk, mengulang sampai induk
+ *   menyatakan selesai, menangani popup/dialog/navigasi tak terduga,
+ *   lalu melapor ke induk. Agen kecil tidak punya batasan sendiri;
+ *   yang tetap berlaku kendali user: pill pause, ACL slot, izin
+ *   Shopee, approval pembayaran/checkout di HP.
  */
 object RemoteControl {
     private const val TAG = "RemoteControl"
@@ -351,6 +361,7 @@ object RemoteControl {
         }
         deviceIdValue = id
         loadAgents()
+        loadSpecialistTasks()
         // Format baru: [{"agentId","signPub","encPub"}]; format lama
         // (array string agentId) tetap dibaca, kuncinya kosong.
         val revokes = JSONArray(p.getString("remote_pending_revokes", "[]") ?: "[]")
@@ -442,6 +453,15 @@ object RemoteControl {
             ws = null
             connected = false
             activeAgentName = null
+            specialistTasks.values.forEach { t ->
+                if (t.status == "running" || t.status == "paused") {
+                    t.cancelled.set(true)
+                    t.status = "stopped"
+                    t.stopReason = "Kendali Browser dimatikan user"
+                    specialistLog(t, "stopped", t.stopReason)
+                }
+            }
+            specialistByAgent.clear()
             locks.clear()
             workAgentPins.clear()
             workAccounts.clear()
@@ -732,6 +752,7 @@ object RemoteControl {
 
     /** Lepas seluruh sesi background agent: lock, slot kerja, pause, aktivitas. */
     private fun clearAgentSession(agentId: String) {
+        stopSpecialistForAgent(agentId, "sesi agent dilepas")
         // File upload agent ini dibersihkan, kecuali yang baru saja terpasang
         // ke halaman (WebView masih membacanya; dihapus terjadwal).
         uploads.values.filter { it.agentId == agentId }.forEach { up ->
@@ -1856,7 +1877,8 @@ object RemoteControl {
     private fun executeCommand(agent: AgentRecord, cmd: String, args: JSONObject, deadline: Long): JSONObject {
         // Pause oleh user: hanya status/list_accounts/release yang boleh lewat.
         if (pausedAgents.containsKey(agent.agentId) &&
-            cmd !in setOf("status", "list_accounts", "release", "pin_work", "unpin_work")
+            cmd !in setOf("status", "list_accounts", "release", "pin_work", "unpin_work",
+                "specialist_status", "specialist_report", "specialist_stop")
         ) {
             fail(
                 "paused_by_user: user sedang mengambil alih browser slot " +
@@ -1871,6 +1893,12 @@ object RemoteControl {
                 clearAgentSession(agent.agentId)
                 JSONObject().put("released", true).put("background", true)
             }
+            "specialist_start" -> specialistStart(agent, args, deadline)
+            "specialist_step" -> specialistStep(agent, args, deadline)
+            "specialist_status", "specialist_report" ->
+                specialistJson(ownSpecialistTask(agent, args), withSnapshot = true)
+            "specialist_resume" -> specialistResume(agent, args, deadline)
+            "specialist_stop" -> specialistStop(agent, args)
             "pin_work" -> pinWork(agent, args, pin = true)
             "unpin_work" -> pinWork(agent, args, pin = false)
             "popup_list" -> popupList(agent, args, deadline)
@@ -2100,6 +2128,13 @@ object RemoteControl {
             .put("watching", workId != null && workId == Hub.workBrowserVisibleAccountId &&
                 !pausedAgents.containsKey(agent.agentId))
             .put("agent", JSONObject().put("agentId", agent.agentId).put("name", agent.name))
+            .put(
+                "specialist",
+                specialistByAgent[agent.agentId]
+                    ?.let { specialistTasks[it] }
+                    ?.let { specialistJson(it, withSnapshot = false) }
+                    ?: JSONObject.NULL
+            )
             .put("accounts", accountsSnapshot(agent, deadline))
             .put("ts", System.currentTimeMillis())
     }
@@ -2258,6 +2293,622 @@ object RemoteControl {
             .put("data", b64)
     }
 
+
+
+
+    // ------------------------------------------------- agen kecil browser
+    //
+    // Badan agen kecil nempel di app (seri 1.4): tiap agent induk punya
+    // agen kecilnya masing-masing di slot penetapannya sendiri -- slot 5
+    // Bodhi kecil, slot Milo Milo kecil, dan seterusnya. Agen kecil
+    // nempel di WebView slotnya sendiri dan TIDAK bisa masuk slot agent
+    // lain: tugas/status/log/laporan terisolasi per agent induk (ACL
+    // slot + ownSpecialistTask), satu tugas aktif per induk.
+    //
+    // Otaknya tetap agen induk masing-masing: induk memberi tugas
+    // bahasa biasa + aturan/batasan + kondisi berhenti, lalu memutuskan
+    // tiap langkah dari snapshot DOM ringkas yang dikembalikan
+    // specialist_start/specialist_step lewat relay. Tidak ada model AI
+    // lain di app dan tidak ada API key. Badan di app menjalankan
+    // lingkaran seperti agen kecil cloud browser, beda tempat: baca DOM
+    // -> satu aksi keputusan induk -> snapshot lagi, menangani
+    // popup/dialog/navigasi tak terduga (popup ikut di-snapshot agar
+    // induk bisa memutuskannya), sampai induk menyatakan selesai/gagal
+    // atau menghentikan tugas, lalu laporan akhir + bukti ke induk.
+    // Tanpa perintah klik satu-satu dan screenshot bolak-balik.
+    //
+    // Agen kecil TIDAK punya batasan sendiri: tidak ada batas langkah,
+    // tidak ada berhenti paksa karena captcha/password/OTP/checkout/
+    // halaman pembayaran/field sensitif, dan tidak ada aturan gerak
+    // (jeda/scroll) yang dipaksakan app. Semuanya diatur induk lewat
+    // goal/constraints/stopConditions dan tiap action (termasuk
+    // delayMs, dy scroll, dan snapshotLimit bila induk mau).
+    //
+    // Yang tetap berlaku bukan batasan agen kecil, melainkan kendali
+    // user/app yang sudah diputuskan user: pill pause, ACL slot +
+    // isolasi antar agen kecil, izin Shopee per agent, dan approval
+    // pembayaran/checkout di HP. Status tugas memisahkan keduanya di
+    // field controls.parent vs controls.user. Error aksi -- termasuk
+    // kendali user yang menolak aksi itu (approval_denied, forbidden)
+    // -- dikembalikan ke induk sebagai actionError; tugas tetap
+    // running dan induk yang memutuskan langkah berikutnya.
+    // Selesai/gagal/dihentikan = release otomatis sesi induk
+    // (lock+slot+pill lepas); laporan dan log tetap bisa diambil induk
+    // lewat specialist_report.
+
+    private class SpecialistTask(
+        val taskId: String,
+        val agentId: String,
+        val agentName: String,
+        val accountId: Int,
+        val goal: String,
+        val constraints: JSONArray,
+        val stopConditions: JSONArray,
+        val snapshotLimit: Int?,
+        val createdAtMs: Long
+    ) {
+        var status: String = "running" // running|paused|done|failed|stopped|interrupted
+        var step: Int = 0
+        var stopReason: String = ""
+        var updatedAtMs: Long = createdAtMs
+        var report: JSONObject? = null
+        var lastSnapshot: JSONObject? = null
+        val log = mutableListOf<JSONObject>()
+        val cancelled = AtomicBoolean(false)
+        /** Nama agen kecil induk ini, mis. "Bodhi kecil". */
+        val childName: String get() = "$agentName kecil"
+    }
+
+    private val specialistTasks = ConcurrentHashMap<String, SpecialistTask>()
+    private val specialistByAgent = ConcurrentHashMap<String, String>()
+
+    private const val SPECIALIST_MAX_LOG = 100
+
+    /** Ringkasan agen kecil untuk pengaturan Kendali di HP. */
+    fun specialistStatusText(): String {
+        val tasks = specialistTasks.values.sortedByDescending { it.updatedAtMs }
+        if (tasks.isEmpty()) return "Belum ada tugas agen kecil."
+        return tasks.take(5).joinToString("\n") { t ->
+            "${t.childName} (induk ${t.agentName}, slot ${t.accountId}): " +
+                "${t.status}, langkah ${t.step}, " +
+                "otak induk via relay" +
+                (if (t.stopReason.isNotEmpty()) " — ${t.stopReason}" else "")
+        }
+    }
+
+    // --- persistensi log/laporan tugas (tanpa snapshot, tanpa key) ---
+
+    private fun persistSpecialistTasks() {
+        try {
+            val arr = JSONArray()
+            specialistTasks.values.sortedByDescending { it.updatedAtMs }
+                .take(20).forEach { t ->
+                    arr.put(
+                        JSONObject()
+                            .put("taskId", t.taskId).put("agentId", t.agentId)
+                            .put("agentName", t.agentName)
+                            .put("accountId", t.accountId)
+                            .put("goal", t.goal)
+                            .put("constraints", t.constraints)
+                            .put("stopConditions", t.stopConditions)
+                            .put("snapshotLimit", t.snapshotLimit ?: JSONObject.NULL)
+                            .put("status", t.status).put("step", t.step)
+                            .put("stopReason", t.stopReason)
+                            .put("createdAtMs", t.createdAtMs)
+                            .put("updatedAtMs", t.updatedAtMs)
+                            .put("report", t.report ?: JSONObject.NULL)
+                            .put("log", JSONArray().apply {
+                                synchronized(t.log) { t.log.forEach { put(it) } }
+                            })
+                    )
+                }
+            prefs().edit().putString("specialist_tasks", arr.toString()).apply()
+        } catch (e: Exception) {
+            Log.w(TAG, "simpan tugas agen kecil gagal: ${e.message}")
+        }
+    }
+
+    private fun loadSpecialistTasks() {
+        try {
+            // Bersihkan sisa konfigurasi model lama bila ada; agen kecil
+            // tidak menyimpan API key apa pun.
+            prefs().edit()
+                .remove("specialist_gemini_key_enc")
+                .remove("specialist_gemini_models")
+                .remove("specialist_gemini_model")
+                .apply()
+            val arr = JSONArray(prefs().getString("specialist_tasks", "[]") ?: "[]")
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val t = SpecialistTask(
+                    taskId = o.optString("taskId"),
+                    agentId = o.optString("agentId"),
+                    agentName = o.optString("agentName"),
+                    accountId = o.optInt("accountId"),
+                    goal = o.optString("goal"),
+                    constraints = o.optJSONArray("constraints") ?: JSONArray(),
+                    stopConditions = o.optJSONArray("stopConditions") ?: JSONArray(),
+                    snapshotLimit = if (o.has("snapshotLimit") && !o.isNull("snapshotLimit"))
+                        o.optInt("snapshotLimit") else null,
+                    createdAtMs = o.optLong("createdAtMs")
+                )
+                if (t.taskId.isEmpty() || t.agentId.isEmpty()) continue
+                t.status = o.optString("status", "interrupted")
+                // Tugas aktif tidak dilanjutkan diam-diam setelah app mati.
+                if (t.status == "running" || t.status == "paused") {
+                    t.status = "interrupted"
+                    t.stopReason = "app berhenti di tengah tugas; mulai tugas baru"
+                }
+                // Status needs_user dari batasan spesialis lama sudah
+                // dicabut; tugas lama tidak dilanjutkan diam-diam.
+                if (t.status == "needs_user") {
+                    t.status = "interrupted"
+                    t.stopReason = "batasan agen kecil lama dicabut; mulai tugas baru"
+                }
+                t.step = o.optInt("step")
+                if (t.stopReason.isEmpty()) t.stopReason = o.optString("stopReason")
+                t.updatedAtMs = o.optLong("updatedAtMs", t.createdAtMs)
+                t.report = o.optJSONObject("report")
+                val logArr = o.optJSONArray("log") ?: JSONArray()
+                for (j in 0 until logArr.length()) {
+                    logArr.optJSONObject(j)?.let { t.log.add(it) }
+                }
+                specialistTasks[t.taskId] = t
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "muat tugas agen kecil gagal: ${e.message}")
+        }
+    }
+
+    private fun specialistLog(t: SpecialistTask, kind: String, detail: String) {
+        synchronized(t.log) {
+            t.log.add(
+                JSONObject().put("atMs", System.currentTimeMillis())
+                    .put("step", t.step).put("kind", kind)
+                    .put("detail", detail.take(500))
+            )
+            while (t.log.size > SPECIALIST_MAX_LOG) t.log.removeAt(0)
+        }
+        t.updatedAtMs = System.currentTimeMillis()
+        persistSpecialistTasks()
+    }
+
+    private fun specialistJson(t: SpecialistTask, withSnapshot: Boolean): JSONObject {
+        val effectiveStatus =
+            if (t.status == "running" && pausedAgents.containsKey(t.agentId)) "paused"
+            else t.status
+        val o = JSONObject()
+            .put("taskId", t.taskId)
+            .put("childName", t.childName)
+            .put("parentAgentId", t.agentId)
+            .put("parentAgentName", t.agentName)
+            .put("agentId", t.agentId).put("agentName", t.agentName)
+            .put("accountId", t.accountId)
+            .put("status", effectiveStatus)
+            .put("step", t.step)
+            .put("snapshotLimit", t.snapshotLimit ?: JSONObject.NULL)
+            // Pemisahan tegas: yang diatur induk vs kendali user/app.
+            .put("controls", JSONObject()
+                .put("parent", JSONArray(listOf(
+                    "goal", "constraints", "stopConditions", "actions",
+                    "delayMs", "scroll", "snapshotLimit", "done/fail/stop")))
+                .put("user", JSONArray(listOf(
+                    "pill_pause", "slot_acl", "shopee_permission",
+                    "payment_approval"))))
+            .put("goal", t.goal)
+            .put("constraints", t.constraints)
+            .put("stopConditions", t.stopConditions)
+            .put("brain", "induk")
+            .put("stopReason", t.stopReason)
+            .put("createdAtMs", t.createdAtMs)
+            .put("updatedAtMs", t.updatedAtMs)
+            .put("log", JSONArray().apply {
+                synchronized(t.log) { t.log.takeLast(30).forEach { put(it) } }
+            })
+            .put("report", t.report ?: JSONObject.NULL)
+        if (withSnapshot) {
+            o.put("snapshot", t.lastSnapshot ?: JSONObject.NULL)
+        }
+        return o
+    }
+
+    private fun ownSpecialistTask(agent: AgentRecord, args: JSONObject): SpecialistTask {
+        val taskId = args.optString("taskId").ifBlank {
+            specialistByAgent[agent.agentId] ?: ""
+        }
+        val t = specialistTasks[taskId]
+            ?: fail("not_found: tugas agen kecil $taskId tidak ada")
+        if (t.agentId != agent.agentId) {
+            fail("forbidden: tugas agen kecil itu milik induk lain")
+        }
+        return t
+    }
+
+    /** Hentikan tugas aktif agent ini (release/revoke/switch off). */
+    private fun stopSpecialistForAgent(agentId: String, reason: String) {
+        val taskId = specialistByAgent[agentId] ?: return
+        val t = specialistTasks[taskId] ?: return
+        if (t.status == "running" || t.status == "paused") {
+            t.cancelled.set(true)
+            t.status = "stopped"
+            t.stopReason = reason
+            specialistLog(t, "stopped", reason)
+        }
+        specialistByAgent.remove(agentId, taskId)
+    }
+
+    private fun finishSpecialist(
+        t: SpecialistTask, status: String, reason: String,
+        report: JSONObject? = null
+    ) {
+        // Status akhir tidak tertimpa langkah yang telat selesai
+        // (mis. specialist_stop saat aksi agen kecil sedang jalan).
+        if (t.status in setOf("done", "failed", "stopped") &&
+            status != t.status
+        ) return
+        t.status = status
+        t.stopReason = reason
+        if (report != null) t.report = report
+        specialistLog(t, status, reason.ifBlank { status })
+        specialistByAgent.remove(t.agentId, t.taskId)
+        // Release otomatis selesai tugas: lock+slot+pill lepas.
+        // clearAgentSession memanggil stopSpecialistForAgent, yang
+        // hanya menyentuh tugas running/paused, jadi status akhir
+        // ini tidak tertimpa.
+        clearAgentSession(t.agentId)
+        notifyActivity()
+    }
+
+    /**
+     * Snapshot DOM ringkas slot agen kecil ini saja. Halaman tak terduga
+     * di tengah jalan ikut dilaporkan ke induk agar bisa ditangani
+     * langkah berikutnya: popup WebView slot ini di-snapshot juga
+     * (target:"popup" pada aksi), dialog di halaman ditandai. Tidak
+     * ada screenshot di lingkaran ini. Ukuran snapshot diatur induk
+     * lewat snapshotLimit bila ia mau.
+     */
+    private fun specialistSnapshot(
+        agent: AgentRecord, t: SpecialistTask, deadline: Long
+    ): JSONObject {
+        val snapArgs = JSONObject().put("accountId", t.accountId)
+        t.snapshotLimit?.let { snapArgs.put("limit", it) }
+        val snap = executeCommand(agent, "semantic_snapshot", snapArgs, deadline)
+        val elements = snap.optJSONArray("elements") ?: JSONArray()
+        var dialogPresent = false
+        for (i in 0 until elements.length()) {
+            val role = elements.optJSONObject(i)?.optString("role") ?: ""
+            if (role == "dialog" || role == "alertdialog") dialogPresent = true
+        }
+        snap.put("dialogPresent", dialogPresent)
+        val popups = try {
+            popupList(
+                agent, JSONObject().put("accountId", t.accountId), deadline
+            ).optJSONArray("popups") ?: JSONArray()
+        } catch (e: Exception) { JSONArray() }
+        snap.put("popups", popups)
+        if (popups.length() > 0) {
+            try {
+                snap.put(
+                    "popupSnapshot",
+                    executeCommand(
+                        agent, "semantic_snapshot",
+                        JSONObject().put("accountId", t.accountId)
+                            .put("target", "popup").apply {
+                                t.snapshotLimit?.let { put("limit", it) }
+                            },
+                        deadline
+                    )
+                )
+            } catch (e: Exception) {
+                snap.put("popupSnapshot", JSONObject.NULL)
+            }
+        }
+        t.lastSnapshot = snap
+        return snap
+    }
+
+    /**
+     * Jeda yang diminta induk pada action ini (delayMs), bukan aturan
+     * app. Tanpa delayMs tidak ada jeda tambahan. Tetap terpotong
+     * kendali user: pill pause / tugas dihentikan induk.
+     */
+    private fun specialistParentDelay(
+        t: SpecialistTask, action: JSONObject, deadline: Long
+    ): Long {
+        val delayMs = action.optLong("delayMs", 0L).coerceAtLeast(0L)
+        val end = System.currentTimeMillis() + delayMs
+        while (System.currentTimeMillis() < end) {
+            if (t.cancelled.get()) fail("specialist_stopped: tugas dihentikan")
+            if (pausedAgents.containsKey(t.agentId)) {
+                fail("paused_by_user: user mengambil alih browser slot ${t.accountId}")
+            }
+            if (System.currentTimeMillis() > deadline) fail("timeout")
+            Thread.sleep(minOf(200L, end - System.currentTimeMillis()))
+        }
+        return delayMs
+    }
+
+    private fun specialistActionSummary(action: JSONObject): String {
+        val type = action.optString("type", "?")
+        val target = listOf("name", "url", "ref", "selector")
+            .firstOrNull { action.optString(it).isNotBlank() }
+            ?.let { "$it=${action.optString(it).take(120)}" } ?: ""
+        // Nilai isian tidak pernah masuk log (bisa sensitif).
+        val valueNote = when {
+            action.has("value") -> " value=<${action.optString("value").length} char>"
+            action.has("text") && type == "type" ->
+                " text=<${action.optString("text").length} char>"
+            else -> ""
+        }
+        return "$type $target$valueNote".trim()
+    }
+
+    /**
+     * Satu langkah lingkaran spesialis: jeda pilihan induk (bila ada)
+     * -> satu aksi keputusan induk -> snapshot DOM ringkas untuk
+     * keputusan induk berikutnya. Error aksi (termasuk approval
+     * pembayaran ditolak user / izin Shopee) dikembalikan ke induk
+     * sebagai actionError; tugas tetap running dan induk yang
+     * memutuskan lanjut, ubah langkah, atau berhenti.
+     * Mengembalikan JSON status+snapshot.
+     */
+    private fun specialistStepInternal(
+        agent: AgentRecord, t: SpecialistTask, action: JSONObject, deadline: Long
+    ): JSONObject {
+        if (t.status != "running") {
+            return specialistJson(t, withSnapshot = true)
+        }
+        val type = action.optString("type").lowercase()
+        if (type == "done" || type == "fail") {
+            val summary = action.optString("summary")
+            val evidence = action.optJSONObject("evidence") ?: JSONObject()
+            val snap = try { specialistSnapshot(agent, t, deadline) }
+                catch (e: Exception) { t.lastSnapshot }
+            val report = JSONObject()
+                .put("summary", summary)
+                .put("evidence", evidence)
+                .put("finalUrl", snap?.optString("url") ?: "")
+                .put("finalTitle", snap?.optString("title") ?: "")
+                .put("stepsUsed", t.step)
+            finishSpecialist(
+                t, if (type == "done") "done" else "failed",
+                summary.ifBlank { type }, report
+            )
+            return specialistJson(t, withSnapshot = true)
+        }
+        val delayMs = try {
+            specialistParentDelay(t, action, deadline)
+        } catch (e: CmdException) {
+            if (e.message?.startsWith("paused_by_user") == true) {
+                t.status = "paused"
+                t.stopReason = "di-pause user (pill/interaksi halaman)"
+                specialistLog(t, "paused", t.stopReason)
+                return specialistJson(t, withSnapshot = true)
+            }
+            throw e
+        }
+        t.step += 1
+        specialistLog(t, "action", specialistActionSummary(action))
+        markActivity(agent)
+        touchWork(t.accountId)
+        val result: JSONObject = try {
+            when (type) {
+                "navigate" -> executeCommand(
+                    agent, "navigate",
+                    JSONObject().put("accountId", t.accountId)
+                        .put("url", action.optString("url")), deadline
+                )
+                "semantic_act", "click_by_role", "fill_by_role" -> {
+                    val args = JSONObject(action.toString())
+                    args.remove("type")
+                    args.remove("delayMs")
+                    args.put("accountId", t.accountId)
+                    // Popup tak terduga ditangani di target popup slot ini.
+                    if (action.optString("target") == "popup") {
+                        args.put("target", "popup")
+                    }
+                    if (!args.has("action")) {
+                        args.put(
+                            "action",
+                            if (type == "fill_by_role") "fill" else "click"
+                        )
+                    }
+                    executeCommand(agent, "semantic_act", args, deadline)
+                }
+                "click" -> {
+                    val args = JSONObject().put("accountId", t.accountId)
+                    listOf("selector", "text").forEach {
+                        if (action.has(it)) args.put(it, action.optString(it))
+                    }
+                    if (action.optString("target") == "popup") {
+                        args.put("target", "popup")
+                    }
+                    if (action.has("x")) args.put("x", action.optDouble("x"))
+                    if (action.has("y")) args.put("y", action.optDouble("y"))
+                    executeCommand(agent, "click", args, deadline)
+                }
+                "type" -> executeCommand(
+                    agent, "type",
+                    JSONObject().put("accountId", t.accountId)
+                        .put("selector", action.optString("selector"))
+                        .put("text", action.optString("text"))
+                        .put("submit", action.optBoolean("submit", false)),
+                    deadline
+                )
+                "scroll" -> executeCommand(
+                    agent, "scroll",
+                    JSONObject().put("accountId", t.accountId)
+                        .put("dy", action.optDouble("dy", 600.0)), deadline
+                )
+                "read" -> executeCommand(
+                    agent, "read_text",
+                    JSONObject().put("accountId", t.accountId), deadline
+                )
+                "back" -> executeCommand(
+                    agent, "back",
+                    JSONObject().put("accountId", t.accountId), deadline
+                )
+                else -> fail(
+                    "bad_args: type aksi agen kecil tidak dikenal: $type " +
+                        "(navigate|semantic_act|click|type|scroll|read|back|done|fail)"
+                )
+            }
+        } catch (e: CmdException) {
+            val msg = e.message ?: "error"
+            specialistLog(t, "action_error", msg)
+            if (msg.startsWith("paused_by_user")) {
+                t.status = "paused"
+                t.stopReason = "di-pause user (pill/interaksi halaman)"
+                return specialistJson(t, withSnapshot = true)
+            }
+            // Semua error aksi dikembalikan ke induk beserta snapshot
+            // terbaru; induk yang memutuskan langkah berikutnya.
+            // Termasuk kendali user yang menolak aksi ini
+            // (approval_denied pembayaran, forbidden izin Shopee/ACL):
+            // aksi itu tidak jalan, tetapi tugas tidak dihentikan app.
+            try { specialistSnapshot(agent, t, deadline) }
+            catch (e2: Exception) { null }
+            return specialistJson(t, withSnapshot = true)
+                .put("actionError", msg).put("delayMs", delayMs)
+        }
+        try { specialistSnapshot(agent, t, deadline) }
+        catch (e: Exception) { null }
+        return specialistJson(t, withSnapshot = true)
+            .put("actionResult", result).put("delayMs", delayMs)
+    }
+
+    // --- perintah relay agen kecil (induk -> agen kecilnya) ---
+
+    private fun specialistStart(
+        agent: AgentRecord, args: JSONObject, deadline: Long
+    ): JSONObject {
+        val goal = args.optString("goal").trim()
+        if (goal.isEmpty()) fail("bad_args: specialist_start butuh goal (tujuan tugas dari induk)")
+        val existingId = specialistByAgent[agent.agentId]
+        val existing = existingId?.let { specialistTasks[it] }
+        if (existing != null &&
+            existing.status in setOf("running", "paused")
+        ) {
+            fail(
+                "specialist_busy: induk ini masih punya tugas agen kecil " +
+                    "${existing.taskId} (${existing.status}); selesaikan/" +
+                    "specialist_stop dulu"
+            )
+        }
+        val accountId = if (args.has("accountId") && !args.isNull("accountId")) {
+            args.optInt("accountId", -1)
+        } else requireAssignedSlot(agent, deadline)
+        checkSlotAcl(agent, accountId, deadline)
+        // Slot kerja background agent ini (ACL + lock seperti biasa).
+        switchAccount(agent, JSONObject().put("accountId", accountId), deadline)
+        fun stringArray(key: String): JSONArray {
+            val src = args.optJSONArray(key) ?: JSONArray()
+            val out = JSONArray()
+            for (i in 0 until src.length()) {
+                src.optString(i).trim().takeIf { it.isNotEmpty() }
+                    ?.let { out.put(it) }
+            }
+            return out
+        }
+        val taskId = "spec-" + b64u(
+            ByteArray(9).also { random.nextBytes(it) }
+        )
+        val t = SpecialistTask(
+            taskId = taskId, agentId = agent.agentId, agentName = agent.name,
+            accountId = accountId, goal = goal,
+            constraints = stringArray("constraints"),
+            stopConditions = stringArray("stopConditions"),
+            snapshotLimit = if (args.has("snapshotLimit") && !args.isNull("snapshotLimit")) args.optInt("snapshotLimit") else null,
+            createdAtMs = System.currentTimeMillis()
+        )
+        specialistTasks[taskId] = t
+        specialistByAgent[agent.agentId] = taskId
+        specialistLog(
+            t, "started",
+            "${t.childName} mulai tugas dari induk ${agent.name}, " +
+                "otak induk via relay, slot=$accountId"
+        )
+        markActivity(agent)
+        val startUrl = args.optString("startUrl").trim()
+        if (startUrl.isNotEmpty()) {
+            try {
+                executeCommand(
+                    agent, "navigate",
+                    JSONObject().put("accountId", accountId)
+                        .put("url", startUrl), deadline
+                )
+            } catch (e: CmdException) {
+                // Induk yang memutuskan langkah berikutnya dari error ini.
+                specialistLog(t, "action_error", e.message ?: "navigate gagal")
+                try { specialistSnapshot(agent, t, deadline) }
+                catch (e2: Exception) { null }
+                return specialistJson(t, withSnapshot = true)
+                    .put("actionError", e.message ?: "navigate gagal")
+            }
+        }
+        try { specialistSnapshot(agent, t, deadline) }
+        catch (e: Exception) { null }
+        return specialistJson(t, withSnapshot = true)
+    }
+
+    private fun specialistStep(
+        agent: AgentRecord, args: JSONObject, deadline: Long
+    ): JSONObject {
+        val t = ownSpecialistTask(agent, args)
+        if (t.status == "paused" || pausedAgents.containsKey(agent.agentId)) {
+            fail(
+                "paused_by_user: user mengambil alih browser slot " +
+                    "${t.accountId}; tunggu user melepas pause lalu " +
+                    "specialist_resume"
+            )
+        }
+        if (t.status != "running") return specialistJson(t, withSnapshot = true)
+        val action = args.optJSONObject("action")
+            ?: fail("bad_args: specialist_step butuh action {type,...}")
+        return specialistStepInternal(agent, t, action, deadline)
+    }
+
+    private fun specialistResume(
+        agent: AgentRecord, args: JSONObject, deadline: Long
+    ): JSONObject {
+        val t = ownSpecialistTask(agent, args)
+        if (pausedAgents.containsKey(agent.agentId)) {
+            fail(
+                "paused_by_user: pause user belum dilepas; user harus " +
+                    "menekan tombol balikin di pill dulu"
+            )
+        }
+        if (t.status != "paused") {
+            return specialistJson(t, withSnapshot = true)
+        }
+        checkSlotAcl(agent, t.accountId, deadline)
+        switchAccount(
+            agent, JSONObject().put("accountId", t.accountId), deadline
+        )
+        t.cancelled.set(false)
+        t.status = "running"
+        t.stopReason = ""
+        specialistByAgent[agent.agentId] = t.taskId
+        specialistLog(t, "resumed", "dilanjutkan oleh induk ${agent.name}")
+        markActivity(agent)
+        try { specialistSnapshot(agent, t, deadline) }
+        catch (e: Exception) { null }
+        return specialistJson(t, withSnapshot = true)
+    }
+
+    private fun specialistStop(
+        agent: AgentRecord, args: JSONObject
+    ): JSONObject {
+        val t = ownSpecialistTask(agent, args)
+        if (t.status in setOf("running", "paused")) {
+            t.cancelled.set(true)
+            finishSpecialist(
+                t, "stopped",
+                args.optString("reason").ifBlank { "dihentikan agent" }
+            )
+        }
+        return specialistJson(t, withSnapshot = false)
+    }
 
 
     // ------------------------------------------------- approval pembayaran

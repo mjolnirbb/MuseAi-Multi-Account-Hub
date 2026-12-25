@@ -2017,6 +2017,16 @@ class MainActivity : Activity() {
         }
         content.addView(cursorSwitch, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
+        // Agen kecil browser 1.4: tiap agent induk punya agen kecilnya
+        // di slotnya sendiri, otaknya induk itu sendiri lewat relay.
+        // Tidak ada model AI/API key di app; di sini hanya statusnya.
+        content.addView(sectionTitle("Agen kecil browser"))
+        content.addView(TextView(this).apply {
+            text = RemoteControl.specialistStatusText()
+            textSize = 12f
+            setTextColor(textSub)
+        })
+
         content.addView(sectionTitle("Agent yang diizinkan"))
         val agents = RemoteControl.approvedAgents()
         if (agents.isEmpty()) {

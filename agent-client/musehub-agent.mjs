@@ -105,6 +105,13 @@ export const COMMANDS = [
   "upload_commit",
   "upload_status",
   "upload_cancel",
+  // Spesialis browser 1.4 (tugas per slot, lingkaran snapshot->aksi):
+  "specialist_start",
+  "specialist_step",
+  "specialist_status",
+  "specialist_report",
+  "specialist_resume",
+  "specialist_stop",
 ];
 
 // Batas jembatan file (harus cocok dengan app): frame relay maks 2 MB dan
@@ -155,6 +162,78 @@ export function planUploadChunks(size, chunkBytes = UPLOAD_CHUNK_BYTES) {
   return plan;
 }
 
+
+
+// ---------------------------------------------------------------------------
+// Agen kecil browser 1.4: tiap agent induk punya agen kecilnya sendiri
+// yang nempel di WebView slotnya (slot 5 Bodhi kecil, slot Milo Milo
+// kecil) dan tidak bisa masuk slot agent lain. Otaknya tetap induk:
+// induk memberi tugas bahasa biasa + aturan, memutuskan tiap langkah
+// dari snapshot DOM ringkas lewat relay, dan menerima laporan akhir.
+// Badan di app: satu aksi keputusan induk -> snapshot lagi,
+// popup/dialog tak terduga ikut di-snapshot, tanpa screenshot
+// bolak-balik dan tanpa model AI/API key di app.
+// Agen kecil tidak punya batasan sendiri: tidak ada batas langkah,
+// berhenti paksa captcha/password/OTP/checkout, atau aturan gerak
+// dari app; semuanya diatur induk (goal/constraints/stopConditions,
+// tiap action termasuk delayMs/dy/snapshotLimit). Yang tetap berlaku
+// kendali user/app: pill pause, ACL slot + isolasi antar agen kecil,
+// izin Shopee per agent, approval pembayaran/checkout di HP --
+// status tugas memisahkannya di controls.parent vs controls.user.
+// Error aksi (termasuk approval_denied/forbidden) kembali ke induk
+// sebagai actionError, tugas tetap running.
+export const SPECIALIST_ACTIONS = [
+  "navigate", "semantic_act", "click", "type", "scroll", "read",
+  "back", "done", "fail",
+];
+
+// Nama agen kecil dari nama induknya, mis. "Bodhi" -> "Bodhi kecil".
+export function childNameFor(parentName) {
+  const name = String(parentName ?? "").trim();
+  return name ? `${name} kecil` : "agen kecil";
+}
+
+// Isolasi antar agen kecil: state tugas hanya boleh dipakai induk
+// pemiliknya (parentAgentId/agentId sama). App menegakkan hal yang
+// sama; helper ini untuk validasi awal + selftest.
+export function assertOwnSpecialistTask(state, parentAgentId) {
+  if (!state || typeof state !== "object") throw new Error("state agen kecil kosong");
+  const owner = state.parentAgentId ?? state.agentId;
+  if (!owner || owner !== parentAgentId) {
+    throw new Error("forbidden: tugas agen kecil itu milik induk lain");
+  }
+  return state;
+}
+
+// Validasi + normalisasi format tugas induk -> agen kecilnya.
+export function validateSpecialistTask(task) {
+  if (!task || typeof task !== "object") throw new Error("tugas agen kecil harus object");
+  const goal = String(task.goal ?? "").trim();
+  if (!goal) throw new Error("tugas agen kecil butuh goal (tujuan dari induk)");
+  const strings = (v) => (Array.isArray(v) ? v : [])
+    .map((x) => String(x).trim()).filter(Boolean);
+  const out = {
+    goal,
+    constraints: strings(task.constraints),
+    stopConditions: strings(task.stopConditions),
+  };
+  if (task.snapshotLimit !== undefined) out.snapshotLimit = task.snapshotLimit;
+  if (task.startUrl) out.startUrl = String(task.startUrl);
+  if (task.accountId !== undefined) out.accountId = task.accountId;
+  return out;
+}
+
+export function validateSpecialistAction(action) {
+  if (!action || typeof action !== "object") {
+    throw new Error("aksi spesialis harus object {type,...}");
+  }
+  const type = String(action.type ?? "").toLowerCase();
+  if (!SPECIALIST_ACTIONS.includes(type)) {
+    throw new Error(
+      `type aksi agen kecil tidak dikenal: ${type} (${SPECIALIST_ACTIONS.join("|")})`);
+  }
+  return { ...action, type };
+}
 
 // ---------------------------------------------------------------------------
 // Aksi semantik: pencocokan peran + nama aksesibilitas.
@@ -1062,7 +1141,8 @@ export class MuseHubAgent extends EventEmitter {
     const timeoutMs =
       options.timeoutMs ??
       (["click", "type", "semantic_act", "navigate", "download_file",
-        "switch_account"].includes(cmd)
+        "switch_account", "specialist_start", "specialist_step",
+        "specialist_resume"].includes(cmd)
         ? Math.max(this.commandTimeoutMs, 180_000)
         : this.commandTimeoutMs);
     const result = new Promise((resolve, reject) => {
@@ -1140,6 +1220,76 @@ export class MuseHubAgent extends EventEmitter {
 
   async checkByRole(name, options = {}) {
     return this.semanticAct({ action: "check", role: "checkbox", name, ...options });
+  }
+
+
+  // --- Agen kecil browser 1.4 -----------------------------------------
+  // Agen kecil agent induk ini di slot penetapannya sendiri. Induk
+  // (pemanggil) memberi tugas + aturan, memutuskan tiap langkah dari
+  // snapshot ringkas (runSpecialist), dan menerima laporan. App
+  // menegakkan kendali user (pill pause, ACL slot, izin Shopee,
+  // approval pembayaran), log, isolasi antar induk, dan release
+  // otomatis selesai; batasan tugas sepenuhnya dari induk.
+  async specialistStart(task) {
+    return (await this.command(
+      "specialist_start", validateSpecialistTask(task))).data;
+  }
+
+  async specialistStep(taskId, action) {
+    return (await this.command("specialist_step", {
+      taskId, action: validateSpecialistAction(action),
+    })).data;
+  }
+
+  async specialistStatus(taskId) {
+    return (await this.command(
+      "specialist_status", taskId ? { taskId } : {})).data;
+  }
+
+  async specialistReport(taskId) {
+    return (await this.command(
+      "specialist_report", taskId ? { taskId } : {})).data;
+  }
+
+  async specialistResume(taskId) {
+    return (await this.command(
+      "specialist_resume", taskId ? { taskId } : {})).data;
+  }
+
+  async specialistStop(taskId, reason) {
+    const args = {};
+    if (taskId) args.taskId = taskId;
+    if (reason) args.reason = reason;
+    return (await this.command("specialist_stop", args)).data;
+  }
+
+  // Lingkaran induk -> agen kecilnya: decide(state) (otak induk)
+  // mengembalikan satu
+  // aksi {type,...} dari snapshot terakhir; app yang mengeksekusi
+  // persis keputusan induk itu. Berhenti saat status bukan
+  // "running" (done/failed/paused/stopped) dan
+  // mengembalikan laporan akhir. Contoh:
+  //   const report = await agent.runSpecialist(
+  //     { goal: "masukkan ke keranjang dari toko haven.store: " +
+  //             "breadboard 830, jumper dupont. Jangan checkout.",
+  //       constraints: ["toko haven.store", "jangan checkout"],
+  //       startUrl: "https://haven.store" },
+  //     async (state) => decideNextAction(state.snapshot));
+  async runSpecialist(task, decide) {
+    if (typeof decide !== "function") {
+      throw new Error("runSpecialist butuh fungsi decide(state) -> aksi");
+    }
+    let state = await this.specialistStart(task);
+    while (state.status === "running") {
+      const action = await decide(state);
+      state = await this.specialistStep(state.taskId, action);
+    }
+    return state;
+  }
+
+  // Nama konsep agen kecil untuk lingkaran yang sama.
+  async runChildTask(task, decide) {
+    return this.runSpecialist(task, decide);
   }
 
   // --- Jembatan file -----------------------------------------------------
@@ -1363,6 +1513,10 @@ Contoh (alur background: agent kerja di slotnya sendiri, layar user tidak pindah
   node musehub-agent.mjs upload --file /tmp/foto.jpg --mode input --selector 'input[type=file]'
   node musehub-agent.mjs pin_work                           # tahan jendela kerja (tidak ditutup otomatis 20 mnt)
   node musehub-agent.mjs unpin_work                         # lepas pin (timer tutup otomatis mulai)
+  node musehub-agent.mjs specialist_start '{"goal":"cari breadboard 830 di haven.store, masukkan keranjang. Jangan checkout.","constraints":["jangan checkout"],"startUrl":"https://haven.store"}'
+  node musehub-agent.mjs specialist_step '{"taskId":"spec-...","action":{"type":"semantic_act","action":"click","role":"button","name":"Add to cart"}}'
+  node musehub-agent.mjs specialist_status                  # status+langkah+snapshot agen kecil induk ini
+  node musehub-agent.mjs specialist_stop '{"taskId":"spec-..."}'
   node musehub-agent.mjs release                            # selesai: lepas lock+slot+pill
 
 Catatan background/pause:

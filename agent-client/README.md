@@ -225,6 +225,93 @@ menerima `imageBase64`/`pngBase64`/`jpegBase64`/`dataUrl`). Frame relay
 dibatasi 2 MB, jadi device sebaiknya mengompres screenshot (mis. JPEG /
 downscale) agar muat.
 
+## Agen kecil browser 1.4 (nempel di MuseHub)
+
+Sejak seri **1.4.0** (`versionName`/`tag` selaras `1.4.<run>`) tiap
+agent punya **agen kecilnya masing-masing** yang nempel di WebView
+slotnya sendiri: slot 5 punya **Bodhi kecil**, slot Milo punya
+**Milo kecil**, dan seterusnya. Agen kecil tidak bisa masuk slot agent
+lain; tugas, status, log, dan laporan terisolasi per agent induk
+(ACL slot + kepemilikan tugas), satu tugas aktif per induk.
+
+**Otaknya tetap agen induk masing-masing.** Induk memberi tugas dalam
+bahasa biasa beserta aturan/batasan dan kondisi berhenti, memutuskan
+tiap langkah dari snapshot DOM ringkas lewat relay, dan menerima
+laporan hasil akhir + bukti. Badan agen kecil dibuat di dalam MuseHub;
+tidak ada model AI lain di app dan tidak ada API key.
+
+Cara kerjanya sama seperti spesialis cloud browser, beda tempat:
+terima tugas bahasa biasa → baca halaman dari DOM (snapshot semantik
+ringkas, bukan screenshot) → satu aksi keputusan induk → ulangi
+sampai induk menyatakan selesai. Halaman yang muncul di tengah jalan
+ditangani induk: popup
+WebView slot itu ikut di-snapshot (`snapshot.popups` +
+`snapshot.popupSnapshot`, aksi bisa `target:"popup"`) dan dialog
+halaman ditandai (`snapshot.dialogPresent`), supaya induk bisa
+memutuskan langkah berikutnya. Tujuannya cepat: satu tugas utuh,
+tanpa perintah klik satu-satu dan screenshot bolak-balik dari luar.
+
+### Format tugas, langkah, status, laporan
+
+```json
+// specialist_start (induk -> agen kecilnya)
+{"goal":"masukkan ke keranjang dari toko haven.store: breadboard 830, jumper dupont, pin header, 2N2222, resistor 1K/10K/15K/4K7, step down LM2596. Jangan checkout.",
+ "constraints":["toko haven.store","jangan checkout"],
+ "stopConditions":["captcha","password"],
+ "startUrl":"https://haven.store"}
+
+// specialist_step (keputusan induk; satu aksi per langkah)
+{"taskId":"spec-...","action":{"type":"semantic_act","action":"click","role":"button","name":"Add to cart","context":"breadboard 830"}}
+// type aksi: navigate | semantic_act | click | type | scroll | read | back | done | fail
+// selesai: {"type":"done","summary":"...","evidence":{...}}
+```
+
+- `specialist_status` / `specialist_report` — `childName` (mis.
+  "Bodhi kecil"), `parentAgentId`/`parentAgentName`, slot, status
+  (`running|paused|done|failed|stopped|interrupted`),
+  langkah ke berapa, `brain:"induk"`, `controls.parent` vs
+  `controls.user` (yang diatur induk vs kendali user/app), alasan
+  berhenti,
+  log aksi terakhir (nilai isian tidak pernah masuk log), laporan
+  akhir + bukti, dan snapshot terakhir. Status yang sama terlihat user
+  di pengaturan Kendali (*Agen kecil browser*) dan di hasil perintah
+  `status` (field `specialist`, hanya tugas induk pemanggil).
+- `specialist_resume` — lanjutkan tugas `paused` setelah user
+  melepas pause lewat pill.
+- `specialist_stop` — hentikan tugas; sesi induk di-release.
+- Shopee tetap hanya Milo slot 1 dan Bodhi slot 5 setelah izin HP;
+  agen kecil induk lain tetap diblokir Shopee di slotnya.
+- Selesai/gagal/dihentikan = **release otomatis** (lock+slot+pill
+  lepas); laporan tetap bisa diambil induk. Tugas aktif yang
+  app-nya mati menjadi `interrupted`, tidak dilanjutkan diam-diam.
+
+### Agen kecil tanpa batasan sendiri; kendali user tetap ada
+
+Agen kecil **tidak punya batasan sendiri**: tidak ada batas langkah,
+tidak ada berhenti paksa karena captcha/password/OTP/checkout,
+halaman pembayaran, atau field sensitif, dan tidak ada aturan gerak
+(jeda/scroll) yang dipaksakan app. Semuanya diatur induk lewat
+`goal`/`constraints`/`stopConditions` dan tiap `action` (termasuk
+`delayMs`, `dy` scroll, `snapshotLimit` bila induk mau); induk juga
+yang menangani halaman yang muncul di tengah jalan dan memutuskan
+`done`/`fail`/`specialist_stop`.
+
+Yang tetap berlaku bukan batasan agen kecil, melainkan **kendali
+user/app**: pill pause user (interaksi manual di halaman kerja
+menghentikan langkah berikutnya sampai user melepasnya dan induk
+memanggil `specialist_resume`), ACL slot + isolasi antar agen kecil,
+izin Shopee per agent, dan approval pembayaran/checkout di HP.
+Error aksi — termasuk kendali user yang menolak aksi itu
+(`approval_denied`, `forbidden`) — kembali ke induk sebagai
+`actionError`; tugas tetap `running` dan induk yang memutuskan
+langkah berikutnya. Contoh tugas keranjang di atas hanya contoh
+format — jangan checkout.
+
+Library client: `specialistStart/Step/Status/Report/Resume/Stop`,
+`runSpecialist(task, decide)` / `runChildTask(task, decide)` untuk
+lingkaran induk → agen kecilnya, `childNameFor(parentName)`, dan
+`assertOwnSpecialistTask(state, parentAgentId)`.
+
 ## Library
 
 ```js
