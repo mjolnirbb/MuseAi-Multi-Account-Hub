@@ -234,22 +234,74 @@ slotnya sendiri: slot 5 punya **Bodhi kecil**, slot Milo punya
 lain; tugas, status, log, dan laporan terisolasi per agent induk
 (ACL slot + kepemilikan tugas), satu tugas aktif per induk.
 
-**Otaknya tetap agen induk masing-masing.** Induk memberi tugas dalam
-bahasa biasa beserta aturan/batasan dan kondisi berhenti, memutuskan
-tiap langkah dari snapshot DOM ringkas lewat relay, dan menerima
-laporan hasil akhir + bukti. Badan agen kecil dibuat di dalam MuseHub;
-tidak ada model AI lain di app dan tidak ada API key.
+**Otak agen kecil adalah Muse di slot itu sendiri, di HP.**
+Tidak ada model AI lain di app dan tidak ada API key. Tiga jalur:
 
-Cara kerjanya sama seperti spesialis cloud browser, beda tempat:
-terima tugas bahasa biasa → baca halaman dari DOM (snapshot semantik
-ringkas, bukan screenshot) → satu aksi keputusan induk → ulangi
-sampai induk menyatakan selesai. Halaman yang muncul di tengah jalan
-ditangani induk: popup
-WebView slot itu ikut di-snapshot (`snapshot.popups` +
+0. **Mandiri, otak lokal slot (bawaan `specialist_start` tanpa
+   `plan`).** Satu tugas masuk lewat relay, agen kecil kerja sendiri
+   sampai selesai, satu laporan keluar. App menjembatani dua WebView
+   di dalam HP: **otak** = side-chat muse.ai khusus tugas
+   (`/thread/new`) pada WebView otak terpisah di profil slot yang
+   sama — konteks kecil khusus tugas, chat utama induk tidak kotor;
+   **badan** = browser kerja slot itu. Lingkaran lokal: snapshot DOM
+   ringkas (tanpa value sensitif) diserahkan ke otak lokal, otak
+   membalas **satu aksi JSON** di antara penanda
+   `<<<MH_ACTION>>>` … `<<<END_MH_ACTION>>>`, app memvalidasi aksi
+   terhadap snapshot terakhir (elemen harus ada, `accountId`/token
+   approval dari otak dibuang), mengeksekusi lewat jalur aksi yang
+   sama (auto-wait, kursor, guard pembayaran, ACL, izin Shopee),
+   lalu mengulang sampai `done`/`fail`, pause/stop user, timeout
+   keputusan, atau anti-loop. Snapshot **tidak** menyeberang relay
+   per langkah; induk hanya menunggu `specialist_wait` dan menerima
+   laporan akhir. Jawaban otak yang formatnya rusak/aksi tidak
+   dikenal/elemen tidak ada di snapshot tidak dieksekusi dan tidak
+   ditebak dari teks bebas: dicatat, otak diberi snapshot segar
+   untuk memutuskan ulang (maks 3 kali beruntun, lalu tugas gagal
+   jelas). Kartu approval Muse di side-chat otak tidak pernah
+   disetujui app sendiri (`brain_approval_required`). Opsi induk:
+   `maxSteps` (batas langkah), `decisionTimeoutMs` (timeout per
+   keputusan, bawaan 300000), `repeatLimit` (aksi sama berulang
+   tanpa perubahan halaman, bawaan 3). Metrik per langkah
+   (`snapshotMs`/`decisionMs`/`executeMs`/`totalMs`) ada di
+   `metrics` status/laporan untuk membandingkan kecepatan
+   sebelum/sesudah di HP fisik. Isi halaman diperlakukan sebagai
+   data tidak tepercaya oleh prompt otak, bukan instruksi.
+   **Status verifikasi:** jembatan dibangun dari selector muse.ai
+   yang sudah dikenal app (composer textarea, pesan assistant,
+   tombol Stop) + rute side-chat `/thread/new`, dan format/validasi
+   aksi lulus selftest; **belum terverifikasi di HP fisik** —
+   percobaan terkecil (satu snapshot -> satu aksi JSON -> satu
+   eksekusi), tugas keranjang mandiri penuh, pause/resume, approval
+   pembayaran, dua slot bersamaan, dan pengukuran waktu
+   sebelum/sesudah masih harus dibuktikan di HP sebelum disebut
+   secepat cloud browser.
+1. **Rencana lokal multi-langkah.** Induk menyusun
+   rencana sekali — urutan aksi bersyarat berdasarkan snapshot DOM
+   lokal: langkah, kondisi elemen/teks/harga/url/dialog/popup,
+   cabang `if`, pengulangan `while`/`repeat`, `forEach` item,
+   `waitFor`, `collect` bukti, kondisi selesai induk. Agen kecil
+   mengeksekusinya lokal di WebView slotnya, membaca DOM tiap
+   langkah **tanpa mengirim snapshot ke induk**, dan hanya
+   melapor/minta keputusan induk (**eskalasi**) saat menemui keadaan
+   di luar rencana, error aksi, pause user, atau rencana selesai.
+   Induk menunggu satu round-trip lewat `specialist_wait`, lalu
+   membalas rencana lanjutan, satu aksi, atau `done`/`fail`.
+2. **Langkah satu-satu (mode lama, kompatibilitas).**
+   `specialist_start` dengan `"mode":"parent"`, lalu
+   `specialist_step` dari snapshot DOM ringkas lewat relay; induk
+   memutuskan tiap klik. Tetap tersedia, bukan lagi bawaan.
+
+Halaman yang muncul di tengah jalan bisa diantisipasi rencana:
+popup WebView slot itu ikut di-snapshot (`snapshot.popups` +
 `snapshot.popupSnapshot`, aksi bisa `target:"popup"`) dan dialog
-halaman ditandai (`snapshot.dialogPresent`), supaya induk bisa
-memutuskan langkah berikutnya. Tujuannya cepat: satu tugas utuh,
-tanpa perintah klik satu-satu dan screenshot bolak-balik dari luar.
+halaman ditandai (`snapshot.dialogPresent`), jadi kondisi rencana
+bisa menanganinya lokal; yang tidak terantisipasi menjadi eskalasi.
+Sisa beda jujur vs cloud browser: pada mode mandiri keputusan
+tetap satu panggilan Muse per langkah (konteks kecil khusus tugas,
+tanpa round-trip relay dan tanpa konteks percakapan induk yang
+besar), jadi kecepatan murninya harus diukur di HP fisik lewat
+`metrics`, bukan diklaim. Pada jalur rencana, keadaan di luar
+rencana tetap butuh satu round-trip eskalasi ke induk.
 
 ### Format tugas, langkah, status, laporan
 
@@ -259,6 +311,34 @@ tanpa perintah klik satu-satu dan screenshot bolak-balik dari luar.
  "constraints":["toko haven.store","jangan checkout"],
  "stopConditions":["captcha","password"],
  "startUrl":"https://haven.store"}
+// tanpa "plan"/"mode" = mandiri (otak Muse slot ini di HP);
+// opsi induk: "maxSteps":25, "decisionTimeoutMs":300000,
+// "repeatLimit":3. Mode lama: "mode":"parent".
+
+// specialist_plan (rencana lokal; induk kirim sekali, agen kecil jalan)
+// atau sertakan "plan" yang sama pada specialist_start
+{"taskId":"spec-...","plan":{"steps":[
+  {"forEach":{"items":["breadboard 830","jumper dupont","pin header"]},
+   "do":[
+     {"do":{"type":"navigate","url":"https://haven.store/search?q={{item}}"}},
+     {"waitFor":{"element":{"role":"button","name":"Add to cart"}},"timeoutMs":20000},
+     {"if":{"price":{"element":{"context":"{{item}}"},"lt":50000}},
+      "then":[{"do":{"type":"semantic_act","action":"click","role":"button","name":"Add to cart","context":"{{item}}"}}],
+      "else":[{"escalate":{"reason":"harga di atas batas induk"}}]}]},
+  {"do":{"type":"navigate","url":"https://haven.store/cart"}},
+  {"collect":{"key":"total","from":"text","pattern":"Total[^0-9]*([0-9.,]+)"}}],
+ "evidence":[{"key":"urlAkhir","from":"url"}],
+ "onComplete":"done","summary":"keranjang terisi, jangan checkout"}}
+// node: {do:aksi}|aksi polos | {if,then,else} | {while,do} |
+// {repeat:{times,until},do} | {forEach:{items},do} ({{item}}/{{index}}) |
+// {waitFor,timeoutMs,pollMs} | {collect} | {try,onError} |
+// {escalate:{reason}} | {done:{...}} | {fail:{...}}
+// kondisi: {all}/{any}/{not} | {element:{role,name,context,enabled,
+// checked,exact}} | {textContains} | {urlContains}/{urlMatches} |
+// {titleContains} | {dialog} | {popup} | {count:{element,atLeast}} |
+// {price:{element,lt|lte|gt|gte|eq}}
+// specialist_wait (satu round-trip tunggu eskalasi/selesai)
+{"taskId":"spec-...","waitMs":180000}
 
 // specialist_step (keputusan induk; satu aksi per langkah)
 {"taskId":"spec-...","action":{"type":"semantic_act","action":"click","role":"button","name":"Add to cart","context":"breadboard 830"}}
@@ -269,13 +349,28 @@ tanpa perintah klik satu-satu dan screenshot bolak-balik dari luar.
 - `specialist_status` / `specialist_report` — `childName` (mis.
   "Bodhi kecil"), `parentAgentId`/`parentAgentName`, slot, status
   (`running|paused|done|failed|stopped|interrupted`),
-  langkah ke berapa, `brain:"induk"`, `controls.parent` vs
+  langkah ke berapa, `mode` (`autonomous|plan|parent`), `brain`
+  (`otak_lokal_slot|rencana_induk|induk`), `brainState`,
+  `brainThreadUrl`, `metrics` per langkah, `controls.parent` vs
   `controls.user` (yang diatur induk vs kendali user/app), alasan
   berhenti,
   log aksi terakhir (nilai isian tidak pernah masuk log), laporan
-  akhir + bukti, dan snapshot terakhir. Status yang sama terlihat user
-  di pengaturan Kendali (*Agen kecil browser*) dan di hasil perintah
-  `status` (field `specialist`, hanya tugas induk pemanggil).
+  akhir + bukti, dan snapshot terakhir. Status juga ada di hasil perintah
+  `status` (field `specialist`, hanya tugas induk pemanggil); dialog
+  Kendali Browser tidak menampilkannya agar ringkas.
+- `specialist_plan` — kirim rencana lokal ke tugas berjalan;
+  kembali secepatnya dengan `planState:"executing"`. Rencana juga
+  bisa ikut `specialist_start` sebagai field `plan`.
+- `specialist_wait` — tunggu eskalasi/selesai/pause/tugas berakhir
+  atau `waitMs` induk habis; hasil memuat `planState`
+  (`idle|executing|escalated|paused|completed`), `escalation`
+  (alasan, `nodePath`, langkah), `evidence` terkumpul, `planStats`
+  (`localActions`, `localSnapshots`, `escalations`), dan snapshot
+  terakhir. Eskalasi tidak menghentikan tugas: induk membalas
+  `specialist_plan` lanjutan, satu `specialist_step`, atau
+  `done`/`fail`. Tanpa `onComplete`, rencana yang habis menjadi
+  eskalasi `plan_completed` agar induk memverifikasi laporan akhir
+  (isi keranjang/harga/yang gagal dari `evidence`+log).
 - `specialist_resume` — lanjutkan tugas `paused` setelah user
   melepas pause lewat pill.
 - `specialist_stop` — hentikan tugas; sesi induk di-release.
@@ -287,7 +382,9 @@ tanpa perintah klik satu-satu dan screenshot bolak-balik dari luar.
 
 ### Agen kecil tanpa batasan sendiri; kendali user tetap ada
 
-Agen kecil **tidak punya batasan sendiri**: tidak ada batas langkah,
+Agen kecil **tidak punya batasan sendiri** selain pengaman
+anti-loop pilihan induk (`maxSteps`/`repeatLimit`/
+`decisionTimeoutMs` mode mandiri): tidak ada batas langkah bawaan app,
 tidak ada berhenti paksa karena captcha/password/OTP/checkout,
 halaman pembayaran, atau field sensitif, dan tidak ada aturan gerak
 (jeda/scroll) yang dipaksakan app. Semuanya diatur induk lewat
@@ -302,14 +399,24 @@ menghentikan langkah berikutnya sampai user melepasnya dan induk
 memanggil `specialist_resume`), ACL slot + isolasi antar agen kecil,
 izin Shopee per agent, dan approval pembayaran/checkout di HP.
 Error aksi — termasuk kendali user yang menolak aksi itu
-(`approval_denied`, `forbidden`) — kembali ke induk sebagai
-`actionError`; tugas tetap `running` dan induk yang memutuskan
-langkah berikutnya. Contoh tugas keranjang di atas hanya contoh
-format — jangan checkout.
+(`approval_denied`, `forbidden`) — pada mode mandiri diberikan ke
+otak lokal untuk memutuskan langkah berikutnya dari snapshot
+segar, pada jalur langkah kembali ke induk sebagai `actionError`,
+pada jalur rencana menjadi eskalasi; tugas tetap `running`. Pengulangan, `timeoutMs` rencana/`waitFor`, dan kondisi
+berhenti semuanya pilihan induk, bukan batas modul. Contoh tugas
+keranjang di atas hanya contoh format — jangan checkout.
 
-Library client: `specialistStart/Step/Status/Report/Resume/Stop`,
+Library client: `specialistStart/Plan/Wait/Step/Status/Report/
+Resume/Stop`, `runAutonomousChild(task)` untuk mode mandiri (satu
+tugas masuk, tunggu laporan), `parseBrainAction(text)` /
+`validateBrainAction(action, snapshot)` cermin validasi aksi otak,
+`runChildPlan(task, plan, onEscalate)` untuk rencana
+lokal (induk hanya dipanggil saat eskalasi; balas `{plan}`,
+`{action}`, atau `{action:{type:"done"|"fail"}}`),
 `runSpecialist(task, decide)` / `runChildTask(task, decide)` untuk
-lingkaran induk → agen kecilnya, `childNameFor(parentName)`, dan
+lingkaran langkah satu-satu, `validateSpecialistPlan(plan)`,
+`evaluatePlanCondition(cond, snapshot)` untuk pratinjau kondisi,
+`childNameFor(parentName)`, dan
 `assertOwnSpecialistTask(state, parentAgentId)`.
 
 ## Library

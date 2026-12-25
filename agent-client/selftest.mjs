@@ -51,6 +51,13 @@ import {
   assertOwnSpecialistTask,
   validateSpecialistTask,
   validateSpecialistAction,
+  validateSpecialistPlan,
+  validatePlanCondition,
+  evaluatePlanCondition,
+  parseBrainAction,
+  validateBrainAction,
+  brainActionSignature,
+  planParseNumber,
 } from "./musehub-agent.mjs";
 // Relay diimpor langsung untuk menguji verifikasi sig2 + anti-replay
 // nonce pada implementasi aslinya (Room dengan storage/socket mock).
@@ -1144,8 +1151,8 @@ try {
       "pin tidak bocor antar slot");
     assert.ok(remoteKt.includes('setOf("status", "list_accounts", "release", "pin_work", "unpin_work",'),
       "pin/unpin boleh selama pause");
-    assert.ok(remoteKt.includes('"specialist_status", "specialist_report", "specialist_stop")'),
-      "status/laporan/stop spesialis boleh selama pause, langkah tidak");
+    assert.ok(remoteKt.includes('"specialist_status", "specialist_report", "specialist_stop",'),
+      "status/laporan/stop/wait spesialis boleh selama pause, langkah/rencana tidak");
     assert.ok(hubKt2.includes("fun closeWorkView(id: Int): Boolean"), "Hub bisa tutup jendela kerja saja");
     assert.ok(mainKt2.includes("toggleUserWorkPin"), "tekan lama globe pin manual");
     assert.ok(COMMANDS.includes("pin_work") && COMMANDS.includes("unpin_work"));
@@ -1279,6 +1286,7 @@ try {
     for (const needle of [
       "showShopeeGrantDialog", "onShopeeGrantRequest",
       "RemoteControl.setAgentShopee(agent.agentId, now)",
+      "RemoteControl.revokeAgent(agent.agentId)",
     ]) assert.ok(mainKt.includes(needle), `UI izin Shopee: ${needle}`);
 
     // Guard JS persis dari RemoteControl.kt di DOM palsu minimal.
@@ -1433,7 +1441,8 @@ try {
 
   // Agen kecil 1.4: induk -> agen kecilnya, format tugas/aksi tanpa
   // batasan spesialis (semua diatur induk), isolasi antar induk.
-  for (const c of ["specialist_start", "specialist_step",
+  for (const c of ["specialist_start", "specialist_plan",
+      "specialist_wait", "specialist_step",
       "specialist_status", "specialist_report", "specialist_resume",
       "specialist_stop"]) {
     assert.ok(COMMANDS.includes(c), `COMMANDS harus memuat ${c}`);
@@ -1446,8 +1455,30 @@ try {
     snapshotLimit: 250,
     startUrl: "https://haven.store",
   });
-  assert.equal("brain" in task, false, "otak agen kecil selalu induk, tanpa pilihan model");
-  assert.equal("maxSteps" in task, false, "agen kecil tanpa batas langkah dari app");
+  assert.equal("brain" in task, false,
+    "tidak ada pilihan model/API key; otak mandiri = Muse slot itu");
+  assert.equal("mode" in task, false,
+    "tanpa mode: app memakai mandiri (otak lokal slot) sebagai bawaan");
+  assert.equal("maxSteps" in task, false,
+    "maxSteps hanya bila induk memasangnya sendiri");
+  const autonomous = validateSpecialistTask({
+    goal: "cek keranjang", maxSteps: 25,
+    decisionTimeoutMs: 120_000, repeatLimit: 2,
+  });
+  assert.equal(autonomous.maxSteps, 25);
+  assert.equal(autonomous.decisionTimeoutMs, 120_000);
+  assert.equal(autonomous.repeatLimit, 2);
+  assert.equal(validateSpecialistTask(
+    { goal: "x", mode: "induk" }).mode, "parent",
+    "mode lama induk tetap kompatibel");
+  assert.throws(() => validateSpecialistTask(
+    { goal: "x", maxSteps: 0 }), /maxSteps/);
+  assert.throws(() => validateSpecialistTask(
+    { goal: "x", decisionTimeoutMs: 5 }), /decisionTimeoutMs/);
+  assert.throws(() => validateSpecialistTask(
+    { goal: "x", repeatLimit: 99 }), /repeatLimit/);
+  assert.throws(() => validateSpecialistTask(
+    { goal: "x", mode: "gemini" }), /tidak dikenal/);
   assert.equal(task.snapshotLimit, 250, "ukuran snapshot diatur induk");
   assert.deepEqual(task.constraints, ["toko haven.store", "jangan checkout"]);
   assert.throws(() => validateSpecialistTask({}), /goal/);
@@ -1479,13 +1510,15 @@ try {
   const bodhiState = {
     taskId: "spec-b", childName: "Bodhi kecil",
     parentAgentId: "bodhi-id", parentAgentName: "Bodhi",
-    accountId: 5, brain: "induk", status: "done",
+    accountId: 5, mode: "autonomous", brain: "otak_lokal_slot",
+    status: "done",
     report: { summary: "keranjang terisi", evidence: { items: 2 } },
   };
   const miloState = {
     taskId: "spec-m", childName: "Milo kecil",
     parentAgentId: "milo-id", parentAgentName: "Milo",
-    accountId: 1, brain: "induk", status: "running",
+    accountId: 1, mode: "autonomous", brain: "otak_lokal_slot",
+    status: "running",
   };
   assert.equal(assertOwnSpecialistTask(bodhiState, "bodhi-id"), bodhiState);
   assert.equal(assertOwnSpecialistTask(miloState, "milo-id"), miloState);
@@ -1495,6 +1528,175 @@ try {
     /milik induk lain/, "Bodhi tidak boleh membaca tugas Milo kecil");
   assert.equal(bodhiState.report.summary, "keranjang terisi");
   ok("isolasi agen kecil per induk + laporan kembali ke induk pemilik");
+
+  // Rencana lokal multi-langkah: induk menyusun sekali, agen kecil
+  // mengeksekusi lokal dari DOM; eskalasi hanya di luar rencana.
+  {
+    const plan = validateSpecialistPlan({
+      steps: [
+        { forEach: { items: ["breadboard 830", "jumper dupont"] },
+          do: [
+            { do: { type: "navigate",
+                    url: "https://haven.store/search?q={{item}}" } },
+            { waitFor: { element: { role: "button", name: "Add to cart" } },
+              timeoutMs: 20000 },
+            { if: { price: { element: { context: "{{item}}" }, lt: 50000 } },
+              then: [{ do: { type: "semantic_act", action: "click",
+                              role: "button", name: "Add to cart",
+                              context: "{{item}}" } }],
+              else: [{ escalate: { reason: "harga di atas batas induk" } }] },
+          ] },
+        { while: { dialog: true },
+          do: [{ do: { type: "semantic_act", action: "click",
+                        role: "button", name: "Tutup" } }] },
+        { do: { type: "navigate", url: "https://haven.store/cart" } },
+        { collect: { key: "total", from: "text",
+                     pattern: "Total[^0-9]*([0-9.,]+)" } },
+      ],
+      evidence: [{ key: "urlAkhir", from: "url" }],
+      onComplete: "done",
+      summary: "keranjang terisi, jangan checkout",
+    });
+    assert.equal(plan.steps.length, 4);
+    assert.equal(plan.onComplete, "done");
+    assert.throws(() => validateSpecialistPlan({}), /steps/);
+    assert.throws(() => validateSpecialistPlan({
+      steps: [{ lompat: {} }] }), /tidak dikenal/);
+    assert.throws(() => validateSpecialistPlan({
+      steps: [{ if: { warna: "merah" }, then: [] }] }), /tidak dikenal/);
+    assert.throws(() => validatePlanCondition({}), /tidak dikenal/);
+    // Rencana bisa ikut specialist_start sekali kirim.
+    const taskWithPlan = validateSpecialistTask({
+      goal: "keranjang haven.store, jangan checkout", plan });
+    assert.equal(taskWithPlan.plan.steps.length, 4);
+
+    // Kondisi atas snapshot DOM lokal: elemen, harga, dialog, popup,
+    // teks, url, count, all/any/not.
+    const snapCart = {
+      url: "https://haven.store/search?q=breadboard",
+      title: "Search breadboard",
+      dialogPresent: false,
+      popups: [],
+      elements: [
+        { role: "button", name: "Add to cart", enabled: true,
+          context: "breadboard 830 Rp25.000" },
+        { role: "link", name: "Keranjang", context: "2 item" },
+      ],
+    };
+    assert.equal(evaluatePlanCondition(
+      { element: { role: "button", name: "Add to cart" } }, snapCart), true);
+    assert.equal(evaluatePlanCondition(
+      { element: { role: "button", name: "Checkout" } }, snapCart), false);
+    assert.equal(evaluatePlanCondition(
+      { price: { element: { context: "breadboard" }, lt: 50000 } },
+      snapCart), true, "harga Rp25.000 di bawah batas induk");
+    assert.equal(evaluatePlanCondition(
+      { price: { element: { context: "breadboard" }, lt: 10000 } },
+      snapCart), false, "cabang else/eskalasi bila harga lewat batas");
+    assert.equal(planParseNumber("Rp1.250.000"), 1250000);
+    assert.equal(evaluatePlanCondition(
+      { all: [{ urlContains: "haven.store" },
+              { not: { dialog: true } },
+              { count: { element: { role: "button" }, atLeast: 1 } }] },
+      snapCart), true);
+    assert.equal(evaluatePlanCondition(
+      { any: [{ textContains: "stok habis" }, { popup: true }] },
+      snapCart), false);
+    const snapDialog = { ...snapCart, dialogPresent: true,
+      popups: [{ index: 0 }] };
+    assert.equal(evaluatePlanCondition({ dialog: true }, snapDialog), true);
+    assert.equal(evaluatePlanCondition({ popup: true }, snapDialog), true);
+
+    // Simulasi alur rencana lokal: forEach dua item jalan tanpa
+    // keputusan induk per langkah; item kedua harga lewat batas ->
+    // cabang eskalasi (induk baru dipanggil di titik itu).
+    const snapsByItem = {
+      "breadboard 830": snapCart,
+      "jumper dupont": {
+        ...snapCart,
+        elements: [{ role: "button", name: "Add to cart", enabled: true,
+                     context: "jumper dupont Rp75.000" }],
+      },
+    };
+    const localActions = [];
+    let escalated = null;
+    for (const item of plan.steps[0].forEach.items) {
+      const snap = snapsByItem[item];
+      const priceCond = JSON.parse(JSON.stringify(
+        plan.steps[0].do[2].if).replaceAll("{{item}}", item));
+      if (evaluatePlanCondition(priceCond, snap)) {
+        localActions.push(`add:${item}`);
+      } else {
+        escalated = plan.steps[0].do[2].else[0].escalate.reason;
+      }
+    }
+    assert.deepEqual(localActions, ["add:breadboard 830"],
+      "item dalam rencana dieksekusi lokal tanpa round-trip induk");
+    assert.equal(escalated, "harga di atas batas induk",
+      "di luar rencana -> eskalasi ke induk");
+    ok("rencana lokal: kondisi DOM, cabang harga, forEach, eskalasi");
+  }
+
+  // Otak lokal slot: format aksi kaku, validasi snapshot, timeout,
+  // anti-loop, sanitasi (accountId/token persetujuan dibuang).
+  {
+    const snap = {
+      url: "https://haven.store/cart", title: "Keranjang",
+      elements: [
+        { n: 1, ref: "s1.1", role: "button", name: "Checkout",
+          context: "total Rp100.000", enabled: true },
+        { n: 2, ref: "s1.2", role: "textbox", name: "Cari produk",
+          enabled: true },
+      ],
+      popupSnapshot: { elements: [
+        { n: 1, ref: "p1.1", role: "button", name: "Tutup",
+          enabled: true }] },
+    };
+    const parsed = parseBrainAction(
+      "Baik.\n<<<MH_ACTION>>>\n" +
+      '{"type":"semantic_act","action":"click","ref":"s1.1",' +
+      '"accountId":5,"approvedToken":"x"}\n<<<END_MH_ACTION>>>');
+    const clean = validateBrainAction(parsed, snap);
+    assert.equal(clean.ref, "s1.1");
+    assert.equal("accountId" in clean, false,
+      "otak tidak bisa pindah slot lewat accountId");
+    assert.equal("approvedToken" in clean, false,
+      "otak tidak bisa menyuntik token approval pembayaran");
+    assert.equal(parseBrainAction("klik saja tombol Checkout"), null,
+      "teks bebas tanpa penanda ditolak, tidak ditebak");
+    assert.equal(parseBrainAction(
+      "<<<MH_ACTION>>>{rusak<<<END_MH_ACTION>>>"), null);
+    assert.throws(() => validateBrainAction(
+      { type: "semantic_act", action: "click", ref: "s9.9" }, snap),
+      /tidak ada di snapshot/, "elemen di luar snapshot ditolak");
+    assert.throws(() => validateBrainAction(
+      { type: "semantic_act", action: "click", name: "Bayar" }, snap),
+      /tidak ada di snapshot/);
+    assert.throws(() => validateBrainAction(
+      { type: "navigate", url: "javascript:alert(1)" }, snap),
+      /http\/https/);
+    assert.throws(() => validateBrainAction(
+      { type: "navigate", url: "https://u:p@haven.store" }, snap),
+      /kredensial/);
+    assert.throws(() => validateBrainAction(
+      { type: "checkout" }, snap), /tidak dikenal/);
+    assert.equal(validateBrainAction(
+      { type: "semantic_act", target: "popup", action: "click",
+        ref: "p1.1" }, snap).target, "popup",
+      "popup tak terduga ditangani otak dari snapshot popup");
+    // Anti-loop: aksi sama = tanda tangan sama; nilai isian tidak ikut.
+    const a1 = brainActionSignature(
+      { type: "semantic_act", action: "fill", ref: "s1.2",
+        value: "rahasia-otp-123" });
+    const a2 = brainActionSignature(
+      { type: "semantic_act", action: "fill", ref: "s1.2",
+        value: "lain" });
+    assert.ok(!a1.includes("rahasia-otp-123"),
+      "nilai isian sensitif tidak masuk tanda tangan/log");
+    assert.equal(a1.replace(/<\d+ char>/, "<n>"),
+      a2.replace(/<\d+ char>/, "<n>"));
+    ok("otak lokal: aksi JSON kaku, validasi, anti-loop, sanitasi");
+  }
 
   // Seri versi 1.4 selaras + penanda agen kecil di app: ACL tugas milik
   // induk sendiri, nama agen kecil, popup/dialog tak terduga, dan
@@ -1514,11 +1716,22 @@ try {
       "specialist_start", "specialist_step", "ownSpecialistTask",
       "tugas agen kecil itu milik induk lain",
       "childName", "parentAgentId", "parentAgentName",
-      '"brain", "induk"', "otak induk via relay",
+      '"brain"', "otak_lokal_slot", "otak lokal slot",
+      "launchAutonomousChild", "runAutonomousChild",
+      "parseBrainAction", "validateBrainAction",
+      "<<<MH_ACTION>>>", "brain_timeout", "brain_action_invalid",
+      "brain_approval_required", "anti_loop", "max_steps",
+      "snapshotMs", "decisionMs", "executeMs",
       "popupSnapshot", "dialogPresent",
       "specialistParentDelay", '"controls"', '"parent"', '"user"',
       "pill_pause", "slot_acl", "shopee_permission", "payment_approval",
       "actionError",
+      // Rencana lokal multi-langkah + eskalasi ke induk:
+      "specialist_plan", "specialist_wait", "launchSpecialistPlan",
+      "executePlanNodes", "evalPlanCondition", "PlanEscalate",
+      '"planState"', '"escalation"', '"planStats"',
+      "localActions", "localSnapshots", "plan_completed",
+      "wait_timeout", "forEach", "collectPlanEvidence",
     ]) {
       assert.ok(kotlinAll.includes(marker),
         `RemoteControl.kt harus memuat ${marker}`);
@@ -1526,8 +1739,9 @@ try {
     for (const banned of [
       "generativelanguage", "x-goog-api-key", "waitingForKey",
       "lastModelUsed", "setSpecialistGeminiConfig",
-      // Batasan spesialis yang dicabut tidak boleh kembali:
-      "maxSteps", "specialistActionBlock", "specialistSnapshotBlock",
+      // Batasan spesialis lama yang dicabut tidak boleh kembali
+      // (maxSteps sekarang opsional dari induk, bukan batas app):
+      "specialistActionBlock", "specialistSnapshotBlock",
       "specialistHumanDelay", "SPECIALIST_BLOCKED",
     ]) {
       assert.ok(!kotlinAll.includes(banned),
@@ -1538,8 +1752,14 @@ try {
     const mainActivity = fs.readFileSync(
       new URL("../app/src/main/java/com/example/musehub/MainActivity.kt",
         import.meta.url), "utf8");
-    assert.ok(mainActivity.includes("Agen kecil browser"));
-    assert.ok(mainActivity.includes("specialistStatusText"));
+    // Dialog Kendali ringkas: tanpa teks status/langkah agen kecil,
+    // daftar agent tetap ada dengan nama penuh dan aksi kecil.
+    assert.ok(!mainActivity.includes('sectionTitle("Agen kecil browser")'));
+    assert.ok(!mainActivity.includes("specialistStatusText()"));
+    for (const needle of ["URL relay", "Kode pairing (deviceId)",
+      "Sidik jari device", "Kursor agent", "Agent yang diizinkan",
+      "Ubah slot", "Cabut agent"])
+      assert.ok(mainActivity.includes(needle), `dialog Kendali: ${needle}`);
     assert.ok(!/gemini/i.test(mainActivity),
       "pengaturan Kendali tidak boleh memuat model/API key");
     const client = fs.readFileSync(

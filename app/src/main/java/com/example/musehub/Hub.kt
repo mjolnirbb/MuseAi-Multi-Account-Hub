@@ -52,6 +52,7 @@ import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
 const val MUSE_URL = "https://muse.ai"
+const val MUSE_BRAIN_URL = "https://muse.ai/thread/new"
 
 private val INTERNAL_SCHEMES = setOf("http", "https", "data", "blob", "about", "javascript", "file", "content")
 
@@ -1335,6 +1336,12 @@ object Hub {
     // Halaman agent tetap hidup saat user balik ke chat; perintah agent
     // tidak pernah menavigasi WebView chat pergi.
     private val workViews = mutableMapOf<Int, WebView>()
+    // WebView OTAK agen kecil per akun: side-chat muse.ai khusus tugas
+    // di profil slot yang sama. Terpisah dari chat utama induk (konteks
+    // kecil, chat utama tidak kotor snapshot) dan dari browser kerja
+    // (badan). Tidak pernah ditampilkan; jembatan lokal app yang
+    // menyerahkan snapshot dan membaca keputusan JSON-nya.
+    private val brainViews = mutableMapOf<Int, WebView>()
     private val wrappers = mutableMapOf<Int, MutableContextWrapper>()
     private val activePopups = mutableMapOf<Int, MutableList<Dialog>>()
     // WebView popup chat per akun, urutan sama dengan activePopups.
@@ -1582,7 +1589,7 @@ object Hub {
     fun workUrl(id: Int): String? = workViews[id]?.url
     fun workTitle(id: Int): String? = workViews[id]?.title
 
-    fun ids(): List<Int> = (chatViews.keys + workViews.keys).distinct()
+    fun ids(): List<Int> = (chatViews.keys + workViews.keys + brainViews.keys).distinct()
 
     private fun configureWebViewSettings(w: WebView, id: Int, isWork: Boolean = false) {
         if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
@@ -1837,6 +1844,74 @@ object Hub {
         workViews[id] = w
         w.loadUrl("about:blank")
         return w
+    }
+
+    fun brainView(id: Int): WebView? = brainViews[id]
+    fun hasBrainView(id: Int): Boolean = brainViews.containsKey(id)
+
+    /**
+     * WebView otak agen kecil akun [id]: profil sama ("akun<id>") agar
+     * sesi login Muse slot ini berlaku, membuka side-chat baru
+     * (/thread/new) khusus tugas. Tidak ditempel ke UI; diukur manual
+     * seukuran layar agar DOM/composer muse.ai punya layout nyata.
+     * Navigasi keluar host Muse diblokir: otak tidak boleh kabur ke
+     * situs lain. Harus di main thread.
+     */
+    fun ensureBrain(ctx: Context, id: Int): WebView {
+        brainViews[id]?.let { return it }
+        val app = ctx.applicationContext
+        val wrapper = getOrCreateWrapper(app, id)
+        val w = WebView(wrapper)
+        configureWebViewSettings(w, id)
+        w.setBackgroundColor(Color.TRANSPARENT)
+        w.overScrollMode = View.OVER_SCROLL_NEVER
+        w.isVerticalScrollBarEnabled = false
+        w.isHorizontalScrollBarEnabled = false
+        w.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView?, request: WebResourceRequest?
+            ): Boolean {
+                val uri = request?.url ?: return true
+                val scheme = uri.scheme ?: return true
+                if (scheme != "http" && scheme != "https") return true
+                val host = uri.host ?: return true
+                val isMuseHost = MUSE_HOSTS.any {
+                    host == it || host.endsWith(".$it")
+                }
+                // Otak hanya boleh di host Muse; tautan luar diblokir,
+                // tidak dibuka ke aplikasi lain dari WebView tersembunyi.
+                return !isMuseHost
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                // Tanpa focus guard/type-to-focus/crop/notifikasi chat
+                // utama: jembatan otak mengendalikan composer sendiri.
+                view?.evaluateJavascript(LAYOUT_FIX_JS, null)
+            }
+        }
+        w.webChromeClient = createChromeClient(id, isWork = false)
+        val dm = app.resources.displayMetrics
+        val width = dm.widthPixels.coerceAtLeast(720)
+        val height = dm.heightPixels.coerceAtLeast(1280)
+        w.measure(
+            View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY)
+        )
+        w.layout(0, 0, width, height)
+        w.visibility = View.INVISIBLE
+        brainViews[id] = w
+        w.loadUrl(MUSE_BRAIN_URL)
+        return w
+    }
+
+    /** Tutup WebView otak akun [id] saja. Harus di main thread. */
+    fun closeBrainView(id: Int): Boolean {
+        val w = brainViews.remove(id) ?: return false
+        (w.parent as? ViewGroup)?.removeView(w)
+        try { w.stopLoading() } catch (_: Exception) { }
+        w.destroy()
+        return true
     }
 
     /** Tempel browser kerja akun [id] ke container UI (di atas chat). */
@@ -2258,6 +2333,7 @@ object Hub {
         dismissPopupsFor(null)
         chatViews.values.forEach { (it.parent as? ViewGroup)?.removeView(it) }
         workViews.values.forEach { (it.parent as? ViewGroup)?.removeView(it) }
+        brainViews.values.forEach { (it.parent as? ViewGroup)?.removeView(it) }
         workBrowserVisibleAccountId = -1
         wrappers.values.forEach { it.setBaseContext(app.applicationContext) }
     }
@@ -2313,6 +2389,10 @@ object Hub {
             it.destroy()
         }
         workViews.remove(id)?.let {
+            (it.parent as? ViewGroup)?.removeView(it)
+            it.destroy()
+        }
+        brainViews.remove(id)?.let {
             (it.parent as? ViewGroup)?.removeView(it)
             it.destroy()
         }

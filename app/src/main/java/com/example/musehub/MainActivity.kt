@@ -1401,7 +1401,7 @@ class MainActivity : Activity() {
     private fun cleanupOthers() {
         // Akun dengan browser kerja agent jangan dihancurkan: halaman
         // agent harus tetap hidup untuk bolak-balik chat <-> browser.
-        Hub.ids().filter { it != currentId && !Hub.isAccountBusy(it) && !Hub.hasWorkView(it) }.forEach {
+        Hub.ids().filter { it != currentId && !Hub.isAccountBusy(it) && !Hub.hasWorkView(it) && !Hub.hasBrainView(it) }.forEach {
             revealed.remove(it)
             Hub.destroy(it)
         }
@@ -1944,22 +1944,35 @@ class MainActivity : Activity() {
 
     /** Satu-satunya tempat pengaturan kendali: tekan lama switch. */
     private fun showRemoteSettings() {
-        val pad = dp(20)
+        val pad = dp(16)
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(pad, dp(8), pad, dp(4))
+            setPadding(pad, dp(4), pad, dp(4))
         }
         fun sectionTitle(text: String) = TextView(this).apply {
             this.text = text
             textSize = 12f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(textMain)
-            setPadding(0, dp(12), 0, dp(2))
+            setPadding(0, dp(14), 0, dp(3))
         }
+        // Aksi kecil tanpa latar tombol besar: dialog tetap ringkas,
+        // nama agent tidak terdesak tombol.
+        fun smallAction(text: String, color: Int, onClick: () -> Unit) =
+            TextView(this).apply {
+                this.text = text
+                textSize = 12.5f
+                setTextColor(color)
+                isClickable = true
+                isFocusable = true
+                setPadding(dp(8), dp(7), dp(8), dp(7))
+                setOnClickListener { onClick() }
+            }
 
         content.addView(sectionTitle("URL relay"))
         val urlInput = EditText(this).apply {
             setSingleLine(true)
+            textSize = 13f
             hint = "https://relay.contoh.com"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             setText(RemoteControl.relayUrl())
@@ -1979,13 +1992,10 @@ class MainActivity : Activity() {
             setTextIsSelectable(true)
             setTextColor(textMain)
         }
-        val copyBtn = Button(this).apply {
-            text = "Salin"
-            setOnClickListener {
-                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("deviceId", RemoteControl.deviceId()))
-                toast("Kode pairing disalin", false)
-            }
+        val copyBtn = smallAction("Salin", textMain) {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("deviceId", RemoteControl.deviceId()))
+            toast("Kode pairing disalin", false)
         }
         codeRow.addView(codeText, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         codeRow.addView(copyBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
@@ -2017,16 +2027,9 @@ class MainActivity : Activity() {
         }
         content.addView(cursorSwitch, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
-        // Agen kecil browser 1.4: tiap agent induk punya agen kecilnya
-        // di slotnya sendiri, otaknya induk itu sendiri lewat relay.
-        // Tidak ada model AI/API key di app; di sini hanya statusnya.
-        content.addView(sectionTitle("Agen kecil browser"))
-        content.addView(TextView(this).apply {
-            text = RemoteControl.specialistStatusText()
-            textSize = 12f
-            setTextColor(textSub)
-        })
-
+        // Status/teks langkah agen kecil sengaja tidak ditampilkan di
+        // dialog ini (permintaan Jasa); agen kecil tetap jalan dan
+        // statusnya tersedia untuk induk lewat relay.
         content.addView(sectionTitle("Agent yang diizinkan"))
         val agents = RemoteControl.approvedAgents()
         if (agents.isEmpty()) {
@@ -2037,57 +2040,117 @@ class MainActivity : Activity() {
             })
         }
         var dialogRef: AlertDialog? = null
+        // Kartu membulat + chip status + tombol kecil membulat,
+        // warna mengikuti tema dialog (gelap/terang).
+        fun rounded(fill: Int, radiusDp: Int, stroke: Int? = null) =
+            GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(radiusDp).toFloat()
+                setColor(fill)
+                if (stroke != null) setStroke(dp(1), stroke)
+            }
+        val cardFill = if (dark) Color.parseColor("#262A32")
+            else Color.parseColor("#F3F4F7")
+        val cardStroke = if (dark) Color.parseColor("#343945")
+            else Color.parseColor("#E2E5EA")
+        val chipOnFill = if (dark) Color.parseColor("#123B2A")
+            else Color.parseColor("#DCF5E7")
+        val chipOnText = if (dark) Color.parseColor("#4ADE80")
+            else Color.parseColor("#157347")
+        val chipOffFill = if (dark) Color.parseColor("#31363F")
+            else Color.parseColor("#E8EAEF")
+        fun pillAction(text: String, color: Int, onClick: () -> Unit) =
+            TextView(this).apply {
+                this.text = text
+                textSize = 12f
+                setTextColor(color)
+                isClickable = true
+                isFocusable = true
+                gravity = Gravity.CENTER
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                background = rounded(
+                    if (dark) Color.parseColor("#31363F")
+                    else Color.parseColor("#FFFFFF"), 999, cardStroke)
+                setOnClickListener { onClick() }
+            }
         agents.forEach { agent ->
-            val row = LinearLayout(this).apply {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = rounded(cardFill, 14, cardStroke)
+            }
+            val head = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            val label = TextView(this).apply {
-                val slotText = agent.assignedSlot?.let { "slot $it" } ?: "slot belum ditetapkan"
-                text = if (agent.always) "${agent.name} (selalu, $slotText)"
-                    else "${agent.name} (sekali, $slotText)"
-                textSize = 13f
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
+            head.addView(TextView(this).apply {
+                text = agent.name
+                textSize = 14f
+                typeface = Typeface.DEFAULT_BOLD
                 setTextColor(textMain)
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            head.addView(TextView(this).apply {
+                text = if (agent.shopeeAllowed) "Shopee" else "Tanpa Shopee"
+                textSize = 11f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(if (agent.shopeeAllowed) chipOnText else textSub)
+                setPadding(dp(8), dp(3), dp(8), dp(3))
+                background = rounded(
+                    if (agent.shopeeAllowed) chipOnFill else chipOffFill, 999)
+            })
+            card.addView(head, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            card.addView(TextView(this).apply {
+                val slotText = agent.assignedSlot?.let { "Slot $it" }
+                    ?: "Slot belum ditetapkan"
+                val alwaysText = if (agent.always) "selalu diizinkan"
+                    else "sekali saja"
+                text = "$slotText \u00b7 $alwaysText"
+                textSize = 12f
+                setTextColor(textSub)
+                setPadding(0, dp(2), 0, dp(8))
+            })
+            val actions = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
             }
-            val slotBtn = Button(this).apply {
-                text = "Slot"
-                setOnClickListener {
-                    RemoteControl.setRelayUrl(urlInput.text.toString())
-                    dialogRef?.dismiss()
-                    showAgentSlotPicker(agent.agentId, agent.name) { showRemoteSettings() }
-                }
+            fun addAction(view: TextView) {
+                actions.addView(view, LinearLayout.LayoutParams(
+                    WRAP_CONTENT, WRAP_CONTENT).apply {
+                    if (actions.childCount > 0) leftMargin = dp(6)
+                })
             }
-            val shopeeBtn = Button(this).apply {
-                text = if (agent.shopeeAllowed) "Shopee: Ya" else "Shopee: Tidak"
-                setOnClickListener {
-                    RemoteControl.setRelayUrl(urlInput.text.toString())
-                    val now = !agent.shopeeAllowed
-                    if (RemoteControl.setAgentShopee(agent.agentId, now)) {
-                        toast(
-                            if (now) "${agent.name} boleh Shopee di slotnya"
-                            else "Izin Shopee ${agent.name} dicabut", false)
-                    }
-                    dialogRef?.dismiss()
+            addAction(pillAction("Ubah slot", textMain) {
+                RemoteControl.setRelayUrl(urlInput.text.toString())
+                dialogRef?.dismiss()
+                showAgentSlotPicker(agent.agentId, agent.name) {
                     showRemoteSettings()
                 }
-            }
-            val revokeBtn = Button(this).apply {
-                text = "Cabut"
-                setOnClickListener {
-                    RemoteControl.setRelayUrl(urlInput.text.toString())
-                    RemoteControl.revokeAgent(agent.agentId)
-                    toast("Izin ${agent.name} dicabut", false)
-                    dialogRef?.dismiss()
-                    showRemoteSettings()
+            })
+            addAction(pillAction(
+                if (agent.shopeeAllowed) "Cabut Shopee" else "Izinkan Shopee",
+                textMain
+            ) {
+                RemoteControl.setRelayUrl(urlInput.text.toString())
+                val now = !agent.shopeeAllowed
+                if (RemoteControl.setAgentShopee(agent.agentId, now)) {
+                    toast(
+                        if (now) "${agent.name} boleh Shopee di slotnya"
+                        else "Izin Shopee ${agent.name} dicabut", false)
                 }
-            }
-            row.addView(label, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            row.addView(slotBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
-            row.addView(shopeeBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
-            row.addView(revokeBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
-            content.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+                dialogRef?.dismiss()
+                showRemoteSettings()
+            })
+            addAction(pillAction("Cabut agent", textSub) {
+                RemoteControl.setRelayUrl(urlInput.text.toString())
+                RemoteControl.revokeAgent(agent.agentId)
+                toast("Izin ${agent.name} dicabut", false)
+                dialogRef?.dismiss()
+                showRemoteSettings()
+            })
+            card.addView(actions,
+                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            content.addView(card, LinearLayout.LayoutParams(
+                MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
         }
 
         val scroll = ScrollView(this).apply { addView(content) }
@@ -2320,6 +2383,7 @@ class MainActivity : Activity() {
             Hub.ids().forEach {
                 Hub.chatView(it)?.onPause()
                 Hub.workView(it)?.onPause()
+                Hub.brainView(it)?.onPause()
             }
         }
         resumedFlag = false
@@ -2339,6 +2403,7 @@ class MainActivity : Activity() {
         Hub.ids().forEach {
             Hub.chatView(it)?.onResume()
             Hub.workView(it)?.onResume()
+            Hub.brainView(it)?.onResume()
         }
         AppUpdater.onHostResumed(this)
         // Tampilkan popup pairing yang masuk saat activity tidak di depan.

@@ -105,8 +105,10 @@ export const COMMANDS = [
   "upload_commit",
   "upload_status",
   "upload_cancel",
-  // Spesialis browser 1.4 (tugas per slot, lingkaran snapshot->aksi):
+  // Spesialis browser 1.4 (tugas per slot, rencana lokal + langkah):
   "specialist_start",
+  "specialist_plan",
+  "specialist_wait",
   "specialist_step",
   "specialist_status",
   "specialist_report",
@@ -167,12 +169,23 @@ export function planUploadChunks(size, chunkBytes = UPLOAD_CHUNK_BYTES) {
 // ---------------------------------------------------------------------------
 // Agen kecil browser 1.4: tiap agent induk punya agen kecilnya sendiri
 // yang nempel di WebView slotnya (slot 5 Bodhi kecil, slot Milo Milo
-// kecil) dan tidak bisa masuk slot agent lain. Otaknya tetap induk:
-// induk memberi tugas bahasa biasa + aturan, memutuskan tiap langkah
-// dari snapshot DOM ringkas lewat relay, dan menerima laporan akhir.
-// Badan di app: satu aksi keputusan induk -> snapshot lagi,
-// popup/dialog tak terduga ikut di-snapshot, tanpa screenshot
-// bolak-balik dan tanpa model AI/API key di app.
+// kecil) dan tidak bisa masuk slot agent lain. Tanpa model AI/API key
+// tambahan di app. Tiga jalur:
+// 0) Mandiri (bawaan specialist_start tanpa plan): otaknya Muse slot
+//    itu sendiri di side-chat khusus tugas pada WebView otak terpisah
+//    di HP. Satu tugas masuk, lingkaran snapshot DOM -> keputusan
+//    JSON otak lokal -> eksekusi berjalan di HP tanpa snapshot lewat
+//    relay, satu laporan keluar. Induk menunggu specialist_wait.
+//    maxSteps/decisionTimeoutMs/repeatLimit opsional dari induk.
+// 1) Rencana multi-langkah bersyarat (specialist_plan / plan pada
+//    specialist_start): induk menyusun sekali langkah+kondisi DOM+
+//    cabang+pengulangan+bukti; agen kecil mengeksekusinya lokal di
+//    slotnya dan hanya eskalasi ke induk saat di luar rencana,
+//    error, pause, atau selesai. Induk menunggu satu round-trip
+//    lewat specialist_wait. Ini memangkas snapshot bolak-balik
+//    per langkah.
+// 2) specialist_step satu-satu dari snapshot ringkas, untuk
+//    keadaan tak terduga di luar rencana.
 // Agen kecil tidak punya batasan sendiri: tidak ada batas langkah,
 // berhenti paksa captcha/password/OTP/checkout, atau aturan gerak
 // dari app; semuanya diatur induk (goal/constraints/stopConditions,
@@ -220,6 +233,49 @@ export function validateSpecialistTask(task) {
   if (task.snapshotLimit !== undefined) out.snapshotLimit = task.snapshotLimit;
   if (task.startUrl) out.startUrl = String(task.startUrl);
   if (task.accountId !== undefined) out.accountId = task.accountId;
+  if (task.mode !== undefined) {
+    const mode = String(task.mode).trim().toLowerCase();
+    const aliases = {
+      autonomous: "autonomous", mandiri: "autonomous",
+      local_brain: "autonomous", otak_lokal: "autonomous",
+      plan: "plan", rencana: "plan",
+      parent: "parent", induk: "parent", step: "parent",
+      legacy: "parent",
+    };
+    if (!aliases[mode]) {
+      throw new Error(`mode agen kecil tidak dikenal: ${task.mode} ` +
+        "(autonomous|plan|parent)");
+    }
+    out.mode = aliases[mode];
+  }
+  if (task.maxSteps !== undefined) {
+    if (!Number.isInteger(task.maxSteps) || task.maxSteps <= 0) {
+      throw new Error("maxSteps harus bilangan bulat > 0");
+    }
+    out.maxSteps = task.maxSteps;
+  }
+  if (task.decisionTimeoutMs !== undefined) {
+    if (!Number.isFinite(task.decisionTimeoutMs) ||
+        task.decisionTimeoutMs < 10_000 ||
+        task.decisionTimeoutMs > 1_800_000) {
+      throw new Error("decisionTimeoutMs harus 10000..1800000");
+    }
+    out.decisionTimeoutMs = task.decisionTimeoutMs;
+  }
+  if (task.repeatLimit !== undefined) {
+    if (!Number.isInteger(task.repeatLimit) ||
+        task.repeatLimit < 1 || task.repeatLimit > 20) {
+      throw new Error("repeatLimit harus bilangan bulat 1..20");
+    }
+    out.repeatLimit = task.repeatLimit;
+  }
+  if (task.plan !== undefined) {
+    if (out.mode && out.mode !== "plan") {
+      throw new Error("plan hanya untuk mode plan");
+    }
+    out.mode = "plan";
+    out.plan = validateSpecialistPlan(task.plan);
+  }
   return out;
 }
 
@@ -233,6 +289,378 @@ export function validateSpecialistAction(action) {
       `type aksi agen kecil tidak dikenal: ${type} (${SPECIALIST_ACTIONS.join("|")})`);
   }
   return { ...action, type };
+}
+
+// --- Rencana lokal multi-langkah -------------------------------------
+// Induk menyusun rencana sekali; agen kecil mengeksekusinya lokal
+// dari snapshot DOM slotnya dan hanya eskalasi saat di luar rencana,
+// error, pause user, atau selesai. Node: {do:aksi}|aksi polos,
+// {if:kondisi,then:[],else:[]}, {while:kondisi,do:[]},
+// {repeat:{times,until},do:[]}, {forEach:{items:[]},do:[]}
+// ({{item}}/{{index}}), {waitFor:kondisi,timeoutMs,pollMs},
+// {collect:spesifikasi|[...]}, {try:[],onError:[]|"continue"},
+// {escalate:{reason}}, {done:{...}}, {fail:{...}}.
+// Kondisi: {all}/{any}/{not}, {element:{role,name,context,enabled,
+// checked,exact}}, {textContains}, {urlContains}, {urlMatches},
+// {titleContains}, {dialog}, {popup}, {count:{element,atLeast}},
+// {price:{element,lt|lte|gt|gte|eq}}.
+export const PLAN_CONDITION_KEYS = [
+  "all", "any", "not", "element", "exists", "textContains",
+  "urlContains", "urlMatches", "titleContains", "dialog", "popup",
+  "count", "price",
+];
+
+export function validatePlanCondition(cond, path = "kondisi") {
+  if (!cond || typeof cond !== "object" || Array.isArray(cond)) {
+    throw new Error(`${path} harus object kondisi`);
+  }
+  const keys = Object.keys(cond);
+  if (!keys.some((k) => PLAN_CONDITION_KEYS.includes(k))) {
+    throw new Error(
+      `${path} tidak dikenal: ${keys.join(",")} ` +
+      `(${PLAN_CONDITION_KEYS.join("|")})`);
+  }
+  for (const k of ["all", "any"]) {
+    if (cond[k] !== undefined) {
+      if (!Array.isArray(cond[k])) throw new Error(`${path}.${k} harus array`);
+      cond[k].forEach((c, i) => validatePlanCondition(c, `${path}.${k}[${i}]`));
+    }
+  }
+  if (cond.not !== undefined) validatePlanCondition(cond.not, `${path}.not`);
+  return cond;
+}
+
+function validatePlanNodes(nodes, path) {
+  if (!Array.isArray(nodes)) throw new Error(`${path} harus array node`);
+  nodes.forEach((node, i) => {
+    const p = `${path}[${i}]`;
+    if (!node || typeof node !== "object" || Array.isArray(node)) {
+      throw new Error(`${p} harus object node`);
+    }
+    if (node.if !== undefined) {
+      validatePlanCondition(node.if, `${p}.if`);
+      if (node.then !== undefined) validatePlanNodes(node.then, `${p}.then`);
+      if (node.else !== undefined) validatePlanNodes(node.else, `${p}.else`);
+    } else if (node.while !== undefined) {
+      validatePlanCondition(node.while, `${p}.while`);
+      validatePlanNodes(node.do ?? [], `${p}.do`);
+    } else if (node.repeat !== undefined) {
+      if (node.repeat?.until !== undefined) {
+        validatePlanCondition(node.repeat.until, `${p}.repeat.until`);
+      }
+      validatePlanNodes(node.do ?? [], `${p}.do`);
+    } else if (node.forEach !== undefined) {
+      if (!Array.isArray(node.forEach?.items)) {
+        throw new Error(`${p}.forEach.items harus array`);
+      }
+      validatePlanNodes(node.do ?? [], `${p}.do`);
+    } else if (node.waitFor !== undefined) {
+      validatePlanCondition(node.waitFor, `${p}.waitFor`);
+    } else if (node.collect !== undefined) {
+      const specs = Array.isArray(node.collect) ? node.collect : [node.collect];
+      for (const s of specs) {
+        if (!s?.key) throw new Error(`${p}.collect butuh key`);
+      }
+    } else if (node.try !== undefined) {
+      validatePlanNodes(node.try, `${p}.try`);
+      if (Array.isArray(node.onError)) {
+        validatePlanNodes(node.onError, `${p}.onError`);
+      }
+    } else if (node.escalate !== undefined || node.done !== undefined ||
+        node.fail !== undefined) {
+      // Node akhir/eskalasi pilihan induk.
+    } else if (node.do !== undefined) {
+      validateSpecialistAction(node.do);
+    } else if (node.type !== undefined) {
+      validateSpecialistAction(node);
+    } else {
+      throw new Error(
+        `${p} node rencana tidak dikenal: ${Object.keys(node).join(",")}`);
+    }
+  });
+  return nodes;
+}
+
+// Validasi + normalisasi rencana induk. Tanpa batas langkah dari
+// client/app: pengulangan/timeout/kondisi berhenti pilihan induk.
+export function validateSpecialistPlan(plan) {
+  const obj = Array.isArray(plan) ? { steps: plan } : plan;
+  if (!obj || typeof obj !== "object") {
+    throw new Error("rencana agen kecil harus object {steps:[...]} atau array node");
+  }
+  if (!Array.isArray(obj.steps)) {
+    throw new Error("rencana agen kecil butuh steps [node,...]");
+  }
+  validatePlanNodes(obj.steps, "steps");
+  const out = { steps: obj.steps };
+  if (obj.evidence !== undefined) {
+    if (!Array.isArray(obj.evidence)) throw new Error("plan.evidence harus array");
+    for (const s of obj.evidence) {
+      if (!s?.key) throw new Error("plan.evidence butuh key");
+    }
+    out.evidence = obj.evidence;
+  }
+  if (obj.onComplete !== undefined) out.onComplete = String(obj.onComplete);
+  if (obj.summary !== undefined) out.summary = String(obj.summary);
+  if (obj.timeoutMs !== undefined) out.timeoutMs = obj.timeoutMs;
+  return out;
+}
+
+// Evaluator kondisi yang sama dengan app, untuk pratinjau induk dan
+// selftest. Otoritas eksekusi tetap app atas snapshot DOM lokalnya.
+const planNorm = (s) => String(s ?? "").toLowerCase().replace(/\s+/g, " ").trim();
+
+// --- Otak lokal slot (mode mandiri) ---------------------------------
+// Cermin validasi app untuk keputusan otak side-chat slot: hanya JSON
+// di antara penanda kaku yang diterima, aksi divalidasi terhadap
+// snapshot terakhir, teks bebas tidak pernah ditebak jadi aksi.
+export function parseBrainAction(text) {
+  const s = String(text ?? "");
+  const start = s.indexOf("<<<MH_ACTION>>>");
+  const end = s.indexOf("<<<END_MH_ACTION>>>");
+  if (start < 0 || end <= start) return null;
+  const body = s.slice(start + "<<<MH_ACTION>>>".length, end).trim()
+    .replace(/^```(?:json)?/, "").replace(/```$/, "").trim();
+  try {
+    const parsed = JSON.parse(body);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function validateBrainAction(action, snapshot) {
+  const bad = (reason) => {
+    throw new Error(`brain_action_invalid: ${reason}`);
+  };
+  if (!action || typeof action !== "object" || Array.isArray(action)) {
+    bad("keputusan otak harus object JSON satu aksi");
+  }
+  const type = String(action.type ?? "").trim().toLowerCase();
+  if (!SPECIALIST_ACTIONS.includes(type)) {
+    bad(`type tidak dikenal: ${type}`);
+  }
+  const out = { type };
+  if (action.delayMs !== undefined) {
+    if (!Number.isFinite(action.delayMs) ||
+        action.delayMs < 0 || action.delayMs > 60_000) {
+      bad("delayMs di luar 0..60000");
+    }
+    out.delayMs = action.delayMs;
+  }
+  const elementsFor = (target) => target === "popup"
+    ? (snapshot?.popupSnapshot?.elements ?? [])
+    : (snapshot?.elements ?? []);
+  if (type === "navigate") {
+    let uri;
+    try { uri = new URL(String(action.url ?? "")); }
+    catch { bad("url tidak valid"); }
+    if (!["http:", "https:"].includes(uri.protocol) ||
+        !uri.hostname || uri.username || uri.password) {
+      bad("url hanya http/https tanpa kredensial");
+    }
+    out.url = String(action.url);
+  } else if (type === "semantic_act") {
+    const act = String(action.action ?? "click").trim().toLowerCase();
+    if (!["click", "fill", "type", "select", "check", "uncheck"]
+        .includes(act)) bad(`action semantik tidak dikenal: ${act}`);
+    out.action = act;
+    const target = String(action.target ?? "").trim().toLowerCase();
+    if (target && target !== "popup") bad("target hanya boleh popup");
+    if (target === "popup") out.target = "popup";
+    const elements = elementsFor(target);
+    if (action.ref) {
+      if (!elements.some((el) => el.ref === action.ref)) {
+        bad(`ref ${action.ref} tidak ada di snapshot terakhir`);
+      }
+      out.ref = action.ref;
+    } else if (Number.isInteger(action.n) && action.n > 0) {
+      if (!elements.some((el) => el.n === action.n)) {
+        bad(`nomor elemen ${action.n} tidak ada di snapshot`);
+      }
+      out.n = action.n;
+    } else if (action.selector) {
+      out.selector = String(action.selector);
+    } else if (Number.isFinite(action.x) && Number.isFinite(action.y)) {
+      out.x = action.x; out.y = action.y;
+    } else if (action.name) {
+      const name = planNorm(action.name);
+      const role = planNorm(action.role);
+      const context = planNorm(action.context);
+      const match = elements.some((el) =>
+        (!role || planNorm(el.role) === role) &&
+        planNorm(el.name).includes(name) &&
+        (!context || planNorm(el.context).includes(context)));
+      if (!match) {
+        bad(`elemen "${action.name}" tidak ada di snapshot terakhir`);
+      }
+      out.name = String(action.name);
+      if (role) out.role = String(action.role);
+      if (context) out.context = String(action.context);
+      if (action.exact !== undefined) out.exact = !!action.exact;
+    } else {
+      bad("semantic_act butuh ref/n/name/selector/x-y");
+    }
+    if (["fill", "type", "select"].includes(act)) {
+      if (action.value === undefined && action.text === undefined) {
+        bad("fill/select butuh value");
+      }
+      const value = String(action.value ?? action.text ?? "");
+      if (value.length > 10_000) bad("value terlalu panjang");
+      out.value = value;
+    }
+    if (action.submit !== undefined) out.submit = !!action.submit;
+  } else if (type === "click") {
+    if (String(action.target ?? "").toLowerCase() === "popup") {
+      out.target = "popup";
+    }
+    if (action.selector) out.selector = String(action.selector);
+    else if (action.text) {
+      const haystack = planNorm([
+        snapshot?.title ?? "",
+        ...planSnapshotElements(snapshot)
+          .flatMap((el) => [el.name ?? "", el.context ?? ""]),
+      ].join(" "));
+      if (!haystack.includes(planNorm(action.text))) {
+        bad(`teks klik "${action.text}" tidak ada di snapshot terakhir`);
+      }
+      out.text = String(action.text);
+    } else if (Number.isFinite(action.x) && Number.isFinite(action.y)) {
+      out.x = action.x; out.y = action.y;
+    } else bad("click butuh selector/text/x-y");
+  } else if (type === "type") {
+    if (!action.selector) bad("type butuh selector");
+    if (action.text === undefined) bad("type butuh text");
+    if (String(action.text).length > 10_000) bad("text terlalu panjang");
+    out.selector = String(action.selector);
+    out.text = String(action.text);
+    out.submit = !!action.submit;
+  } else if (type === "scroll") {
+    if (!Number.isFinite(action.dy)) bad("scroll butuh dy");
+    out.dy = action.dy;
+  } else if (type === "done") {
+    out.summary = String(action.summary ?? "").slice(0, 2000);
+    if (action.evidence && typeof action.evidence === "object") {
+      out.evidence = action.evidence;
+    }
+  } else if (type === "fail") {
+    out.summary = String(action.reason ?? action.summary ?? "")
+      .slice(0, 2000);
+    if (action.evidence && typeof action.evidence === "object") {
+      out.evidence = action.evidence;
+    }
+  }
+  return out;
+}
+
+// Tanda tangan anti-loop: nilai isian tidak ikut, panjangnya saja.
+export function brainActionSignature(action) {
+  const copy = { ...action };
+  if (copy.value !== undefined) {
+    copy.value = `<${String(copy.value).length} char>`;
+  }
+  if (copy.type === "type" && copy.text !== undefined) {
+    copy.text = `<${String(copy.text).length} char>`;
+  }
+  delete copy.delayMs;
+  return JSON.stringify(copy);
+}
+
+export function planSnapshotElements(snapshot) {
+  return [
+    ...(snapshot?.elements ?? []),
+    ...(snapshot?.popupSnapshot?.elements ?? []),
+  ];
+}
+
+export function planElementMatches(el, spec = {}) {
+  if (spec.role && planNorm(el.role) !== planNorm(spec.role)) return false;
+  if (spec.name) {
+    const elName = planNorm(el.name);
+    const wanted = planNorm(spec.name);
+    if (spec.exact ? elName !== wanted : !elName.includes(wanted)) return false;
+  }
+  if (spec.context &&
+      !planNorm(el.context).includes(planNorm(spec.context))) return false;
+  if (spec.enabled !== undefined &&
+      (el.enabled ?? true) !== spec.enabled) return false;
+  if (spec.checked !== undefined &&
+      (el.checked ?? false) !== spec.checked) return false;
+  return true;
+}
+
+export function planParseNumber(text) {
+  // Utamakan angka setelah penanda mata uang ("breadboard 830
+  // Rp25.000" -> 25000, bukan nomor model 830).
+  const s = String(text ?? "");
+  const m = s.match(/(?:rp|idr|\$)\s*(\d{1,3}(?:[.,]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?)/i)
+    ?.slice(1) ?? s.match(
+    /\d{1,3}(?:[.,]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?/);
+  if (!m) return null;
+  let raw = m[0];
+  raw = /^\d{1,3}([.,]\d{3})+$/.test(raw)
+    ? raw.replaceAll(".", "").replaceAll(",", "")
+    : raw.replace(",", ".");
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+export function evaluatePlanCondition(cond, snapshot) {
+  validatePlanCondition(cond);
+  const elements = planSnapshotElements(snapshot);
+  const matching = (spec) => elements.filter((el) => planElementMatches(el, spec));
+  const text = [
+    snapshot?.title ?? "", snapshot?.url ?? "",
+    ...elements.flatMap((el) => [el.name ?? "", el.context ?? ""]),
+  ].join("\n");
+  if (cond.all) return cond.all.every((c) => evaluatePlanCondition(c, snapshot));
+  if (cond.any) return cond.any.some((c) => evaluatePlanCondition(c, snapshot));
+  if (cond.not) return !evaluatePlanCondition(cond.not, snapshot);
+  if (cond.element || cond.exists) {
+    return matching(cond.element ?? cond.exists).length > 0;
+  }
+  if (cond.textContains !== undefined) {
+    return planNorm(text).includes(planNorm(cond.textContains));
+  }
+  if (cond.urlContains !== undefined) {
+    return String(snapshot?.url ?? "").toLowerCase()
+      .includes(String(cond.urlContains).toLowerCase());
+  }
+  if (cond.urlMatches !== undefined) {
+    return new RegExp(cond.urlMatches, "i").test(snapshot?.url ?? "");
+  }
+  if (cond.titleContains !== undefined) {
+    return planNorm(snapshot?.title).includes(planNorm(cond.titleContains));
+  }
+  if (cond.dialog !== undefined) {
+    return Boolean(snapshot?.dialogPresent) === cond.dialog;
+  }
+  if (cond.popup !== undefined) {
+    return ((snapshot?.popups?.length ?? 0) > 0) === cond.popup;
+  }
+  if (cond.count) {
+    const n = matching(cond.count.element ?? {}).length;
+    if (cond.count.atLeast !== undefined && n < cond.count.atLeast) return false;
+    if (cond.count.atMost !== undefined && n > cond.count.atMost) return false;
+    if (cond.count.equals !== undefined && n !== cond.count.equals) return false;
+    return true;
+  }
+  if (cond.price) {
+    const texts = cond.price.element
+      ? matching(cond.price.element).map(
+          (el) => `${el.context ?? ""} ${el.name ?? ""}`)
+      : [text];
+    const price = texts.map(planParseNumber).find((n) => n !== null);
+    if (price === undefined || price === null) return false;
+    if (cond.price.lt !== undefined && !(price < cond.price.lt)) return false;
+    if (cond.price.lte !== undefined && !(price <= cond.price.lte)) return false;
+    if (cond.price.gt !== undefined && !(price > cond.price.gt)) return false;
+    if (cond.price.gte !== undefined && !(price >= cond.price.gte)) return false;
+    if (cond.price.eq !== undefined && price !== cond.price.eq) return false;
+    return true;
+  }
+  throw new Error(`kondisi rencana tidak dikenal: ${Object.keys(cond).join(",")}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -1142,7 +1570,7 @@ export class MuseHubAgent extends EventEmitter {
       options.timeoutMs ??
       (["click", "type", "semantic_act", "navigate", "download_file",
         "switch_account", "specialist_start", "specialist_step",
-        "specialist_resume"].includes(cmd)
+        "specialist_plan", "specialist_resume"].includes(cmd)
         ? Math.max(this.commandTimeoutMs, 180_000)
         : this.commandTimeoutMs);
     const result = new Promise((resolve, reject) => {
@@ -1225,14 +1653,37 @@ export class MuseHubAgent extends EventEmitter {
 
   // --- Agen kecil browser 1.4 -----------------------------------------
   // Agen kecil agent induk ini di slot penetapannya sendiri. Induk
-  // (pemanggil) memberi tugas + aturan, memutuskan tiap langkah dari
-  // snapshot ringkas (runSpecialist), dan menerima laporan. App
-  // menegakkan kendali user (pill pause, ACL slot, izin Shopee,
-  // approval pembayaran), log, isolasi antar induk, dan release
-  // otomatis selesai; batasan tugas sepenuhnya dari induk.
+  // (pemanggil) memberi tugas + aturan dan menerima laporan. Jalur
+  // cepat: rencana multi-langkah bersyarat dieksekusi agen kecil
+  // lokal (specialistPlan/runChildPlan), induk hanya dipanggil saat
+  // eskalasi. Jalur langkah satu-satu (runSpecialist) tetap ada
+  // untuk keadaan tak terduga. App menegakkan kendali user (pill
+  // pause, ACL slot, izin Shopee, approval pembayaran), log,
+  // isolasi antar induk, dan release otomatis selesai; batasan
+  // tugas sepenuhnya dari induk.
   async specialistStart(task) {
     return (await this.command(
       "specialist_start", validateSpecialistTask(task))).data;
+  }
+
+  // Kirim rencana multi-langkah ke agen kecil tugas yang berjalan.
+  // Kembali secepatnya (planState:"executing"); tunggu eskalasi/
+  // selesai dengan specialistWait.
+  async specialistPlan(taskId, plan) {
+    return (await this.command("specialist_plan", {
+      taskId, plan: validateSpecialistPlan(plan),
+    })).data;
+  }
+
+  // Tunggu satu round-trip sampai rencana lokal eskalasi/selesai/
+  // pause/tugas berakhir, atau waitMs pilihan induk habis. Hasil
+  // memuat snapshot terakhir + escalation + evidence + planStats.
+  async specialistWait(taskId, waitMs = 180_000) {
+    const args = { waitMs };
+    if (taskId) args.taskId = taskId;
+    return (await this.command("specialist_wait", args, {
+      timeoutMs: waitMs + 30_000,
+    })).data;
   }
 
   async specialistStep(taskId, action) {
@@ -1241,9 +1692,11 @@ export class MuseHubAgent extends EventEmitter {
     })).data;
   }
 
-  async specialistStatus(taskId) {
-    return (await this.command(
-      "specialist_status", taskId ? { taskId } : {})).data;
+  async specialistStatus(taskId, options = {}) {
+    const args = {};
+    if (taskId) args.taskId = taskId;
+    if (options.snapshot !== undefined) args.snapshot = options.snapshot;
+    return (await this.command("specialist_status", args)).data;
   }
 
   async specialistReport(taskId) {
@@ -1279,7 +1732,8 @@ export class MuseHubAgent extends EventEmitter {
     if (typeof decide !== "function") {
       throw new Error("runSpecialist butuh fungsi decide(state) -> aksi");
     }
-    let state = await this.specialistStart(task);
+    // Mode lama eksplisit: induk memutuskan tiap langkah.
+    let state = await this.specialistStart({ ...task, mode: "parent" });
     while (state.status === "running") {
       const action = await decide(state);
       state = await this.specialistStep(state.taskId, action);
@@ -1290,6 +1744,80 @@ export class MuseHubAgent extends EventEmitter {
   // Nama konsep agen kecil untuk lingkaran yang sama.
   async runChildTask(task, decide) {
     return this.runSpecialist(task, decide);
+  }
+
+  // Jalur cepat rencana lokal: induk menyusun rencana sekali, agen
+  // kecil mengeksekusinya lokal dari DOM slotnya. Induk hanya
+  // dipanggil lewat onEscalate(state) saat keadaan di luar rencana,
+  // error, pause, atau rencana selesai tanpa onComplete; balasannya
+  // {plan} rencana lanjutan, {action} satu aksi specialist_step,
+  // atau {action:{type:"done"|"fail",...}}. Tanpa onEscalate,
+  // state eskalasi/selesai dikembalikan apa adanya. Contoh keranjang:
+  //   const report = await agent.runChildPlan(
+  //     { goal: "masukkan ke keranjang haven.store, jangan checkout",
+  //       constraints: ["jangan checkout"],
+  //       startUrl: "https://haven.store" },
+  //     { steps: [
+  //         { forEach: { items: ["breadboard 830", "jumper dupont"] },
+  //           do: [
+  //             { do: { type: "navigate",
+  //                     url: "https://haven.store/search?q={{item}}" } },
+  //             { waitFor: { element: { role: "button",
+  //                                     name: "Add to cart" } },
+  //               timeoutMs: 20000 },
+  //             { do: { type: "semantic_act", action: "click",
+  //                     role: "button", name: "Add to cart",
+  //                     context: "{{item}}" } } ] },
+  //         { do: { type: "navigate", url: "https://haven.store/cart" } },
+  //         { collect: { key: "total", from: "text",
+  //                      pattern: "Total[^0-9]*([0-9.,]+)" } } ],
+  //       onComplete: "done", summary: "keranjang terisi" },
+  //     async (state) => decideEscalation(state));
+  async runChildPlan(task, plan, onEscalate, options = {}) {
+    const waitMs = options.waitMs ?? 180_000;
+    let state;
+    if (task?.taskId) {
+      state = await this.specialistPlan(task.taskId, plan);
+    } else {
+      state = await this.specialistStart({ ...task, plan });
+    }
+    while (state.status === "running") {
+      state = await this.specialistWait(state.taskId, waitMs);
+      if (state.status !== "running") break;
+      if (state.planState === "executing") continue; // waitMs habis
+      // Eskalasi / rencana selesai: keputusan induk.
+      if (typeof onEscalate !== "function") return state;
+      const decision = await onEscalate(state);
+      if (!decision) return state;
+      if (decision.plan) {
+        state = await this.specialistPlan(state.taskId, decision.plan);
+      } else if (decision.action) {
+        state = await this.specialistStep(state.taskId, decision.action);
+        if (state.status === "running" && decision.planAfter) {
+          state = await this.specialistPlan(state.taskId, decision.planAfter);
+        } else if (state.status === "running" &&
+            state.planState !== "executing") {
+          // Satu aksi selesai tanpa rencana lanjutan: induk
+          // memutuskan lagi dari snapshot hasil aksi itu.
+          continue;
+        }
+      } else {
+        return state;
+      }
+    }
+    return state;
+  }
+
+  // Mode mandiri: satu tugas masuk, agen kecil kerja sendiri dengan
+  // otak Muse slotnya di HP, satu laporan keluar. Induk hanya
+  // menunggu specialist_wait; tidak ada specialist_step dari induk.
+  async runAutonomousChild(task, options = {}) {
+    const waitMs = options.waitMs ?? 180_000;
+    let state = await this.specialistStart({ ...task, mode: "autonomous" });
+    while (state.status === "running") {
+      state = await this.specialistWait(state.taskId, waitMs);
+    }
+    return state;
   }
 
   // --- Jembatan file -----------------------------------------------------
@@ -1514,6 +2042,8 @@ Contoh (alur background: agent kerja di slotnya sendiri, layar user tidak pindah
   node musehub-agent.mjs pin_work                           # tahan jendela kerja (tidak ditutup otomatis 20 mnt)
   node musehub-agent.mjs unpin_work                         # lepas pin (timer tutup otomatis mulai)
   node musehub-agent.mjs specialist_start '{"goal":"cari breadboard 830 di haven.store, masukkan keranjang. Jangan checkout.","constraints":["jangan checkout"],"startUrl":"https://haven.store"}'
+  node musehub-agent.mjs specialist_plan '{"taskId":"spec-...","plan":{"steps":[{"forEach":{"items":["breadboard 830","jumper dupont"]},"do":[{"do":{"type":"navigate","url":"https://haven.store/search?q={{item}}"}},{"waitFor":{"element":{"role":"button","name":"Add to cart"}},"timeoutMs":20000},{"do":{"type":"semantic_act","action":"click","role":"button","name":"Add to cart","context":"{{item}}"}}]}],"onComplete":"done","summary":"keranjang terisi, jangan checkout"}}'   # rencana lokal multi-langkah, eskalasi hanya di luar rencana
+  node musehub-agent.mjs specialist_wait '{"taskId":"spec-...","waitMs":180000}'   # tunggu eskalasi/selesai rencana lokal
   node musehub-agent.mjs specialist_step '{"taskId":"spec-...","action":{"type":"semantic_act","action":"click","role":"button","name":"Add to cart"}}'
   node musehub-agent.mjs specialist_status                  # status+langkah+snapshot agen kecil induk ini
   node musehub-agent.mjs specialist_stop '{"taskId":"spec-..."}'
