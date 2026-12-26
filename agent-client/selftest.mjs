@@ -1463,11 +1463,17 @@ try {
     "maxSteps hanya bila induk memasangnya sendiri");
   const autonomous = validateSpecialistTask({
     goal: "cek keranjang", maxSteps: 25,
-    decisionTimeoutMs: 120_000, repeatLimit: 2,
+    decisionTimeoutMs: 120_000, repeatLimit: 2, brainRotateSteps: 8,
+    snapshotLimit: 50,
   });
   assert.equal(autonomous.maxSteps, 25);
   assert.equal(autonomous.decisionTimeoutMs, 120_000);
   assert.equal(autonomous.repeatLimit, 2);
+  assert.equal(autonomous.brainRotateSteps, 8,
+    "rotasi side-chat otak diatur induk");
+  assert.equal(validateSpecialistTask(
+    { goal: "x", brainRotateSteps: 0 }).brainRotateSteps, 0,
+    "brainRotateSteps 0 = tidak pernah rotasi");
   assert.equal(validateSpecialistTask(
     { goal: "x", mode: "induk" }).mode, "parent",
     "mode lama induk tetap kompatibel");
@@ -1477,6 +1483,8 @@ try {
     { goal: "x", decisionTimeoutMs: 5 }), /decisionTimeoutMs/);
   assert.throws(() => validateSpecialistTask(
     { goal: "x", repeatLimit: 99 }), /repeatLimit/);
+  assert.throws(() => validateSpecialistTask(
+    { goal: "x", brainRotateSteps: 101 }), /brainRotateSteps/);
   assert.throws(() => validateSpecialistTask(
     { goal: "x", mode: "gemini" }), /tidak dikenal/);
   assert.equal(task.snapshotLimit, 250, "ukuran snapshot diatur induk");
@@ -1722,6 +1730,10 @@ try {
       "<<<MH_ACTION>>>", "brain_timeout", "brain_action_invalid",
       "brain_approval_required", "anti_loop", "max_steps",
       "snapshotMs", "decisionMs", "executeMs",
+      // Perbaikan kecepatan/timeout agen kecil mandiri:
+      "brainRotateSteps", "brain_rotated", "brainPrimed",
+      "snapshotAfter = false", "snapshot_retry",
+      "JS $jsCmd tidak menjawab", "semCollect(!A.name)",
       "popupSnapshot", "dialogPresent",
       "specialistParentDelay", '"controls"', '"parent"', '"user"',
       "pill_pause", "slot_acl", "shopee_permission", "payment_approval",

@@ -260,8 +260,17 @@ Tidak ada model AI lain di app dan tidak ada API key. Tiga jalur:
    jelas). Kartu approval Muse di side-chat otak tidak pernah
    disetujui app sendiri (`brain_approval_required`). Opsi induk:
    `maxSteps` (batas langkah), `decisionTimeoutMs` (timeout per
-   keputusan, bawaan 300000), `repeatLimit` (aksi sama berulang
-   tanpa perubahan halaman, bawaan 3). Metrik per langkah
+   keputusan, bawaan 300000; bukan batas total tugas),
+   `repeatLimit` (aksi sama berulang tanpa perubahan halaman,
+   bawaan 3), `brainRotateSteps` (rotasi side-chat otak tiap N
+   keputusan agar konteks snapshot lama tidak menumpuk dan
+   memperlambat keputusan berikutnya, bawaan 8, 0 = tidak pernah),
+   `snapshotLimit` (elemen snapshot per langkah; bawaan mode ini
+   60, di halaman berat seperti Shopee 40-60 lebih cepat). Cara
+   pakai yang benar: goal+constraints ringkas dan eksplisit
+   ("jangan checkout"), `startUrl` langsung ke halaman tujuan,
+   induk diam menunggu `specialist_wait` — jangan
+   `specialist_step` di mode ini. Metrik per langkah
    (`snapshotMs`/`decisionMs`/`executeMs`/`totalMs`) ada di
    `metrics` status/laporan untuk membandingkan kecepatan
    sebelum/sesudah di HP fisik. Isi halaman diperlakukan sebagai
@@ -313,7 +322,8 @@ rencana tetap butuh satu round-trip eskalasi ke induk.
  "startUrl":"https://haven.store"}
 // tanpa "plan"/"mode" = mandiri (otak Muse slot ini di HP);
 // opsi induk: "maxSteps":25, "decisionTimeoutMs":300000,
-// "repeatLimit":3. Mode lama: "mode":"parent".
+// "repeatLimit":3, "brainRotateSteps":8, "snapshotLimit":50.
+// Mode lama: "mode":"parent".
 
 // specialist_plan (rencana lokal; induk kirim sekali, agen kecil jalan)
 // atau sertakan "plan" yang sama pada specialist_start

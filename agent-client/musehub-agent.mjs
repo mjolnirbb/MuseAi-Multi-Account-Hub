@@ -176,7 +176,9 @@ export function planUploadChunks(size, chunkBytes = UPLOAD_CHUNK_BYTES) {
 //    di HP. Satu tugas masuk, lingkaran snapshot DOM -> keputusan
 //    JSON otak lokal -> eksekusi berjalan di HP tanpa snapshot lewat
 //    relay, satu laporan keluar. Induk menunggu specialist_wait.
-//    maxSteps/decisionTimeoutMs/repeatLimit opsional dari induk.
+//    maxSteps/decisionTimeoutMs/repeatLimit/brainRotateSteps
+//    opsional dari induk. decisionTimeoutMs adalah batas SATU
+//    keputusan otak, bukan batas total tugas.
 // 1) Rencana multi-langkah bersyarat (specialist_plan / plan pada
 //    specialist_start): induk menyusun sekali langkah+kondisi DOM+
 //    cabang+pengulangan+bukti; agen kecil mengeksekusinya lokal di
@@ -268,6 +270,15 @@ export function validateSpecialistTask(task) {
       throw new Error("repeatLimit harus bilangan bulat 1..20");
     }
     out.repeatLimit = task.repeatLimit;
+  }
+  if (task.brainRotateSteps !== undefined) {
+    // Rotasi side-chat otak tiap N keputusan agar konteks snapshot
+    // lama tidak menumpuk; 0 = tidak pernah rotasi. Bawaan app 8.
+    if (!Number.isInteger(task.brainRotateSteps) ||
+        task.brainRotateSteps < 0 || task.brainRotateSteps > 100) {
+      throw new Error("brainRotateSteps harus bilangan bulat 0..100");
+    }
+    out.brainRotateSteps = task.brainRotateSteps;
   }
   if (task.plan !== undefined) {
     if (out.mode && out.mode !== "plan") {
@@ -1811,6 +1822,19 @@ export class MuseHubAgent extends EventEmitter {
   // Mode mandiri: satu tugas masuk, agen kecil kerja sendiri dengan
   // otak Muse slotnya di HP, satu laporan keluar. Induk hanya
   // menunggu specialist_wait; tidak ada specialist_step dari induk.
+  // Cara pakai yang benar (mis. keranjang Shopee): goal+constraints
+  // ringkas dan eksplisit ("jangan checkout"), startUrl langsung ke
+  // halaman tujuan agar langkah hemat, snapshotLimit kecil di
+  // halaman berat (40-60; bawaan app 60 untuk mode ini),
+  // maxSteps sebagai pengaman induk, decisionTimeoutMs per
+  // keputusan (bukan total tugas). Contoh:
+  //   await agent.runAutonomousChild({
+  //     goal: "bersihkan keranjang Shopee: hapus semua item",
+  //     constraints: ["jangan checkout", "jangan bayar"],
+  //     stopConditions: ["keranjang kosong"],
+  //     startUrl: "https://shopee.co.id/cart",
+  //     snapshotLimit: 50, maxSteps: 60,
+  //     decisionTimeoutMs: 120_000 });
   async runAutonomousChild(task, options = {}) {
     const waitMs = options.waitMs ?? 180_000;
     let state = await this.specialistStart({ ...task, mode: "autonomous" });
