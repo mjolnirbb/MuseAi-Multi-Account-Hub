@@ -290,6 +290,25 @@ export function validateSpecialistTask(task) {
     }
     out.brainBusyWaitMs = task.brainBusyWaitMs;
   }
+  if (task.doneWhen !== undefined) {
+    // Verifier deterministik pilihan induk atas snapshot segar.
+    out.doneWhen = validatePlanCondition(task.doneWhen);
+  }
+  if (task.maxInvalidDecisions !== undefined) {
+    if (!Number.isInteger(task.maxInvalidDecisions) ||
+        task.maxInvalidDecisions < 0 || task.maxInvalidDecisions > 100) {
+      throw new Error("maxInvalidDecisions harus bilangan bulat 0..100");
+    }
+    out.maxInvalidDecisions = task.maxInvalidDecisions;
+  }
+  if (task.maxConsecutiveFailures !== undefined) {
+    if (!Number.isInteger(task.maxConsecutiveFailures) ||
+        task.maxConsecutiveFailures < 0 ||
+        task.maxConsecutiveFailures > 100) {
+      throw new Error("maxConsecutiveFailures harus bilangan bulat 0..100");
+    }
+    out.maxConsecutiveFailures = task.maxConsecutiveFailures;
+  }
   if (task.plan !== undefined) {
     if (out.mode && out.mode !== "plan") {
       throw new Error("plan hanya untuk mode plan");
@@ -436,19 +455,82 @@ const planNorm = (s) => String(s ?? "").toLowerCase().replace(/\s+/g, " ").trim(
 // di antara penanda kaku yang diterima, aksi divalidasi terhadap
 // snapshot terakhir, teks bebas tidak pernah ditebak jadi aksi.
 export function parseBrainAction(text) {
+  // Parser streaming: penanda kaku + kurung seimbang (kurung di
+  // dalam string diabaikan), jadi aksi lengkap terdeteksi sebelum
+  // penanda akhir selesai digenerasi. Teks bebas ditolak.
   const s = String(text ?? "");
   const start = s.indexOf("<<<MH_ACTION>>>");
-  const end = s.indexOf("<<<END_MH_ACTION>>>");
-  if (start < 0 || end <= start) return null;
-  const body = s.slice(start + "<<<MH_ACTION>>>".length, end).trim()
-    .replace(/^```(?:json)?/, "").replace(/```$/, "").trim();
-  try {
-    const parsed = JSON.parse(body);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? parsed : null;
-  } catch {
-    return null;
+  if (start < 0) return null;
+  const bodyStart = s.indexOf("{", start);
+  if (bodyStart < 0) return null;
+  let depth = 0, inString = false, escaped = false;
+  for (let i = bodyStart; i < s.length; i++) {
+    const ch = s[i];
+    if (escaped) { escaped = false; continue; }
+    if (inString && ch === "\\") { escaped = true; continue; }
+    if (ch === '"') { inString = !inString; continue; }
+    if (inString) continue;
+    if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        try {
+          const parsed = JSON.parse(s.slice(bodyStart, i + 1));
+          return parsed && typeof parsed === "object" &&
+            !Array.isArray(parsed) ? parsed : null;
+        } catch { return null; }
+      }
+    }
   }
+  return null;
+}
+
+// Ranking snapshot v2 (cermin app): skor + kuota bucket
+// modal > bottom-bar > cocok kata tugas > form/viewport.
+// Dipakai selftest fixture; app menegakkan hal yang sama di DOM.
+export function rankSnapshotCandidates(candidates, limit, taskTerms = []) {
+  const terms = taskTerms.map((t) => planNorm(t)).filter((t) => t.length >= 3);
+  const score = (c) => {
+    const name = planNorm(c.name ?? "");
+    let sc = { modal: 1000, "bottom-bar": 900, form: 350,
+      viewport: 500, offscreen: 80 }[c.bucket ?? "viewport"] ?? 80;
+    const hay = `${name} ${planNorm(c.context ?? "")}`;
+    for (const t of terms) if (hay.includes(t)) sc += 600;
+    if (["checkbox", "radio", "switch"].includes(c.role)) sc += 220;
+    if (/(pilih semua|select all)/.test(name)) sc += 320;
+    if (/(^| )(hapus|delete|remove)( |$)/.test(name)) sc += 260;
+    if (/(checkout|bayar|beli sekarang|buy now)/.test(name)) sc += 240;
+    if (c.role === "button") sc += 120;
+    if (["textbox", "searchbox", "combobox"].includes(c.role)) sc += 160;
+    if (c.role === "link") sc -= 60;
+    if (!c.name) sc -= 120;
+    if (c.enabled === false) sc -= 40;
+    return sc;
+  };
+  const scored = candidates
+    .map((c, index) => ({ c, index, score: score(c) }))
+    .sort((a, b) => b.score - a.score || a.index - b.index);
+  if (scored.length <= limit) return scored.map((x) => x.c);
+  const caps = {
+    modal: Math.max(4, Math.ceil(limit * 0.45)),
+    "bottom-bar": Math.max(3, Math.ceil(limit * 0.3)),
+    form: Math.max(4, Math.ceil(limit * 0.35)),
+    viewport: Math.max(6, Math.ceil(limit * 0.6)),
+    offscreen: Math.max(3, Math.ceil(limit * 0.3)),
+  };
+  const counts = {}, selected = [], chosen = new Set();
+  for (const x of scored) {
+    if (selected.length >= limit) break;
+    const b = x.c.bucket ?? "viewport";
+    if ((counts[b] ?? 0) >= (caps[b] ?? limit)) continue;
+    counts[b] = (counts[b] ?? 0) + 1;
+    selected.push(x.c); chosen.add(x.c);
+  }
+  for (const x of scored) {
+    if (selected.length >= limit || chosen.has(x.c)) continue;
+    selected.push(x.c); chosen.add(x.c);
+  }
+  return selected;
 }
 
 export function validateBrainAction(action, snapshot) {

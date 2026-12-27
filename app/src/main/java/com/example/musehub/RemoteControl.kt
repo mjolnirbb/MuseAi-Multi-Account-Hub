@@ -1973,7 +1973,8 @@ object RemoteControl {
                         val armedBefore = armedUploadFor(t.accountId)
                         if (armedBefore != null) installChooserHook(t, deadline)
                         val data = evalWithPaymentApproval(agent, t, payload, deadline)
-                        sleepUntil(deadline, 400)
+                        val settle = settleAfterAction(agent, t, deadline)
+                        data.put("settleMs", settle.optLong("settleMs"))
                         checkShopeeAfter(agent, t, deadline)
                         if (armedBefore != null) {
                             tryConsumeChooserCapture(agent, t, deadline)
@@ -1994,7 +1995,8 @@ object RemoteControl {
                         val wait = awaitReady(agent, t, "type", args, deadline, 5_000L)
                         val cursorShown = showCursorBeforeAction(agent, t, wait, deadline)
                         val data = evalWithPaymentApproval(agent, t, payload, deadline)
-                        sleepUntil(deadline, 400)
+                        val settle = settleAfterAction(agent, t, deadline)
+                        data.put("settleMs", settle.optLong("settleMs"))
                         checkShopeeAfter(agent, t, deadline)
                         data.put("waitedMs", wait.waitedMs)
                         data.put("cursorShown", cursorShown)
@@ -2006,6 +2008,12 @@ object RemoteControl {
                             if (args.has(key)) payload.put(key, args.optString(key))
                         }
                         if (args.has("limit")) payload.put("limit", args.optInt("limit"))
+                        if (args.has("deadlineMs")) {
+                            payload.put("deadlineMs", args.optLong("deadlineMs"))
+                        }
+                        args.optJSONArray("taskTerms")?.let {
+                            payload.put("taskTerms", it)
+                        }
                         if (args.has("exact")) payload.put("exact", args.optBoolean("exact"))
                         val data = evalRemoteJs(agent, t, payload, deadline)
                         data.put("accountId", t.accountId).put("target", t.target)
@@ -2038,7 +2046,8 @@ object RemoteControl {
                         // click/type: JS mengembalikan approval_required
                         // sebelum aksi jalan, native minta persetujuan HP.
                         val data = evalWithPaymentApproval(agent, t, payload, deadline)
-                        sleepUntil(deadline, 400)
+                        val settle = settleAfterAction(agent, t, deadline)
+                        data.put("settleMs", settle.optLong("settleMs"))
                         checkShopeeAfter(agent, t, deadline)
                         if (armedBefore != null) {
                             tryConsumeChooserCapture(agent, t, deadline)
@@ -2407,7 +2416,14 @@ object RemoteControl {
         // Berapa lama menunggu otak benar-benar idle (tombol Stop
         // hilang + composer kosong) sebelum prompt berikutnya,
         // mis. setelah keputusan ditolak validasi. Pilihan induk.
-        val brainBusyWaitMs: Long = 120_000L
+        val brainBusyWaitMs: Long = 120_000L,
+        // Verifier deterministik pilihan induk: kondisi rencana yang
+        // harus benar di snapshot segar sebelum done otak diterima.
+        val doneWhen: JSONObject? = null,
+        // Jawaban otak ditolak tidak fatal sampai batas pilihan induk
+        // ini (0 = tanpa batas dari app, induk yang menghentikan).
+        val maxInvalidDecisions: Int = 5,
+        val maxConsecutiveFailures: Int = 0
     ) {
         var status: String = "running" // running|paused|done|failed|stopped|interrupted
         var step: Int = 0
@@ -2443,10 +2459,42 @@ object RemoteControl {
         var lastActionSignature: String = ""
         var lastPageSignature: String = ""
         var repeatCount: Int = 0
+        // Mesin status otak: IDLE -> GENERATING -> ACTION_READY ->
+        // STOPPING -> IDLE_CONFIRMED. Prompt hanya dari IDLE_CONFIRMED.
+        @Volatile var brainPhase: String = "IDLE"
+        @Volatile var brainStepSeq: Int = 0
+        @Volatile var lastBrainTimings: JSONObject = JSONObject()
+        val stateActionCounts = mutableMapOf<String, Int>()
+        var consecutiveFailures: Int = 0
+        var doneRejected: Int = 0
         val historySummary = mutableListOf<String>()
         val stepMetrics = mutableListOf<JSONObject>()
         /** Nama agen kecil induk ini, mis. "Bodhi kecil". */
         val childName: String get() = "$agentName kecil"
+    }
+
+    // Dialog JS native (alert/confirm/prompt) dari browser kerja:
+    // ditangani seketika di Hub, pesannya diteruskan ke snapshot
+    // berikutnya agar otak tahu konteksnya. Per slot, maks 5.
+    private val jsDialogs =
+        ConcurrentHashMap<Int, MutableList<JSONObject>>()
+
+    fun onJsDialog(accountId: Int, kind: String, message: String) {
+        val list = jsDialogs.getOrPut(accountId) { mutableListOf() }
+        synchronized(list) {
+            list.add(JSONObject()
+                .put("kind", kind)
+                .put("message", message.take(300))
+                .put("atMs", System.currentTimeMillis()))
+            while (list.size > 5) list.removeAt(0)
+        }
+    }
+
+    private fun jsDialogsJson(accountId: Int): JSONArray {
+        val list = jsDialogs[accountId] ?: return JSONArray()
+        return JSONArray().apply {
+            synchronized(list) { list.forEach { put(it) } }
+        }
     }
 
     private val specialistTasks = ConcurrentHashMap<String, SpecialistTask>()
@@ -2501,6 +2549,9 @@ object RemoteControl {
                             .put("repeatLimit", t.repeatLimit)
                             .put("brainRotateSteps", t.brainRotateSteps)
                             .put("brainBusyWaitMs", t.brainBusyWaitMs)
+                            .put("doneWhen", t.doneWhen ?: JSONObject.NULL)
+                            .put("maxInvalidDecisions", t.maxInvalidDecisions)
+                            .put("maxConsecutiveFailures", t.maxConsecutiveFailures)
                             .put("brainThreadUrl", t.brainThreadUrl)
                             .put("stepMetrics", JSONArray().apply {
                                 synchronized(t.stepMetrics) {
@@ -2547,7 +2598,11 @@ object RemoteControl {
                     decisionTimeoutMs = o.optLong("decisionTimeoutMs", 300_000L),
                     repeatLimit = o.optInt("repeatLimit", 3),
                     brainRotateSteps = o.optInt("brainRotateSteps", 8),
-                    brainBusyWaitMs = o.optLong("brainBusyWaitMs", 120_000L)
+                    brainBusyWaitMs = o.optLong("brainBusyWaitMs", 120_000L),
+                    doneWhen = o.optJSONObject("doneWhen"),
+                    maxInvalidDecisions = o.optInt("maxInvalidDecisions", 5),
+                    maxConsecutiveFailures =
+                        o.optInt("maxConsecutiveFailures", 0)
                 )
                 if (t.taskId.isEmpty() || t.agentId.isEmpty()) continue
                 t.status = o.optString("status", "interrupted")
@@ -2606,13 +2661,27 @@ object RemoteControl {
         fun total(key: String): Long = steps.sumOf { it.optLong(key) }
         fun avg(key: String): Long =
             if (steps.isEmpty()) 0L else total(key) / steps.size
+        fun pct(key: String, q: Double): Long {
+            if (steps.isEmpty()) return 0L
+            val sorted = steps.map { it.optLong(key) }.sorted()
+            val idx = minOf(sorted.size - 1,
+                maxOf(0, (q * sorted.size).toInt()))
+            return sorted[idx]
+        }
         return JSONObject()
             .put("stepsMeasured", steps.size)
             .put("totalMs", total("totalMs"))
             .put("avgStepMs", avg("totalMs"))
+            .put("p50StepMs", pct("totalMs", 0.50))
+            .put("p95StepMs", pct("totalMs", 0.95))
             .put("avgSnapshotMs", avg("snapshotMs"))
+            .put("p95SnapshotMs", pct("snapshotMs", 0.95))
             .put("avgDecisionMs", avg("decisionMs"))
+            .put("p95DecisionMs", pct("decisionMs", 0.95))
             .put("avgExecuteMs", avg("executeMs"))
+            .put("p95ExecuteMs", pct("executeMs", 0.95))
+            .put("avgSettleMs", avg("settleMs"))
+            .put("avgSnapshotChars", avg("snapshotChars"))
             .put("steps", JSONArray().apply {
                 steps.takeLast(50).forEach { put(it) }
             })
@@ -2646,6 +2715,8 @@ object RemoteControl {
                     "plan", "actions", "delayMs", "scroll",
                     "snapshotLimit", "maxSteps", "decisionTimeoutMs",
                     "repeatLimit", "brainRotateSteps", "brainBusyWaitMs",
+                    "doneWhen", "maxInvalidDecisions",
+                    "maxConsecutiveFailures",
                     "done/fail/stop")))
                 .put("user", JSONArray(listOf(
                     "pill_pause", "slot_acl", "shopee_permission",
@@ -2660,6 +2731,12 @@ object RemoteControl {
                 else -> "induk"
             })
             .put("brainState", t.brainState)
+            .put("brainPhase", t.brainPhase)
+            .put("brainStepSeq", t.brainStepSeq)
+            .put("doneWhen", t.doneWhen ?: JSONObject.NULL)
+            .put("maxInvalidDecisions", t.maxInvalidDecisions)
+            .put("maxConsecutiveFailures", t.maxConsecutiveFailures)
+            .put("doneRejected", t.doneRejected)
             .put("brainThreadUrl", t.brainThreadUrl)
             .put("maxSteps", t.maxSteps ?: JSONObject.NULL)
             .put("decisionTimeoutMs", t.decisionTimeoutMs)
@@ -2752,6 +2829,14 @@ object RemoteControl {
     ): JSONObject {
         val snapArgs = JSONObject().put("accountId", t.accountId)
         (limitOverride ?: t.snapshotLimit)?.let { snapArgs.put("limit", it) }
+        // Kata tugas induk untuk ranking snapshot v2 (modal > bar
+        // bawah > cocok kata tugas > viewport), deadline internal JS.
+        val terms = (t.goal + " " + t.constraints.toString())
+            .lowercase().split(Regex("[^a-z0-9]+"))
+            .filter { it.length >= 4 }
+            .distinct().take(24)
+        snapArgs.put("taskTerms", JSONArray(terms))
+        snapArgs.put("deadlineMs", 700L)
         val snap = executeCommand(agent, "semantic_snapshot", snapArgs, deadline)
         val elements = snap.optJSONArray("elements") ?: JSONArray()
         var dialogPresent = false
@@ -2759,7 +2844,10 @@ object RemoteControl {
             val role = elements.optJSONObject(i)?.optString("role") ?: ""
             if (role == "dialog" || role == "alertdialog") dialogPresent = true
         }
-        snap.put("dialogPresent", dialogPresent)
+        snap.put(
+            "dialogPresent",
+            dialogPresent || snap.optBoolean("dialogPresent", false))
+        snap.put("jsDialogs", jsDialogsJson(t.accountId))
         val popups = try {
             popupList(
                 agent, JSONObject().put("accountId", t.accountId), deadline
@@ -3027,6 +3115,19 @@ object RemoteControl {
                     fail("bad_args: brainBusyWaitMs harus 0..1800000")
                 }
             }
+        val doneWhen = args.optJSONObject("doneWhen")
+        val maxInvalidDecisions =
+            args.optInt("maxInvalidDecisions", 5).also {
+                if (it < 0 || it > 100) {
+                    fail("bad_args: maxInvalidDecisions harus 0..100")
+                }
+            }
+        val maxConsecutiveFailures =
+            args.optInt("maxConsecutiveFailures", 0).also {
+                if (it < 0 || it > 100) {
+                    fail("bad_args: maxConsecutiveFailures harus 0..100")
+                }
+            }
         val existingId = specialistByAgent[agent.agentId]
         val existing = existingId?.let { specialistTasks[it] }
         if (existing != null &&
@@ -3066,7 +3167,10 @@ object RemoteControl {
             mode = mode, maxSteps = maxSteps,
             decisionTimeoutMs = decisionTimeoutMs, repeatLimit = repeatLimit,
             brainRotateSteps = brainRotateSteps,
-            brainBusyWaitMs = brainBusyWaitMs
+            brainBusyWaitMs = brainBusyWaitMs,
+            doneWhen = doneWhen,
+            maxInvalidDecisions = maxInvalidDecisions,
+            maxConsecutiveFailures = maxConsecutiveFailures
         )
         specialistTasks[taskId] = t
         specialistByAgent[agent.agentId] = taskId
@@ -3296,6 +3400,9 @@ object RemoteControl {
                 if (context.isNotEmpty()) {
                     item.put("context", context.take(140))
                 }
+                if (el.optString("bucket").isNotEmpty()) {
+                    item.put("bucket", el.optString("bucket"))
+                }
                 val inputType = el.optString("inputType")
                 if (inputType.isNotEmpty()) item.put("inputType", inputType)
                 for (key in listOf(
@@ -3335,6 +3442,67 @@ object RemoteControl {
                 .put("elements",
                     compactElements(popup.optJSONArray("elements"))))
         }
+        out.put("partial", snap.optBoolean("partial", false))
+        out.put("scrollY", snap.optInt("scrollY"))
+        snap.optJSONArray("jsDialogs")?.let {
+            if (it.length() > 0) out.put("jsDialogs", it)
+        }
+        // Format baris padat untuk prompt otak: jauh lebih hemat
+        // daripada JSON per elemen, urutan = ranking snapshot.
+        val lines = buildString {
+            append("URL ").append(snap.optString("url"))
+                .append(" TITLE ").append(snap.optString("title"))
+                .append(" SCROLL ").append(snap.optInt("scrollY"))
+                .append(" DIALOG ")
+                .append(if (snap.optBoolean("dialogPresent")) "ada" else "tidak")
+            if (snap.optBoolean("partial")) append(" PARTIAL")
+            appendLine()
+            val dialogs = snap.optJSONArray("jsDialogs")
+            if (dialogs != null) {
+                for (i in 0 until dialogs.length()) {
+                    val d = dialogs.optJSONObject(i) ?: continue
+                    append("dialog-js ").append(d.optString("kind"))
+                        .append(": \"").append(d.optString("message"))
+                        .appendLine("\"")
+                }
+            }
+            for (i in 0 until elements.length()) {
+                val el = elements.optJSONObject(i) ?: continue
+                append("@").append(el.optInt("n")).append(' ')
+                    .append(el.optString("role")).append(" \"")
+                    .append(el.optString("name").replace("\"", "'"))
+                    .append("\"")
+                if (el.has("checked")) {
+                    append(" checked=").append(if (el.optBoolean("checked")) 1 else 0)
+                }
+                if (el.has("selected")) {
+                    append(" selected=").append(if (el.optBoolean("selected")) 1 else 0)
+                }
+                if (!el.optBoolean("enabled", true)) append(" disabled")
+                if (el.optString("inputType").isNotEmpty()) {
+                    append(" type=").append(el.optString("inputType"))
+                }
+                val ctx = el.optString("context")
+                if (ctx.isNotEmpty()) {
+                    append(" ctx=\"").append(ctx.replace("\"", "'")).append("\"")
+                }
+                appendLine()
+            }
+            val popup = out.optJSONObject("popup")
+            val popupEls = popup?.optJSONArray("elements")
+            if (popupEls != null && popupEls.length() > 0) {
+                appendLine("[popup]")
+                for (i in 0 until popupEls.length()) {
+                    val el = popupEls.optJSONObject(i) ?: continue
+                    append("@").append(el.optInt("n")).append(' ')
+                        .append(el.optString("role")).append(" \"")
+                        .append(el.optString("name").replace("\"", "'"))
+                        .appendLine("\" target=popup")
+                }
+            }
+        }
+        out.put("lines", lines)
+        out.put("chars", lines.length)
         val excerpt = buildString {
             for (i in 0 until elements.length()) {
                 val el = elements.optJSONObject(i) ?: continue
@@ -3365,7 +3533,9 @@ object RemoteControl {
             }.ifBlank { "- belum ada langkah" }
             return buildString {
                 appendLine(
-                    "Langkah berikutnya untuk tugas yang sama. Balas " +
+                    "step_id=${t.brainStepSeq + 1}; salin sebagai \"s\" " +
+                        "di JSON aksi. Langkah berikutnya untuk tugas " +
+                        "yang sama. Balas " +
                         "HANYA satu blok <<<MH_ACTION>>> JSON satu aksi " +
                         "<<<END_MH_ACTION>>>, pakai nomor n persis dari " +
                         "snapshot terakhir (target:\"popup\" bila elemen " +
@@ -3383,8 +3553,8 @@ object RemoteControl {
                         "KEPUTUSAN SEBELUMNYA DITOLAK APP: $correction. " +
                             "Putuskan ulang dari snapshot segar ini.")
                 }
-                appendLine("SNAPSHOT DOM TERAKHIR:")
-                append(compact.toString())
+                appendLine("SNAPSHOT DOM TERAKHIR (baris @n role \"nama\"):")
+                append(compact.optString("lines").ifBlank { compact.toString() })
             }
         }
         val history = synchronized(t.historySummary) {
@@ -3401,9 +3571,13 @@ object RemoteControl {
                 "Balas HANYA satu blok persis format ini, tanpa teks lain:")
             appendLine("<<<MH_ACTION>>>")
             appendLine(
-                "{\"type\":\"semantic_act\",\"action\":\"click\"," +
-                    "\"n\":<nomor elemen dari snapshot>}")
+                "{\"s\":${t.brainStepSeq + 1},\"type\":\"semantic_act\"," +
+                    "\"action\":\"click\",\"n\":<nomor elemen>}")
             appendLine("<<<END_MH_ACTION>>>")
+            appendLine(
+                "Sertakan \"s\":${t.brainStepSeq + 1} (step_id) di JSON; " +
+                    "aksi step_id basi ditolak app. Tanpa reasoning, " +
+                    "satu baris JSON saja.")
             appendLine(
                 "Aksi sah: navigate {url}; semantic_act {action:" +
                     "click|fill|select|check|uncheck, ref atau role+name" +
@@ -3436,21 +3610,45 @@ object RemoteControl {
                     "KEPUTUSAN SEBELUMNYA DITOLAK APP: $correction. " +
                         "Putuskan ulang dari snapshot segar ini.")
             }
-            appendLine("SNAPSHOT DOM TERAKHIR:")
-            append(compact.toString())
+            appendLine("SNAPSHOT DOM TERAKHIR (baris @n role \"nama\"):")
+            append(compact.optString("lines").ifBlank { compact.toString() })
         }
     }
 
-    /** Ambil JSON aksi di antara penanda kaku; teks bebas ditolak. */
+    /**
+     * Ambil JSON aksi dari aliran jawaban otak: penanda kaku +
+     * parser kurung seimbang (mengabaikan kurung di dalam string),
+     * jadi aksi lengkap terdeteksi saat streaming sebelum penanda
+     * akhir/teks lanjutan selesai digenerasi. Teks bebas ditolak.
+     */
     private fun parseBrainAction(text: String): JSONObject? {
         val start = text.indexOf("<<<MH_ACTION>>>")
-        val end = text.indexOf("<<<END_MH_ACTION>>>")
-        if (start < 0 || end <= start) return null
-        val body = text.substring(start + "<<<MH_ACTION>>>".length, end)
-            .trim()
-            .removePrefix("```json").removePrefix("```")
-            .removeSuffix("```").trim()
-        return try { JSONObject(body) } catch (_: Exception) { null }
+        if (start < 0) return null
+        val bodyStart = text.indexOf('{', start)
+        if (bodyStart < 0) return null
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var i = bodyStart
+        while (i < text.length) {
+            val ch = text[i]
+            when {
+                escaped -> escaped = false
+                inString && ch == '\\' -> escaped = true
+                ch == '"' -> inString = !inString
+                !inString && ch == '{' -> depth += 1
+                !inString && ch == '}' -> {
+                    depth -= 1
+                    if (depth == 0) {
+                        return try {
+                            JSONObject(text.substring(bodyStart, i + 1))
+                        } catch (_: Exception) { null }
+                    }
+                }
+            }
+            i += 1
+        }
+        return null
     }
 
     /**
@@ -3651,13 +3849,19 @@ object RemoteControl {
     }
 
     private fun brainPageSignature(snap: JSONObject): String {
+        // Hash keadaan anti-loop: url + scroll bucket + dialog +
+        // checked/selected/enabled elemen relevan.
         val sb = StringBuilder()
         sb.append(snap.optString("url")).append('|')
-            .append(snap.optString("title"))
+            .append(snap.optString("title")).append('|')
+            .append(snap.optInt("scrollY") / 400).append('|')
+            .append(snap.optBoolean("dialogPresent"))
         for (el in planElements(snap)) {
             sb.append('|').append(el.optString("role")).append(':')
                 .append(el.optString("name")).append(':')
-                .append(el.optBoolean("enabled", true))
+                .append(el.optBoolean("enabled", true)).append(':')
+                .append(el.optBoolean("checked", false)).append(':')
+                .append(el.optBoolean("selected", false))
         }
         return sb.toString().hashCode().toString()
     }
@@ -3736,14 +3940,24 @@ object RemoteControl {
                 brainState(view, System.currentTimeMillis() + 15_000L)
             } catch (_: BrainException) { continue }
         }
+        // Gerbang IDLE_CONFIRMED: prompt hanya dikirim dari keadaan
+        // otak terkonfirmasi idle (busy hilang + composer kosong).
+        t.brainPhase = "IDLE_CONFIRMED"
+        t.brainStepSeq += 1
+        val stepId = t.brainStepSeq
         val baseCount = beforeState.optInt("assistantCount")
         val baseText = beforeState.optString("lastAssistant")
+        val promptSentAt = System.currentTimeMillis()
         val sent = brainSend(
             view, prompt, System.currentTimeMillis() + 30_000L)
         if (!sent.optBoolean("ok", false)) {
+            t.brainPhase = "IDLE"
             throw BrainException(
                 "brain_send_failed: ${sent.optString("error", "kirim gagal")}")
         }
+        t.brainPhase = "GENERATING"
+        var firstTokenAt = 0L
+        var actionReadyAt = 0L
         val end = System.currentTimeMillis() + t.decisionTimeoutMs
         var candidate = ""
         var candidateSince = 0L
@@ -3769,6 +3983,9 @@ object RemoteControl {
             val isNew = count > baseCount ||
                 (text.isNotEmpty() && text != baseText)
             if (!isNew || text.isEmpty()) continue
+            if (firstTokenAt == 0L) {
+                firstTokenAt = System.currentTimeMillis()
+            }
             if (text != candidate) {
                 candidate = text
                 candidateSince = System.currentTimeMillis()
@@ -3782,9 +3999,44 @@ object RemoteControl {
             // keputusan ditolak validasi. Hentikan generasi sekali
             // lalu tunggu otak benar-benar idle sebelum kembali.
             if (parsed != null) {
-                if (!busy) return parsed
+                // step_id basi (jawaban keputusan sebelumnya) ditolak
+                // harness, bukan dieksekusi dan bukan fatal.
+                val parsedStep = parsed.optInt("s", stepId)
+                if (parsedStep != stepId) {
+                    if (!busy) {
+                        t.brainPhase = "IDLE_CONFIRMED"
+                        throw BrainException(
+                            "brain_action_invalid: step_id basi " +
+                                "$parsedStep, diharapkan $stepId")
+                    }
+                    if (!stopSent) {
+                        stopSent = true
+                        t.brainPhase = "STOPPING"
+                        stopBrainGeneration(t)
+                    }
+                    continue
+                }
+                if (actionReadyAt == 0L) {
+                    actionReadyAt = System.currentTimeMillis()
+                    t.brainPhase = "ACTION_READY"
+                }
+                if (!busy) {
+                    t.brainPhase = "IDLE_CONFIRMED"
+                    t.lastBrainTimings = JSONObject()
+                        .put("stepId", stepId)
+                        .put("promptSentAtMs", promptSentAt)
+                        .put("firstTokenMs",
+                            if (firstTokenAt > 0) firstTokenAt - promptSentAt else 0L)
+                        .put("actionCompleteMs", actionReadyAt - promptSentAt)
+                        .put("idleWaitMs",
+                            System.currentTimeMillis() - actionReadyAt)
+                        .put("promptChars", prompt.length)
+                    parsed.remove("s")
+                    return parsed
+                }
                 if (!stopSent) {
                     stopSent = true
+                    t.brainPhase = "STOPPING"
                     stopBrainGeneration(t)
                 }
                 continue
@@ -3792,12 +4044,14 @@ object RemoteControl {
             // Jawaban selesai tanpa penanda = keputusan tidak valid,
             // bukan ditebak. Beri otak kesempatan memutuskan ulang.
             if (!busy && sawBusy && stableMs >= 2_000L) {
+                t.brainPhase = "IDLE_CONFIRMED"
                 throw BrainException(
                     "brain_action_invalid: jawaban otak tanpa blok " +
                         "<<<MH_ACTION>>> JSON")
             }
             if (!busy && !sawBusy && stableMs >= 3_000L &&
                 parsed == null) {
+                t.brainPhase = "IDLE_CONFIRMED"
                 throw BrainException(
                     "brain_action_invalid: jawaban otak tanpa blok " +
                         "<<<MH_ACTION>>> JSON")
@@ -3947,7 +4201,8 @@ object RemoteControl {
                 if (msg.startsWith("brain_action_invalid")) {
                     t.invalidDecisions += 1
                     specialistLog(t, "brain_invalid", msg)
-                    if (t.invalidDecisions >= 3) throw e
+                    if (t.maxInvalidDecisions > 0 &&
+                        t.invalidDecisions >= t.maxInvalidDecisions) throw e
                     correction = msg
                     continue
                 }
@@ -3961,15 +4216,37 @@ object RemoteControl {
             } catch (e: BrainException) {
                 t.invalidDecisions += 1
                 specialistLog(t, "brain_invalid", e.message ?: "aksi invalid")
-                if (t.invalidDecisions >= 3) throw e
+                if (t.maxInvalidDecisions > 0 &&
+                    t.invalidDecisions >= t.maxInvalidDecisions) throw e
                 correction = e.message ?: "aksi invalid"
                 continue
+            }
+            // Verifier deterministik: done otak hanya diterima bila
+            // kondisi doneWhen induk benar di snapshot segar ini.
+            // Klaim selesai palsu ditolak dan otak memutuskan ulang.
+            if (action.optString("type") == "done" && t.doneWhen != null) {
+                val verified = try {
+                    evalPlanCondition(t.doneWhen, snapshot, "doneWhen")
+                } catch (e: Exception) { false }
+                if (!verified) {
+                    t.doneRejected += 1
+                    specialistLog(
+                        t, "done_rejected",
+                        "klaim selesai ditolak verifier doneWhen induk")
+                    correction =
+                        "klaim selesai ditolak: kondisi selesai induk " +
+                            "belum terbukti di halaman"
+                    continue
+                }
             }
             correction = ""
             t.invalidDecisions = 0
             // Anti-loop: aksi sama berulang tanpa perubahan halaman.
             val actionSig = brainActionSignature(action)
             val pageSig = brainPageSignature(snapshot)
+            val stateActionKey = "$pageSig|$actionSig"
+            val seenCount = (t.stateActionCounts[stateActionKey] ?: 0) + 1
+            t.stateActionCounts[stateActionKey] = seenCount
             if (actionSig == t.lastActionSignature &&
                 pageSig == t.lastPageSignature &&
                 action.optString("type") !in setOf("done", "fail")) {
@@ -3977,9 +4254,17 @@ object RemoteControl {
             } else {
                 t.repeatCount = 0
             }
+            if (seenCount == 2 &&
+                action.optString("type") !in setOf("done", "fail")) {
+                t.lastActionError =
+                    "peringatan anti-loop: aksi ini sudah dicoba pada " +
+                        "keadaan halaman yang sama tanpa kemajuan; " +
+                        "coba cara lain"
+            }
             t.lastActionSignature = actionSig
             t.lastPageSignature = pageSig
-            if (t.repeatCount >= t.repeatLimit) {
+            if (t.repeatCount >= t.repeatLimit ||
+                seenCount > t.repeatLimit) {
                 finishSpecialist(
                     t, "failed",
                     "anti_loop: aksi sama berulang ${t.repeatCount + 1}x " +
@@ -4007,18 +4292,60 @@ object RemoteControl {
             val executeMs = System.currentTimeMillis() - executeStarted
             val actionError = result.optString("actionError")
             t.lastActionError = actionError
+            val actionResult = result.optJSONObject("actionResult")
+            if (actionError.isEmpty()) {
+                t.consecutiveFailures = 0
+            } else {
+                t.consecutiveFailures += 1
+            }
             synchronized(t.stepMetrics) {
                 t.stepMetrics.add(
                     JSONObject()
                         .put("step", t.step)
+                        .put("stepId", t.brainStepSeq)
                         .put("action", action.optString("type"))
+                        .put("atMs", stepStarted)
                         .put("snapshotMs", snapshotMs)
+                        .put("snapshotChars", compact.optInt("chars"))
+                        .put("snapshotElements",
+                            compact.optJSONArray("elements")?.length() ?: 0)
+                        .put("snapshotPartial",
+                            snapshot.optBoolean("partial", false))
                         .put("decisionMs", decisionMs)
+                        .put("firstTokenMs",
+                            t.lastBrainTimings.optLong("firstTokenMs"))
+                        .put("actionCompleteMs",
+                            t.lastBrainTimings.optLong("actionCompleteMs"))
+                        .put("idleWaitMs",
+                            t.lastBrainTimings.optLong("idleWaitMs"))
+                        .put("promptChars",
+                            t.lastBrainTimings.optLong("promptChars"))
                         .put("executeMs", executeMs)
+                        .put("autowaitMs",
+                            actionResult?.optLong("waitedMs") ?: 0L)
+                        .put("settleMs",
+                            actionResult?.optLong("settleMs") ?: 0L)
+                        .put("resultCode",
+                            if (actionError.isEmpty()) "ok"
+                            else actionError.substringBefore(":")
+                                .substringBefore(" "))
                         .put("totalMs",
                             System.currentTimeMillis() - stepStarted)
                         .put("ok", actionError.isEmpty()))
                 while (t.stepMetrics.size > 200) t.stepMetrics.removeAt(0)
+            }
+            if (t.maxConsecutiveFailures > 0 &&
+                t.consecutiveFailures >= t.maxConsecutiveFailures &&
+                t.status == "running") {
+                finishSpecialist(
+                    t, "failed",
+                    "consecutive_failures: ${t.consecutiveFailures}x " +
+                        "aksi gagal beruntun (batas induk)",
+                    JSONObject()
+                        .put("summary", "aksi gagal beruntun")
+                        .put("evidence", t.evidence)
+                        .put("stepsUsed", t.step))
+                return
             }
             synchronized(t.historySummary) {
                 t.historySummary.add(
@@ -4815,6 +5142,47 @@ object RemoteControl {
             )
         }
         return true
+    }
+
+    /**
+     * Settle sesudah aksi: tunggu keadaan halaman stabil (probe
+     * url/judul/dialog/ukuran DOM/scroll sama dua kali) dengan cap
+     * singkat, bukan tidur tetap dan bukan networkidle. Mengembalikan
+     * lama settle + kode hasil untuk metrik per langkah.
+     */
+    private fun settleAfterAction(
+        agent: AgentRecord, t: Target, deadline: Long
+    ): JSONObject {
+        val started = System.currentTimeMillis()
+        val cap = minOf(deadline, started + 1_500L)
+        var lastSig: String? = null
+        var stable = 0
+        var probe = JSONObject()
+        while (System.currentTimeMillis() < cap) {
+            probe = try {
+                evalRemoteJs(
+                    agent, t,
+                    JSONObject().put("cmd", "settle_probe"), deadline)
+            } catch (e: Exception) { break }
+            val sig = listOf(
+                probe.optString("url"), probe.optString("title"),
+                probe.optInt("dialogs").toString(),
+                probe.optInt("domSize").toString(),
+                probe.optInt("scrollY").toString()
+            ).joinToString("|")
+            if (sig == lastSig) {
+                stable += 1
+                if (stable >= 1) break
+            } else {
+                stable = 0
+                lastSig = sig
+            }
+            sleepUntil(deadline, 150L)
+        }
+        return JSONObject()
+            .put("settleMs", System.currentTimeMillis() - started)
+            .put("dialogs", probe.optInt("dialogs", 0))
+            .put("url", probe.optString("url"))
     }
 
     private fun evalWithPaymentApproval(
@@ -5934,9 +6302,29 @@ object RemoteControl {
     try {
       var r = el.getBoundingClientRect();
       if (r.width <= 0 || r.height <= 0) return false;
+      // checkVisibility tanpa opacityProperty: opacity:0 adalah pola
+      // checkbox custom yang sah (proksi label yang terlihat).
+      if (el.checkVisibility) {
+        return el.checkVisibility({visibilityProperty:true,
+          contentVisibilityAuto:true});
+      }
       var st = getComputedStyle(el);
       return st.visibility !== 'hidden' && st.display !== 'none';
     } catch(e){ return false; }
+  }
+  function semCheapText(el){
+    // Nama murah untuk snapshot ringan: textContent dipotong, tanpa
+    // innerText (reflow) dan tanpa klon. Kontainer berisi field
+    // isian tidak dibaca teksnya (value tidak boleh bocor).
+    try {
+      if (!el || isSensitiveField(el)) return '';
+      if (el.querySelector && el.querySelector('input,textarea,select')) {
+        return clean(attr(el, 'aria-label') || attr(el, 'title'));
+      }
+      var raw = String(el.textContent || '');
+      if (raw.length > 600) raw = raw.slice(0, 600);
+      return clean(raw).slice(0, 160);
+    } catch(e){ return ''; }
   }
   // Focus-guard MuseHub memblokir focus() programatik ke input; pointerdown
   // sintetis membuka jendela izinnya, sama seperti sentuhan user.
@@ -6223,7 +6611,7 @@ object RemoteControl {
     return true;
   }
   // SEM_CONTEXT_END
-  function semNames(el, primaryOnly){
+  function semNames(el, primaryOnly, cheap){
     var names = [];
     function push(value, source){
       if (primaryOnly && names.length) return;
@@ -6235,7 +6623,8 @@ object RemoteControl {
       names.push({value:value, source:source});
     }
     push(attr(el, 'aria-label'), 'aria');
-    push(semLabelText(el), 'label');
+    if (!cheap) push(semLabelText(el), 'label');
+    else if (el.tagName === 'LABEL') push(semCheapText(el), 'label');
     var tag = el.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
       var type = String(el.type || '').toLowerCase();
@@ -6246,7 +6635,7 @@ object RemoteControl {
       if (type === 'image') push(attr(el, 'alt'), 'alt');
       push(attr(el, 'placeholder'), 'placeholder');
     } else {
-      push(elText(el), 'visible');
+      push(cheap ? semCheapText(el) : elText(el), 'visible');
       var img = el.querySelector ? el.querySelector('img[alt]') : null;
       if (img) push(attr(img, 'alt'), 'alt');
     }
@@ -6292,7 +6681,7 @@ object RemoteControl {
     var vis = visible(el);
     if (!vis && !isFile) return null;
     if (attr(el, 'aria-hidden') === 'true') return null;
-    var names = semNames(el, !!light);
+    var names = semNames(el, !!light, !!light);
     if (!names.length && role === 'checkbox' && el.parentElement) {
       // Checkbox custom tanpa teks sendiri: nama dari teks induk
       // pendek di sebelahnya (mis. "Pilih Semua" di bar bawah).
@@ -6309,6 +6698,30 @@ object RemoteControl {
       rectNow = {x:Math.round(rr.x), y:Math.round(rr.y),
         w:Math.round(rr.width), h:Math.round(rr.height)};
     } catch(e){}
+    // Bucket ranking snapshot v2: modal > bar bawah tetap > form >
+    // viewport > luar viewport. getComputedStyle hanya untuk
+    // kandidat bar bawah geometris, bukan per node.
+    var vh = window.innerHeight || 0, vw = window.innerWidth || 0;
+    var inViewport = !!(rectNow && rectNow.y + rectNow.h > 0 &&
+      rectNow.y < vh && rectNow.x + rectNow.w > 0 && rectNow.x < vw);
+    var modalEl = el.closest ? el.closest(
+      '[role="dialog"],[role="alertdialog"],[aria-modal="true"],dialog[open]') : null;
+    var bottomBar = false;
+    if (rectNow && vh && rectNow.y + rectNow.h > vh * 0.82 &&
+        rectNow.y < vh && rectNow.w > vw * 0.55) {
+      var anc = el, hops = 0;
+      while (anc && hops < 5 && !bottomBar) {
+        try {
+          var pos = getComputedStyle(anc).position;
+          if (pos === 'fixed' || pos === 'sticky') bottomBar = true;
+        } catch(e){}
+        anc = anc.parentElement; hops++;
+      }
+      if (!bottomBar && rectNow.y > vh * 0.72) bottomBar = true;
+    }
+    var bucket = modalEl ? 'modal' : bottomBar ? 'bottom-bar'
+      : (el.closest && el.closest('form')) ? 'form'
+      : inViewport ? 'viewport' : 'offscreen';
     var item = {
       ref: '',
       role: role,
@@ -6318,7 +6731,8 @@ object RemoteControl {
       context: context && semNorm(context) !== semNorm(primary.value) ? context : '',
       enabled: !el.disabled && attr(el, 'aria-disabled') !== 'true' &&
         !(semAssociatedCheck(el) && semAssociatedCheck(el).disabled),
-      rect: rectNow,
+      rect: rectNow, bucket: bucket, inViewport: inViewport,
+      offscreenDy: rectNow ? Math.max(0, rectNow.y - vh) : 0,
       index: index,
       el: el
     };
@@ -6358,7 +6772,8 @@ object RemoteControl {
     if (inCaptcha(el)) item.captcha = true;
     return item;
   }
-  function semCollect(light){
+  var semLastCollect = {partial:false, scanned:0, total:0};
+  function semCollect(light, deadlineMs){
     var nodes = document.querySelectorAll(
       'a[href], button, input, select, textarea, summary, ' +
       '[role="button"], [role="link"], [role="textbox"], [role="searchbox"], ' +
@@ -6373,7 +6788,19 @@ object RemoteControl {
     // Cache penilaian ancestor per collect: banyak elemen berbagi kartu/
     // baris yang sama, konteksnya tidak dihitung ulang tiap elemen.
     var contextCache = (typeof WeakMap === 'function') ? new WeakMap() : null;
+    var collectStarted = Date.now();
+    var budget = typeof deadlineMs === 'number' && deadlineMs > 0
+      ? deadlineMs : 0;
+    semLastCollect = {partial:false, scanned:0, total:nodes.length};
     for (var i = 0; i < nodes.length; i++) {
+      // Deadline internal JS: hasil parsial terbaik lebih berguna
+      // daripada snapshot yang menabrak cap evaluasi native.
+      if (budget && i > 0 && i % 64 === 0 &&
+          Date.now() - collectStarted > budget) {
+        semLastCollect.partial = true;
+        semLastCollect.scanned = i;
+        break;
+      }
       if (seen) {
         if (seen.has(nodes[i])) continue;
         seen.add(nodes[i]);
@@ -6381,6 +6808,7 @@ object RemoteControl {
       var c = semCandidate(nodes[i], out.length, contextCache, light);
       if (c) out.push(c);
     }
+    if (!semLastCollect.partial) semLastCollect.scanned = nodes.length;
     return out;
   }
   // Snapshot tanpa query dipotong snapshotLimit dari urutan DOM:
@@ -6389,53 +6817,74 @@ object RemoteControl {
   // yang DOM-nya paling akhir). Elemen penting di luar jatah ditukar
   // masuk menggantikan elemen berprioritas terendah; urutan DOM
   // hasil akhir dipertahankan.
-  function semSnapshotPriority(c){
+  function semSnapshotPriority(c, taskTerms){
     var name = semNorm(c.name || '');
     var score = 0;
-    if (c.role === 'checkbox' || c.role === 'radio' ||
-        c.role === 'switch') score += 100;
-    if (/(pilih semua|select all|semua produk|all items)/.test(name)) {
-      score += 140;
+    if (c.bucket === 'modal') score += 1000;
+    else if (c.bucket === 'bottom-bar') score += 900;
+    else if (c.bucket === 'form') score += 350;
+    else if (c.bucket === 'viewport') score += 500;
+    else score += 80;
+    if (taskTerms && taskTerms.length) {
+      var hay = name + ' ' + semNorm(c.context || '');
+      for (var i = 0; i < taskTerms.length; i++) {
+        if (taskTerms[i] && hay.indexOf(taskTerms[i]) >= 0) score += 600;
+      }
     }
-    if (/(^| )(hapus|delete|remove|buang)( |$)/.test(name)) score += 110;
+    if (c.role === 'checkbox' || c.role === 'radio' ||
+        c.role === 'switch') score += 220;
+    if (/(pilih semua|select all|semua produk|all items)/.test(name)) {
+      score += 320;
+    }
+    if (/(^| )(hapus|delete|remove|buang)( |$)/.test(name)) score += 260;
     if (/(checkout|check out|bayar|beli sekarang|buy now|place order|buat pesanan)/.test(name)) {
-      score += 90;
+      score += 240;
     }
     if (/(tambah.*keranjang|add to cart|keranjang|cart)/.test(name)) {
-      score += 60;
+      score += 180;
     }
-    if (c.role === 'button') score += 30;
+    if (c.role === 'button') score += 120;
     if (c.role === 'textbox' || c.role === 'searchbox' ||
-        c.role === 'combobox') score += 40;
-    if (c.rect && c.rect.y >= 0 &&
-        c.rect.y < (window.innerHeight || 0)) score += 20;
-    if (!c.enabled) score -= 25;
+        c.role === 'combobox') score += 160;
+    if (c.role === 'link') score -= 60;
+    if (!c.name) score -= 120;
+    if (!c.enabled) score -= 40;
     return score;
   }
-  function semSnapshotSelect(pool, limit){
-    if (pool.length <= limit) return pool.slice();
-    var selected = pool.slice(0, limit);
-    var inSelected = (typeof Set === 'function') ? new Set(selected) : null;
-    var outside = pool.slice(limit).filter(function(c){
-      return semSnapshotPriority(c) >= 90;
+  // Ranking skor + kuota per bucket: modal/bar bawah/form tidak
+  // memakan semua slot dan tidak terpotong urutan DOM. Sisa slot
+  // diisi skor tertinggi; urutan hasil mengikuti skor agar otak
+  // membaca yang terpenting dulu.
+  function semSnapshotSelect(pool, limit, taskTerms){
+    var scored = pool.map(function(c){
+      return {c:c, score:semSnapshotPriority(c, taskTerms)};
     }).sort(function(a, b){
-      return semSnapshotPriority(b) - semSnapshotPriority(a) ||
-        a.index - b.index;
+      return b.score - a.score || a.c.index - b.c.index;
     });
-    outside.forEach(function(c){
-      if (inSelected && inSelected.has(c)) return;
-      var worst = -1, worstScore = Infinity;
-      for (var i = 0; i < selected.length; i++) {
-        var sc = semSnapshotPriority(selected[i]);
-        if (sc < worstScore) { worstScore = sc; worst = i; }
-      }
-      if (worst >= 0 && semSnapshotPriority(c) > worstScore) {
-        if (inSelected) inSelected.delete(selected[worst]);
-        selected[worst] = c;
-        if (inSelected) inSelected.add(c);
-      }
+    if (scored.length <= limit) {
+      return scored.map(function(x){ x.c.rankScore = x.score; return x.c; });
+    }
+    var caps = {
+      'modal': Math.max(4, Math.ceil(limit * 0.45)),
+      'bottom-bar': Math.max(3, Math.ceil(limit * 0.3)),
+      'form': Math.max(4, Math.ceil(limit * 0.35)),
+      'viewport': Math.max(6, Math.ceil(limit * 0.6)),
+      'offscreen': Math.max(3, Math.ceil(limit * 0.3))
+    };
+    var counts = {}, selected = [], chosen = new Set();
+    scored.forEach(function(x){
+      if (selected.length >= limit) return;
+      var b = x.c.bucket || 'viewport';
+      if ((counts[b] || 0) >= (caps[b] || limit)) return;
+      counts[b] = (counts[b] || 0) + 1;
+      x.c.rankScore = x.score;
+      selected.push(x.c); chosen.add(x.c);
     });
-    selected.sort(function(a, b){ return a.index - b.index; });
+    scored.forEach(function(x){
+      if (selected.length >= limit || chosen.has(x.c)) return;
+      x.c.rankScore = x.score;
+      selected.push(x.c); chosen.add(x.c);
+    });
     return selected;
   }
   function semPublic(c){
@@ -6450,6 +6899,9 @@ object RemoteControl {
       if (k in c) item[k] = c[k];
     });
     if (c.rect) item.rect = c.rect;
+    if (c.bucket) item.bucket = c.bucket;
+    if (typeof c.rankScore === 'number') item.rankScore = c.rankScore;
+    if (c.offscreenDy) item.offscreenDy = c.offscreenDy;
     if (c.options) item.options = c.options;
     if (c.selectedValue) item.selectedValue = c.selectedValue;
     if (typeof c.score === 'number') {
@@ -6593,6 +7045,35 @@ object RemoteControl {
     candidate.publicRef = snapshotId + '.' + number;
     return {candidate:candidate, via:'ref'};
   }
+  function semActionability(c, action){
+    if (!c || !c.el) return {ready:false, state:'not_found', detail:'target hilang'};
+    if (!c.enabled || c.el.disabled) {
+      return {ready:false, state:'disabled', detail:'elemen nonaktif'};
+    }
+    if ((action === 'fill' || action === 'type') && c.readOnly) {
+      return {ready:false, state:'read_only', detail:'kolom read-only'};
+    }
+    // Receives-events: titik tengah harus mengenai target/turunannya/
+    // label proksinya, bukan overlay. Di luar viewport bukan obscured:
+    // executor scroll dulu.
+    try {
+      var r = c.el.getBoundingClientRect();
+      var cx = r.x + r.width / 2, cy = r.y + r.height / 2;
+      if (cx >= 0 && cy >= 0 && cx < window.innerWidth &&
+          cy < window.innerHeight) {
+        var hit = document.elementFromPoint(cx, cy);
+        if (hit && hit !== c.el && !c.el.contains(hit) &&
+            !(hit.contains && hit.contains(c.el))) {
+          var hitLabel = clean(attr(hit, 'aria-label') ||
+            semCheapText(hit)).slice(0, 60);
+          return {ready:false, state:'obscured',
+            detail:'tertutup elemen lain' +
+              (hitLabel ? ' "' + hitLabel + '"' : '')};
+        }
+      }
+    } catch(e){}
+    return {ready:true, state:'ready', detail:''};
+  }
   function semDialogCount(){
     var nodes = document.querySelectorAll(
       '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog[open]');
@@ -6653,9 +7134,10 @@ object RemoteControl {
               return waitResult(false, staleState, numberedWait.error, null);
             }
             var refCand = numberedWait.candidate;
-            return refCand.enabled
+            var refAct = semActionability(refCand, A.action);
+            return refAct.ready
               ? waitResult(true, 'ready', '', refCand)
-              : waitResult(false, 'disabled', 'elemen nonaktif', refCand);
+              : waitResult(false, refAct.state, refAct.detail, refCand);
           }
           return waitResult(false, 'stale_ref',
             'ref lama tidak dikenal; ambil semantic_snapshot lagi', null);
@@ -6688,11 +7170,9 @@ object RemoteControl {
             waitRanked[0]);
         }
         var topWait = waitRanked[0];
-        if (!topWait.enabled) {
-          return waitResult(false, 'disabled', 'elemen nonaktif', topWait);
-        }
-        if ((A.action === 'fill' || A.action === 'type') && topWait.readOnly) {
-          return waitResult(false, 'read_only', 'kolom read-only', topWait);
+        var topAct = semActionability(topWait, A.action);
+        if (!topAct.ready) {
+          return waitResult(false, topAct.state, topAct.detail, topWait);
         }
         return waitResult(true, 'ready', '', topWait);
       }
@@ -6736,6 +7216,14 @@ object RemoteControl {
       }
       return waitResult(false, 'bad_args', 'mode wait tidak dikenal: ' + mode, null);
     }
+    if (A.cmd === 'settle_probe') {
+      var body = document.body;
+      return ok({url: location.href, title: document.title || '',
+        dialogs: semDialogCount(),
+        scrollY: Math.round(window.scrollY || 0),
+        domSize: body ? body.getElementsByTagName('*').length : 0,
+        readyState: document.readyState});
+    }
     if (A.cmd === 'semantic_probe') {
       return ok({url: location.href, title: document.title || '',
                  dialogs: semDialogCount()});
@@ -6747,7 +7235,7 @@ object RemoteControl {
       // yang dikembalikan; menghitungnya untuk seluruh DOM interaktif
       // (ribuan elemen di halaman berat) adalah biaya snapshot
       // terbesar. Query nama tetap collect penuh untuk ranking.
-      var all = semCollect(!A.name);
+      var all = semCollect(!A.name, typeof A.deadlineMs === 'number' ? A.deadlineMs : 700);
       var pool = all;
       if (A.name) {
         pool = semRank(all, A.name, A.role, A.context, !!A.exact);
@@ -6756,8 +7244,11 @@ object RemoteControl {
         var roleAliases = SEM_ROLE_ALIASES[wantedRole] || [wantedRole];
         pool = all.filter(function(c){ return roleAliases.indexOf(c.role) >= 0; });
       }
+      var taskTerms = Array.isArray(A.taskTerms)
+        ? A.taskTerms.map(semNorm).filter(function(x){ return x.length >= 3; })
+        : [];
       var returned = A.name ? pool.slice(0, snapLimit)
-        : semSnapshotSelect(pool, snapLimit);
+        : semSnapshotSelect(pool, snapLimit, taskTerms);
       if (!A.name) {
         var snapContextCache =
           (typeof WeakMap === 'function') ? new WeakMap() : null;
@@ -6769,7 +7260,13 @@ object RemoteControl {
       var snapshotId = semAssignNumbers(returned);
       var elements = returned.map(semPublic);
       return ok({url: location.href, title: document.title || '',
-                 snapshotId: snapshotId,
+                 snapshotId: snapshotId, partial: semLastCollect.partial,
+                 scanned: semLastCollect.scanned,
+                 totalNodes: semLastCollect.total,
+                 scrollY: Math.round(window.scrollY || 0),
+                 viewport: {w: window.innerWidth, h: window.innerHeight},
+                 dialogPresent: semDialogCount() > 0,
+                 dialogs: semDialogCount(),
                  refHint: 'aksi dengan ref "<snapshotId>.<n>" atau nomor n saja (snapshot terakhir); ref basi setelah navigasi/perubahan besar/>10 menit',
                  elements: elements, total: pool.length,
                  returned: elements.length, truncated: pool.length > elements.length});
@@ -6882,15 +7379,57 @@ object RemoteControl {
       try { el.scrollIntoView({block:'center', inline:'center'}); } catch(e){}
       poke(el);
       var detail = {};
-      if (action === 'click') {
+      function checkedNow(){
+        var assoc = semAssociatedCheck(el);
+        if (assoc) return !!assoc.checked;
+        return typeof el.checked === 'boolean'
+          ? el.checked : attr(el, 'aria-checked') === 'true';
+      }
+      function clickHierarchy(){
+        // 1) programatik, 2) urutan event sintetis, 3) keyboard.
+        // Berhenti pada yang terverifikasi efeknya (checked berubah
+        // untuk checkbox; untuk klik biasa efek dinilai settle native).
+        var beforeChecked = checkedNow();
+        var isCheck = chosen.role === 'checkbox' || chosen.role === 'radio' ||
+          chosen.role === 'switch';
         el.click();
+        if (!isCheck || checkedNow() !== beforeChecked) {
+          return 'programmatic';
+        }
+        var r = el.getBoundingClientRect();
+        var opts = {bubbles:true, cancelable:true,
+          clientX:r.x + r.width / 2, clientY:r.y + r.height / 2,
+          view:window};
+        try { el.dispatchEvent(new PointerEvent('pointerdown', opts)); } catch(e){}
+        el.dispatchEvent(new MouseEvent('mousedown', opts));
+        try { el.dispatchEvent(new PointerEvent('pointerup', opts)); } catch(e){}
+        el.dispatchEvent(new MouseEvent('mouseup', opts));
+        el.dispatchEvent(new MouseEvent('click', opts));
+        if (checkedNow() !== beforeChecked) return 'synthetic_events';
+        try { el.focus(); } catch(e){}
+        ['keydown','keyup'].forEach(function(kind){
+          el.dispatchEvent(new KeyboardEvent(kind,
+            {bubbles:true, cancelable:true, key:' ', code:'Space',
+             keyCode:32, which:32}));
+        });
+        return 'keyboard';
+      }
+      if (action === 'click') {
+        detail.method = clickHierarchy();
+        detail.verified = true;
       } else if (action === 'check' || action === 'uncheck') {
         var wantChecked = action === 'check';
-        var isChecked = typeof el.checked === 'boolean'
-          ? el.checked : attr(el, 'aria-checked') === 'true';
-        if (isChecked !== wantChecked) el.click();
-        detail.checked = typeof el.checked === 'boolean'
-          ? el.checked : attr(el, 'aria-checked') === 'true';
+        if (checkedNow() !== wantChecked) {
+          detail.method = clickHierarchy();
+        } else {
+          detail.method = 'already';
+        }
+        detail.checked = checkedNow();
+        detail.verified = detail.checked === wantChecked;
+        if (!detail.verified) {
+          return err('no_effect: checkbox "' + chosen.name +
+            '" tidak berubah ke checked=' + wantChecked);
+        }
       } else if (action === 'select') {
         if (el.tagName !== 'SELECT') {
           return err('bad_args: select hanya untuk dropdown <select>; elemen ini ' +
@@ -6943,6 +7482,21 @@ object RemoteControl {
         semSetValue(el, value);
         semFireInput(el, value);
         detail.length = value.length;
+        detail.method = 'native_setter';
+        // Verifikasi isian terbaca kembali (panjang saja yang keluar,
+        // nilai sensitif tidak pernah dilaporkan).
+        var readBack = el.isContentEditable
+          ? clean(el.textContent || '') : String(el.value || '');
+        detail.verified = readBack === value ||
+          clean(readBack) === clean(value);
+        if (!detail.verified && el.isContentEditable) {
+          try {
+            document.execCommand('selectAll', false, null);
+            document.execCommand('insertText', false, value);
+            detail.method = 'exec_command';
+            detail.verified = clean(el.textContent || '') === clean(value);
+          } catch(e){}
+        }
         if (A.submit) {
           var form = el.form || (el.closest ? el.closest('form') : null);
           ['keydown','keypress','keyup'].forEach(function(kind){

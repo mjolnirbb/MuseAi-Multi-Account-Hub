@@ -34,6 +34,7 @@ import android.webkit.GeolocationPermissions
 import android.webkit.PermissionRequest
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
+import android.webkit.JsResult
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -1992,11 +1993,52 @@ object Hub {
         }
     }
 
+    // Dialog JS native ditangani seketika agar halaman tidak hang:
+    // alert dikonfirmasi, confirm/prompt dibatalkan (pilihan aman),
+    // beforeunload diizinkan pergi. Pesan browser kerja diteruskan
+    // ke snapshot agen kecil berikutnya lewat RemoteControl.
+    private fun handleJsDialog(
+        id: Int, isWork: Boolean, kind: String,
+        message: String?, result: JsResult?
+    ): Boolean {
+        if (isWork) {
+            RemoteControl.onJsDialog(id, kind, message ?: "")
+        }
+        when (kind) {
+            "alert", "beforeunload" -> result?.confirm()
+            else -> result?.cancel()
+        }
+        return true
+    }
+
     private fun createChromeClient(id: Int, isWork: Boolean): WebChromeClient {
         return object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                 onProgress?.invoke(id, newProgress)
             }
+
+            override fun onJsAlert(
+                view: WebView?, url: String?, message: String?,
+                result: JsResult?
+            ): Boolean = handleJsDialog(id, isWork, "alert", message, result)
+
+            override fun onJsConfirm(
+                view: WebView?, url: String?, message: String?,
+                result: JsResult?
+            ): Boolean =
+                handleJsDialog(id, isWork, "confirm", message, result)
+
+            override fun onJsPrompt(
+                view: WebView?, url: String?, message: String?,
+                defaultValue: String?, result: JsResult?
+            ): Boolean =
+                handleJsDialog(id, isWork, "prompt", message, result)
+
+            override fun onJsBeforeUnload(
+                view: WebView?, url: String?, message: String?,
+                result: JsResult?
+            ): Boolean = handleJsDialog(
+                id, isWork, "beforeunload", message, result)
 
             override fun onPermissionRequest(request: PermissionRequest?) {
                 if (request == null) return
@@ -2254,6 +2296,30 @@ object Hub {
                     override fun onReceivedTitle(v: WebView?, title: String?) {
                         if (!title.isNullOrBlank()) popupTitle.text = title
                     }
+
+                    override fun onJsAlert(
+                        view: WebView?, url: String?, message: String?,
+                        result: JsResult?
+                    ): Boolean =
+                        handleJsDialog(id, isWork, "alert", message, result)
+
+                    override fun onJsConfirm(
+                        view: WebView?, url: String?, message: String?,
+                        result: JsResult?
+                    ): Boolean =
+                        handleJsDialog(id, isWork, "confirm", message, result)
+
+                    override fun onJsPrompt(
+                        view: WebView?, url: String?, message: String?,
+                        defaultValue: String?, result: JsResult?
+                    ): Boolean =
+                        handleJsDialog(id, isWork, "prompt", message, result)
+
+                    override fun onJsBeforeUnload(
+                        view: WebView?, url: String?, message: String?,
+                        result: JsResult?
+                    ): Boolean = handleJsDialog(
+                        id, isWork, "beforeunload", message, result)
 
                     override fun onCloseWindow(window: WebView?) {
                         if (dialog.isShowing) dialog.dismiss()

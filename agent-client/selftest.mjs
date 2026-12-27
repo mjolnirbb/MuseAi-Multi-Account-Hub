@@ -55,6 +55,7 @@ import {
   validatePlanCondition,
   evaluatePlanCondition,
   parseBrainAction,
+  rankSnapshotCandidates,
   validateBrainAction,
   brainActionSignature,
   planParseNumber,
@@ -1711,6 +1712,57 @@ try {
     ok("otak lokal: aksi JSON kaku, validasi, anti-loop, sanitasi");
   }
 
+  // Harness disiplin (riset browser cloud): fixture snapshot v2,
+  // parser streaming, verifier doneWhen, opsi induk baru.
+  {
+    // Halaman besar: 300 link header/viewport + kontrol penting di
+    // akhir DOM (checkbox custom Pilih Semua di sticky bar, Hapus,
+    // modal). Ranking+kuota harus menyelamatkannya dari potongan.
+    const pool = [];
+    for (let i = 0; i < 300; i++) {
+      pool.push({ role: "link", name: `Menu ${i}`, bucket: "viewport",
+        enabled: true });
+    }
+    pool.push({ role: "checkbox", name: "Pilih Semua",
+      bucket: "bottom-bar", enabled: true, checked: false });
+    pool.push({ role: "button", name: "Hapus",
+      bucket: "bottom-bar", enabled: true });
+    pool.push({ role: "button", name: "Tutup promo",
+      bucket: "modal", enabled: true });
+    pool.push({ role: "checkbox", name: "Item A",
+      bucket: "offscreen", enabled: true });
+    const picked = rankSnapshotCandidates(pool, 50, ["keranjang", "hapus"]);
+    const names = picked.map((c) => c.name);
+    assert.ok(names.includes("Pilih Semua"),
+      "checkbox custom sticky bar tidak terpotong urutan DOM");
+    assert.ok(names.includes("Hapus"), "Hapus sticky bar masuk snapshot");
+    assert.ok(names.includes("Tutup promo"), "modal diprioritaskan");
+    assert.equal(picked.length, 50);
+    assert.ok(picked.filter((c) => c.bucket === "viewport").length <= 50,
+      "kuota bucket membatasi dominasi viewport");
+
+    // Parser streaming: JSON lengkap sebelum penanda akhir, kurung
+    // di dalam string tidak mengacaukan kedalaman.
+    assert.deepEqual(
+      parseBrainAction('<<<MH_ACTION>>>{"s":7,"type":"done",' +
+        '"summary":"keranjang } kosong"} teks lanjutan'),
+      { s: 7, type: "done", summary: "keranjang } kosong" });
+    assert.equal(parseBrainAction(
+      '<<<MH_ACTION>>>{"s":7,"type":"done"'), null,
+      "JSON belum lengkap belum dianggap aksi");
+    // Opsi verifier + batas pilihan induk.
+    const vt = validateSpecialistTask({
+      goal: "bersihkan keranjang",
+      doneWhen: { textContains: "keranjang kosong" },
+      maxInvalidDecisions: 0, maxConsecutiveFailures: 4,
+    });
+    assert.equal(vt.maxInvalidDecisions, 0);
+    assert.equal(vt.doneWhen.textContains, "keranjang kosong");
+    assert.throws(() => validateSpecialistTask(
+      { goal: "x", doneWhen: { warna: 1 } }), /tidak dikenal/);
+    ok("harness: fixture ranking, streaming step_id, verifier doneWhen");
+  }
+
   // Seri versi 1.4 selaras + penanda agen kecil di app: ACL tugas milik
   // induk sendiri, nama agen kecil, popup/dialog tak terduga, dan
   // TIDAK ada model AI/API key di app.
@@ -1740,7 +1792,7 @@ try {
       "brainBusyWaitMs", "stopBrainGeneration",
       "semAssociatedCheck", "semSnapshotSelect", "pilih semua",
       "snapshotAfter = false", "snapshot_retry",
-      "JS $jsCmd tidak menjawab", "semCollect(!A.name)",
+      "JS $jsCmd tidak menjawab", "semCollect(!A.name, typeof A.deadlineMs",
       "popupSnapshot", "dialogPresent",
       "specialistParentDelay", '"controls"', '"parent"', '"user"',
       "pill_pause", "slot_acl", "shopee_permission", "payment_approval",
@@ -1751,6 +1803,17 @@ try {
       '"planState"', '"escalation"', '"planStats"',
       "localActions", "localSnapshots", "plan_completed",
       "wait_timeout", "forEach", "collectPlanEvidence",
+      // Harness disiplin riset browser cloud:
+      "IDLE_CONFIRMED", "GENERATING", "ACTION_READY", "STOPPING",
+      "brainPhase", "brainStepSeq", "step_id", "doneWhen",
+      "done_rejected", "maxInvalidDecisions",
+      "maxConsecutiveFailures", "settleAfterAction", "settle_probe",
+      "semActionability", "obscured", "bottom-bar", "rankScore",
+      "semLastCollect", "partial", "taskTerms", "onJsDialog",
+      "jsDialogs", "p50StepMs", "p95StepMs", "firstTokenMs",
+      "actionCompleteMs", "idleWaitMs", "snapshotChars",
+      "autowaitMs", "resultCode", "checkVisibility",
+      "clickHierarchy", "no_effect",
     ]) {
       assert.ok(kotlinAll.includes(marker),
         `RemoteControl.kt harus memuat ${marker}`);
@@ -1779,6 +1842,12 @@ try {
       "Sidik jari device", "Kursor agent", "Agent yang diizinkan",
       "Ubah slot", "Cabut agent"])
       assert.ok(mainActivity.includes(needle), `dialog Kendali: ${needle}`);
+    const hub = fs.readFileSync(
+      new URL("../app/src/main/java/com/example/musehub/Hub.kt",
+        import.meta.url), "utf8");
+    for (const needle of ["onJsAlert", "onJsConfirm", "onJsPrompt",
+      "onJsBeforeUnload", "handleJsDialog", "RemoteControl.onJsDialog"])
+      assert.ok(hub.includes(needle), `dialog JS native: ${needle}`);
     assert.ok(!/gemini/i.test(mainActivity),
       "pengaturan Kendali tidak boleh memuat model/API key");
     const client = fs.readFileSync(

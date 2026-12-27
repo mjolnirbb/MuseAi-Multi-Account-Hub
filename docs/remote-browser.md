@@ -359,8 +359,8 @@ Tidak ada model AI lain di app dan tidak ada API key. Tiga jalur:
    laporan akhir. Jawaban otak yang formatnya rusak/aksi tidak
    dikenal/elemen tidak ada di snapshot tidak dieksekusi dan tidak
    ditebak dari teks bebas: dicatat, otak diberi snapshot segar
-   untuk memutuskan ulang (maks 3 kali beruntun, lalu tugas gagal
-   jelas). Kartu approval Muse di side-chat otak tidak pernah
+   untuk memutuskan ulang (sampai `maxInvalidDecisions` pilihan
+   induk, bawaan 5, 0 = tanpa batas app). Kartu approval Muse di side-chat otak tidak pernah
    disetujui app sendiri (`brain_approval_required`). Opsi induk:
    `maxSteps` (batas langkah), `decisionTimeoutMs` (timeout per
    keputusan, bawaan 300000; bukan batas total tugas),
@@ -373,17 +373,39 @@ Tidak ada model AI lain di app dan tidak ada API key. Tiga jalur:
    `brainBusyWaitMs` (menunggu otak benar-benar idle sebelum prompt
    berikutnya, mis. sesudah keputusan ditolak validasi; bawaan
    120000, otak sibuk tidak lagi langsung fatal `brain_busy`).
-   Snapshot tanpa query memprioritaskan kontrol penting (checkbox
-   termasuk label checkbox custom seperti "Pilih Semua" Shopee,
-   Hapus, checkout) agar tidak terpotong `snapshotLimit` oleh
-   header/nav; otak dilarang menebak elemen di luar snapshot. Cara
+   Snapshot v2 tanpa query diranking skor + kuota bucket
+   (modal > bar bawah tetap > cocok kata tugas > form/viewport),
+   saring murah ke mahal tanpa `innerText`/`getComputedStyle` per
+   node, deadline internal JS dengan hasil `partial`, label
+   checkbox custom (mis. "Pilih Semua" Shopee) sebagai node
+   proksi, dan dikirim ke otak sebagai baris padat `@n role "nama"`.
+   Mesin status otak IDLE→GENERATING→ACTION_READY→STOPPING→
+   IDLE_CONFIRMED: parser kurung seimbang saat streaming, generasi
+   dihentikan segera setelah JSON valid, `step_id` anti-basi,
+   prompt berikutnya hanya dari IDLE_CONFIRMED. Eksekutor
+   auto-wait actionability (visible/stable/receives-events/
+   enabled/editable, `obscured` bila tertutup overlay), hierarki
+   klik programatik→event sintetis→keyboard dengan verifikasi
+   checked/isian, settle kondisional sesudah aksi (bukan tidur
+   tetap/networkidle). Dialog JS native ditangani seketika
+   (alert dikonfirmasi, confirm/prompt dibatalkan) dan pesannya
+   masuk snapshot berikutnya. Anti-loop hash keadaan + peringatan
+   tanpa kemajuan; `doneWhen` (kondisi rencana pilihan induk)
+   adalah verifier deterministik yang menolak `done` palsu,
+   `maxConsecutiveFailures` membatasi kegagalan beruntun bila
+   induk memasangnya. Otak dilarang menebak elemen di luar snapshot. Cara
    pakai yang benar: goal+constraints ringkas dan eksplisit
    ("jangan checkout"), `startUrl` langsung ke halaman tujuan,
    induk diam menunggu `specialist_wait` — jangan
-   `specialist_step` di mode ini. Metrik per langkah
-   (`snapshotMs`/`decisionMs`/`executeMs`/`totalMs`) ada di
-   `metrics` status/laporan untuk membandingkan kecepatan
-   sebelum/sesudah di HP fisik. Isi halaman diperlakukan sebagai
+   `specialist_step` di mode ini. Contoh verifier:
+   `doneWhen: {textContains: "keranjang kosong"}`. Metrik per
+   tahap di `metrics` status/laporan: `snapshotMs`,
+   `snapshotChars/Elements/Partial`, `firstTokenMs`,
+   `actionCompleteMs`, `idleWaitMs`, `promptChars`, `decisionMs`,
+   `autowaitMs`, `settleMs`, `executeMs`, `totalMs`, `resultCode`,
+   plus rata-rata dan p50/p95 langkah. Target riset (bukan klaim):
+   snapshot p95 <0,8 dtk, langkah p50 <6 dtk/p95 <10 dtk di
+   halaman e-commerce berat, dari baseline terukur 20 dtk/langkah. Isi halaman diperlakukan sebagai
    data tidak tepercaya oleh prompt otak, bukan instruksi.
    **Status verifikasi:** jembatan dibangun dari selector muse.ai
    yang sudah dikenal app (composer textarea, pesan assistant,
