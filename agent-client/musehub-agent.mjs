@@ -92,6 +92,7 @@ export const COMMANDS = [
   "semantic_snapshot",
   "semantic_find",
   "semantic_act",
+  "bulk_act",
   "scroll",
   "screenshot",
   "popup_list",
@@ -199,7 +200,7 @@ export function planUploadChunks(size, chunkBytes = UPLOAD_CHUNK_BYTES) {
 // Error aksi (termasuk approval_denied/forbidden) kembali ke induk
 // sebagai actionError, tugas tetap running.
 export const SPECIALIST_ACTIONS = [
-  "navigate", "semantic_act", "click", "type", "scroll", "read",
+  "navigate", "semantic_act", "bulk_act", "click", "type", "scroll", "read",
   "back", "done", "fail",
 ];
 
@@ -327,6 +328,21 @@ export function validateSpecialistAction(action) {
   if (!SPECIALIST_ACTIONS.includes(type)) {
     throw new Error(
       `type aksi agen kecil tidak dikenal: ${type} (${SPECIALIST_ACTIONS.join("|")})`);
+  }
+  if (type === "bulk_act") {
+    const act = String(action.action ?? "check").trim().toLowerCase();
+    if (!["check", "uncheck", "click"].includes(act)) {
+      throw new Error("bulk_act action harus check/uncheck/click");
+    }
+    if (act === "click" && !String(action.name ?? "").trim()) {
+      throw new Error("bulk_act click butuh name (tombol yang diulang)");
+    }
+    const out = { ...action, type, action: act };
+    if (action.maxItems !== undefined) {
+      out.maxItems = Math.max(1, Math.min(200,
+        Math.round(Number(action.maxItems)) || 50));
+    }
+    return out;
   }
   return { ...action, type };
 }
@@ -614,6 +630,37 @@ export function validateBrainAction(action, snapshot) {
       out.value = value;
     }
     if (action.submit !== undefined) out.submit = !!action.submit;
+  } else if (type === "bulk_act") {
+    const act = String(action.action ?? "check").trim().toLowerCase();
+    if (!["check", "uncheck", "click"].includes(act)) {
+      bad("bulk_act action harus check/uncheck/click");
+    }
+    out.action = act;
+    const target = String(action.target ?? "").trim().toLowerCase();
+    if (target && target !== "popup") bad("target hanya boleh popup");
+    if (target === "popup") out.target = "popup";
+    const role = String(action.role ?? "").trim().toLowerCase();
+    if (role) out.role = role;
+    const name = String(action.name ?? "").trim();
+    if (name) {
+      const wanted = planNorm(name);
+      const exists = elementsFor(target).some((el) =>
+        planNorm(el.name).includes(wanted));
+      if (!exists) {
+        bad(`target bulk "${name}" tidak ada di snapshot terakhir`);
+      }
+      out.name = name;
+    }
+    if (act === "click" && !name) {
+      bad("bulk_act click butuh name (tombol yang diulang)");
+    }
+    const context = String(action.context ?? "").trim();
+    if (context) out.context = context;
+    if (action.exact !== undefined) out.exact = !!action.exact;
+    out.maxItems = Math.max(1, Math.min(200,
+      Math.round(Number(action.maxItems)) || 50));
+    const confirmName = String(action.confirmName ?? "").trim();
+    if (confirmName) out.confirmName = confirmName;
   } else if (type === "click") {
     if (String(action.target ?? "").toLowerCase() === "popup") {
       out.target = "popup";
@@ -1671,7 +1718,7 @@ export class MuseHubAgent extends EventEmitter {
     // penetapan slot pertama kali (juga maks 120 dtk).
     const timeoutMs =
       options.timeoutMs ??
-      (["click", "type", "semantic_act", "navigate", "download_file",
+      (["click", "type", "semantic_act", "bulk_act", "navigate", "download_file",
         "switch_account", "specialist_start", "specialist_step",
         "specialist_plan", "specialist_resume"].includes(cmd)
         ? Math.max(this.commandTimeoutMs, 180_000)
@@ -1751,6 +1798,24 @@ export class MuseHubAgent extends EventEmitter {
 
   async checkByRole(name, options = {}) {
     return this.semanticAct({ action: "check", role: "checkbox", name, ...options });
+  }
+
+  // Aksi massal generik: ulangi aksi yang sama ke banyak elemen
+  // sejenis dalam satu perintah (centang/hapus/klik berulang).
+  // {action:"check"|"uncheck"|"click", role?, name?, context?,
+  //  maxItems? (1..200, bawaan 50), confirmName?, minDelayMs?,
+  //  maxDelayMs?}. Hasil angka jujur {attempted, succeeded, failed,
+  //  remaining, stoppedReason}; guard pembayaran tetap per elemen.
+  // Contoh kosongkan keranjang: bulkAct({action:"check",
+  // role:"checkbox", maxItems:50}) lalu bulkAct({action:"click",
+  // name:"Hapus", confirmName:"Ya"}) sampai remaining 0.
+  async bulkAct(args) {
+    const finalArgs = { ...args };
+    if (finalArgs.maxItems !== undefined) {
+      finalArgs.maxItems = Math.max(1, Math.min(200,
+        Math.round(Number(finalArgs.maxItems)) || 50));
+    }
+    return (await this.command("bulk_act", finalArgs)).data;
   }
 
 
@@ -2150,7 +2215,9 @@ Contoh (alur background: agent kerja di slotnya sendiri, layar user tidak pindah
   node musehub-agent.mjs semantic_act '{"action":"select","name":"Kota","value":"Jakarta"}'
   node musehub-agent.mjs semantic_act '{"action":"check","name":"Setuju"}'
   node musehub-agent.mjs semantic_act '{"action":"click","ref":"1.3"}'   # nomor dari snapshot
-  node musehub-agent.mjs semantic_act '{"action":"click","role":"button","name":"Simpan","waitMs":15000}' 
+  node musehub-agent.mjs semantic_act '{"action":"click","role":"button","name":"Simpan","waitMs":15000}'
+  node musehub-agent.mjs bulk_act '{"action":"check","role":"checkbox","maxItems":50}'   # centang massal
+  node musehub-agent.mjs bulk_act '{"action":"click","name":"Hapus","confirmName":"Ya","maxItems":20}'   # klik berulang+konfirmasi
   node musehub-agent.mjs download '{"url":"https://example.com/laporan.pdf"}'
   node musehub-agent.mjs downloads                          # status unduhan slot ini
   node musehub-agent.mjs upload --file /tmp/video.mp4       # arm file, lalu click tombol upload halaman

@@ -1907,15 +1907,6 @@ object Hub {
         return w
     }
 
-    /** Tutup WebView otak akun [id] saja. Harus di main thread. */
-    fun closeBrainView(id: Int): Boolean {
-        val w = brainViews.remove(id) ?: return false
-        (w.parent as? ViewGroup)?.removeView(w)
-        try { w.stopLoading() } catch (_: Exception) { }
-        w.destroy()
-        return true
-    }
-
     /** Tempel browser kerja akun [id] ke container UI (di atas chat). */
     fun attachWork(activity: Context, id: Int, parent: ViewGroup): WebView {
         wrappers[id]?.setBaseContext(activity)

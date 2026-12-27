@@ -654,7 +654,7 @@ try {
 
   // Aksi semantik: normalisasi, sinonim ID/EN, lapisan sumber nama,
   // konteks pembeda, dan ambiguitas (tidak asal klik).
-  for (const c of ["semantic_snapshot", "semantic_find", "semantic_act"]) {
+  for (const c of ["semantic_snapshot", "semantic_find", "semantic_act", "bulk_act"]) {
     assert.ok(COMMANDS.includes(c), `COMMANDS harus memuat ${c}`);
   }
   assert.equal(normalizeSemanticName("  Simpan   Perubahan! "), "simpan perubahan");
@@ -1497,6 +1497,15 @@ try {
   assert.deepEqual(task.constraints, ["toko haven.store", "jangan checkout"]);
   assert.throws(() => validateSpecialistTask({}), /goal/);
   assert.ok(SPECIALIST_ACTIONS.includes("semantic_act"));
+  assert.ok(SPECIALIST_ACTIONS.includes("bulk_act"));
+  assert.equal(validateSpecialistAction(
+    { type: "bulk_act", action: "check", role: "checkbox", maxItems: 999 }
+  ).maxItems, 200, "bulk maxItems di-clamp 1..200");
+  assert.throws(() => validateSpecialistAction(
+    { type: "bulk_act", action: "click" }), /butuh name/,
+    "bulk click tanpa name ditolak");
+  assert.throws(() => validateSpecialistAction(
+    { type: "bulk_act", action: "fill" }), /check\/uncheck\/click/);
   assert.equal(validateSpecialistAction({ type: "SCROLL", dy: 600 }).type, "scroll");
   assert.equal(validateSpecialistAction(
     { type: "semantic_act", target: "popup", action: "click", role: "button", name: "Tutup" }
@@ -1709,6 +1718,26 @@ try {
       "nilai isian sensitif tidak masuk tanda tangan/log");
     assert.equal(a1.replace(/<\d+ char>/, "<n>"),
       a2.replace(/<\d+ char>/, "<n>"));
+    // bulk_act otak: target harus ada di snapshot, click butuh name,
+    // maxItems di-clamp, field asing (accountId) dibuang.
+    const bulkSnap = { elements: [
+      { n: 1, ref: "s1.1", role: "checkbox", name: "Pilih Semua" },
+      { n: 2, ref: "s1.2", role: "button", name: "Hapus" },
+    ] };
+    const bulkClean = validateBrainAction(
+      { type: "bulk_act", action: "click", name: "Hapus",
+        confirmName: "Ya", maxItems: 999, accountId: 5 }, bulkSnap);
+    assert.equal(bulkClean.maxItems, 200);
+    assert.equal(bulkClean.confirmName, "Ya");
+    assert.equal("accountId" in bulkClean, false);
+    assert.equal(validateBrainAction(
+      { type: "bulk_act", action: "check", role: "checkbox" },
+      bulkSnap).action, "check");
+    assert.throws(() => validateBrainAction(
+      { type: "bulk_act", action: "click" }, bulkSnap), /butuh name/);
+    assert.throws(() => validateBrainAction(
+      { type: "bulk_act", action: "click", name: "TidakAda" },
+      bulkSnap), /tidak ada di snapshot/);
     ok("otak lokal: aksi JSON kaku, validasi, anti-loop, sanitasi");
   }
 
@@ -1813,7 +1842,9 @@ try {
       "jsDialogs", "p50StepMs", "p95StepMs", "firstTokenMs",
       "actionCompleteMs", "idleWaitMs", "snapshotChars",
       "autowaitMs", "resultCode", "checkVisibility",
-      "clickHierarchy", "no_effect",
+      "semClickHierarchy", "semCheckedNow", "no_effect",
+      // Aksi massal generik + checkpoint:
+      "bulk_act", "bulkProgress", "pendingConfirm", "no_more_targets",
     ]) {
       assert.ok(kotlinAll.includes(marker),
         `RemoteControl.kt harus memuat ${marker}`);

@@ -53,7 +53,21 @@ Prinsip yang disetujui user:
   saat user menonton browser kerja — animasi lokal di HP, tanpa perintah
   tambahan/biaya token, jeda singkat, pause di tengah animasi membatalkan
   aksi, kursor hilang setelah aksi/release/idle dan bisa dimatikan di
-  pengaturan Kendali Browser), scroll,
+  pengaturan Kendali Browser), **aksi massal generik** (`bulk_act`:
+  ulangi aksi yang sama ke banyak elemen sejenis dalam satu perintah —
+  `{action:"check"|"uncheck"|"click", role?, name?, context?,
+  maxItems? 1..200 bawaan 50, confirmName?, minDelayMs?, maxDelayMs?}`;
+  loop di app dengan jeda acak 120–450 ms antar item, verifikasi efek
+  tiap item, elemen gagal dilewati, hasil angka jujur
+  `{attempted, succeeded, failed, remaining, stoppedReason}`; guard
+  pembayaran/Shopee tetap per elemen, dialog tak terduga menghentikan
+  batch, pause/deadline mengembalikan hasil parsial. Contoh kosongkan
+  keranjang: `bulk_act check role checkbox maxItems 50` lalu
+  `bulk_act click name "Hapus" confirmName "Ya"` sampai
+  `remaining 0`. Di tugas agen kecil, kemajuan tersimpan sebagai
+  checkpoint `evidence.bulkProgress` dan bulk yang maju tidak
+  dihukum anti-loop. Jalur klik/ketik selector lama (`click`/`type`)
+  adalah jalur kompatibilitas; utamakan semantik/bulk), scroll,
   back/forward/reload, menangani popup, memilih slot kerja
   background-nya sendiri (`switch_account`), melepas sesi (`release`),
   dan **jembatan file dua arah**: mengunduh file dari halaman ke folder
@@ -485,7 +499,10 @@ rencana tetap butuh satu round-trip eskalasi ke induk.
 
 // specialist_step (keputusan induk; satu aksi per langkah)
 {"taskId":"spec-...","action":{"type":"semantic_act","action":"click","role":"button","name":"Add to cart","context":"breadboard 830"}}
-// type aksi: navigate | semantic_act | click | type | scroll | read | back | done | fail
+// type aksi: navigate | semantic_act | bulk_act | click | type | scroll | read | back | done | fail
+// bulk_act: {"type":"bulk_act","action":"check","role":"checkbox","maxItems":50}
+//           {"type":"bulk_act","action":"click","name":"Hapus","confirmName":"Ya"}
+// hasil bulk di actionResult + checkpoint evidence.bulkProgress
 // selesai: {"type":"done","summary":"...","evidence":{...}}
 ```
 
@@ -961,6 +978,12 @@ setelah user update app:
       menunggu elemen yang muncul terlambat dan `timeout_wait`
       melaporkan keadaan terakhir; klik semantik checkout dan isi field
       kartu memicu dialog approval pembayaran.
+- [ ] Aksi massal: `bulk_act` centang massal + klik berulang
+      berkonfirmasi menyelesaikan keranjang uji ≥60 item <10 menit
+      dengan angka attempted/succeeded/remaining=0, tanpa checkout,
+      tanpa anti_loop; pause di tengah batch mengembalikan hasil
+      parsial dan `evidence.bulkProgress` terbaca; tombol pembayaran
+      berulang tidak pernah terklik massal tanpa approval HP.
 - [ ] Kursor agent: saat menonton browser kerja, kursor berlabel nama
       agent meluncur ke target dan menyorotnya sebelum klik/isi; pause
       saat kursor bergerak membatalkan aksi; kursor hilang setelah
