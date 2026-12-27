@@ -34,6 +34,7 @@ import android.webkit.GeolocationPermissions
 import android.webkit.PermissionRequest
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
+import android.webkit.JsPromptResult
 import android.webkit.JsResult
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -2030,7 +2031,7 @@ object Hub {
 
             override fun onJsPrompt(
                 view: WebView?, url: String?, message: String?,
-                defaultValue: String?, result: JsResult?
+                defaultValue: String?, result: JsPromptResult?
             ): Boolean =
                 handleJsDialog(id, isWork, "prompt", message, result)
 
@@ -2311,7 +2312,7 @@ object Hub {
 
                     override fun onJsPrompt(
                         view: WebView?, url: String?, message: String?,
-                        defaultValue: String?, result: JsResult?
+                        defaultValue: String?, result: JsPromptResult?
                     ): Boolean =
                         handleJsDialog(id, isWork, "prompt", message, result)
 
