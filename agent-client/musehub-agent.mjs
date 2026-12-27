@@ -176,7 +176,8 @@ export function planUploadChunks(size, chunkBytes = UPLOAD_CHUNK_BYTES) {
 //    di HP. Satu tugas masuk, lingkaran snapshot DOM -> keputusan
 //    JSON otak lokal -> eksekusi berjalan di HP tanpa snapshot lewat
 //    relay, satu laporan keluar. Induk menunggu specialist_wait.
-//    maxSteps/decisionTimeoutMs/repeatLimit/brainRotateSteps
+//    maxSteps/decisionTimeoutMs/repeatLimit/brainRotateSteps/
+//    brainBusyWaitMs
 //    opsional dari induk. decisionTimeoutMs adalah batas SATU
 //    keputusan otak, bukan batas total tugas.
 // 1) Rencana multi-langkah bersyarat (specialist_plan / plan pada
@@ -279,6 +280,15 @@ export function validateSpecialistTask(task) {
       throw new Error("brainRotateSteps harus bilangan bulat 0..100");
     }
     out.brainRotateSteps = task.brainRotateSteps;
+  }
+  if (task.brainBusyWaitMs !== undefined) {
+    // Menunggu otak idle sebelum prompt berikutnya (mis. sesudah
+    // keputusan ditolak); bukan fatal brain_busy. Bawaan app 120000.
+    if (!Number.isFinite(task.brainBusyWaitMs) ||
+        task.brainBusyWaitMs < 0 || task.brainBusyWaitMs > 1_800_000) {
+      throw new Error("brainBusyWaitMs harus 0..1800000");
+    }
+    out.brainBusyWaitMs = task.brainBusyWaitMs;
   }
   if (task.plan !== undefined) {
     if (out.mode && out.mode !== "plan") {

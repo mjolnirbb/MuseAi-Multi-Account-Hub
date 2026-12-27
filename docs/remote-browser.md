@@ -369,7 +369,14 @@ Tidak ada model AI lain di app dan tidak ada API key. Tiga jalur:
    keputusan agar konteks snapshot lama tidak menumpuk dan
    memperlambat keputusan berikutnya, bawaan 8, 0 = tidak pernah),
    `snapshotLimit` (elemen snapshot per langkah; bawaan mode ini
-   60, di halaman berat seperti Shopee 40-60 lebih cepat). Cara
+   60, di halaman berat seperti Shopee 40-60 lebih cepat),
+   `brainBusyWaitMs` (menunggu otak benar-benar idle sebelum prompt
+   berikutnya, mis. sesudah keputusan ditolak validasi; bawaan
+   120000, otak sibuk tidak lagi langsung fatal `brain_busy`).
+   Snapshot tanpa query memprioritaskan kontrol penting (checkbox
+   termasuk label checkbox custom seperti "Pilih Semua" Shopee,
+   Hapus, checkout) agar tidak terpotong `snapshotLimit` oleh
+   header/nav; otak dilarang menebak elemen di luar snapshot. Cara
    pakai yang benar: goal+constraints ringkas dan eksplisit
    ("jangan checkout"), `startUrl` langsung ke halaman tujuan,
    induk diam menunggu `specialist_wait` — jangan
@@ -425,7 +432,8 @@ rencana tetap butuh satu round-trip eskalasi ke induk.
  "startUrl":"https://haven.store"}
 // tanpa "plan"/"mode" = mandiri (otak Muse slot ini di HP);
 // opsi induk: "maxSteps":25, "decisionTimeoutMs":300000,
-// "repeatLimit":3, "brainRotateSteps":8, "snapshotLimit":50.
+// "repeatLimit":3, "brainRotateSteps":8, "snapshotLimit":50,
+// "brainBusyWaitMs":120000.
 // Mode lama: "mode":"parent".
 
 // specialist_plan (rencana lokal; induk kirim sekali, agen kecil jalan)

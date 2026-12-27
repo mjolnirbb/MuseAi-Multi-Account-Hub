@@ -1464,6 +1464,7 @@ try {
   const autonomous = validateSpecialistTask({
     goal: "cek keranjang", maxSteps: 25,
     decisionTimeoutMs: 120_000, repeatLimit: 2, brainRotateSteps: 8,
+    brainBusyWaitMs: 90_000,
     snapshotLimit: 50,
   });
   assert.equal(autonomous.maxSteps, 25);
@@ -1471,6 +1472,8 @@ try {
   assert.equal(autonomous.repeatLimit, 2);
   assert.equal(autonomous.brainRotateSteps, 8,
     "rotasi side-chat otak diatur induk");
+  assert.equal(autonomous.brainBusyWaitMs, 90_000,
+    "menunggu otak idle diatur induk, bukan fatal brain_busy");
   assert.equal(validateSpecialistTask(
     { goal: "x", brainRotateSteps: 0 }).brainRotateSteps, 0,
     "brainRotateSteps 0 = tidak pernah rotasi");
@@ -1485,6 +1488,8 @@ try {
     { goal: "x", repeatLimit: 99 }), /repeatLimit/);
   assert.throws(() => validateSpecialistTask(
     { goal: "x", brainRotateSteps: 101 }), /brainRotateSteps/);
+  assert.throws(() => validateSpecialistTask(
+    { goal: "x", brainBusyWaitMs: -1 }), /brainBusyWaitMs/);
   assert.throws(() => validateSpecialistTask(
     { goal: "x", mode: "gemini" }), /tidak dikenal/);
   assert.equal(task.snapshotLimit, 250, "ukuran snapshot diatur induk");
@@ -1732,6 +1737,8 @@ try {
       "snapshotMs", "decisionMs", "executeMs",
       // Perbaikan kecepatan/timeout agen kecil mandiri:
       "brainRotateSteps", "brain_rotated", "brainPrimed",
+      "brainBusyWaitMs", "stopBrainGeneration",
+      "semAssociatedCheck", "semSnapshotSelect", "pilih semua",
       "snapshotAfter = false", "snapshot_retry",
       "JS $jsCmd tidak menjawab", "semCollect(!A.name)",
       "popupSnapshot", "dialogPresent",
