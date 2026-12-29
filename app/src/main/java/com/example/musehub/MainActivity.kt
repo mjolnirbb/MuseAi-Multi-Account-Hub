@@ -976,6 +976,70 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * Perkecil foto kamera sebelum diserahkan ke WebView. Hanya bekerja
+     * bila sisi terpanjang > 2048px atau file > 1,5 MB; di bawah itu
+     * mengembalikan null (file asli dipakai apa adanya). Hasil JPEG q85
+     * sisi maks 2048 dengan orientasi EXIF diterapkan, ditulis ke file
+     * cache baru di folder kamera yang sama. Semua kegagalan -> null,
+     * pemanggil menyerahkan file asli. Jalan di thread latar pemanggil.
+     */
+    private fun normalizeCameraPhoto(file: java.io.File): java.io.File? {
+        return try {
+            val bounds = android.graphics.BitmapFactory.Options()
+                .apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeFile(file.absolutePath, bounds)
+            val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
+            if (maxSide <= 0) return null
+            if (maxSide <= 2048 && file.length() <= 1_500_000L) return null
+            var sample = 1
+            while (maxSide / (sample * 2) >= 2048) sample *= 2
+            val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+            var bmp = android.graphics.BitmapFactory.decodeFile(file.absolutePath, opts)
+                ?: return null
+            // Hormati orientasi EXIF foto kamera (sama seperti jalur crop).
+            try {
+                val exif = android.media.ExifInterface(file.absolutePath)
+                val deg = when (exif.getAttributeInt(
+                    android.media.ExifInterface.TAG_ORIENTATION,
+                    android.media.ExifInterface.ORIENTATION_NORMAL)) {
+                    android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                    android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                    android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                    else -> 0f
+                }
+                if (deg != 0f) {
+                    val m = android.graphics.Matrix().apply { postRotate(deg) }
+                    bmp = android.graphics.Bitmap.createBitmap(
+                        bmp, 0, 0, bmp.width, bmp.height, m, true)
+                }
+            } catch (_: Exception) { }
+            val side = maxOf(bmp.width, bmp.height)
+            if (side > 2048) {
+                val f = 2048f / side
+                bmp = android.graphics.Bitmap.createScaledBitmap(
+                    bmp, (bmp.width * f).toInt().coerceAtLeast(1),
+                    (bmp.height * f).toInt().coerceAtLeast(1), true)
+            }
+            val out = java.io.File(
+                file.parentFile, "capture_${System.currentTimeMillis()}_kirim.jpg")
+            java.io.FileOutputStream(out).use { stream ->
+                if (!bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, stream)) {
+                    out.delete(); return null
+                }
+            }
+            if (out.length() <= 0L) { out.delete(); return null }
+            android.util.Log.d(
+                "MuseHubCamera",
+                "foto kamera dinormalkan ${file.length()} -> ${out.length()} bytes " +
+                    "${bounds.outWidth}x${bounds.outHeight} -> ${bmp.width}x${bmp.height}")
+            out
+        } catch (e: Exception) {
+            android.util.Log.d("MuseHubCamera", "normalisasi gagal, pakai asli: ${e.message}")
+            null
+        }
+    }
+
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
@@ -1007,6 +1071,29 @@ class MainActivity : Activity() {
                 camFile?.delete()
                 pendingChooserAccount = -1
                 cb.onReceiveValue(null)
+            } else if (camUri != null && camFile != null && picked == listOf(camUri) &&
+                camFile.extension.equals("jpg", ignoreCase = true)) {
+                // Foto kamera resolusi penuh (sering 4000px+, beberapa MB)
+                // yang diserahkan apa adanya membuat upload muse.ai
+                // menggantung di "sending" sampai error, sedangkan
+                // screenshot/galeri yang lebih kecil terkirim biasa.
+                // Normalkan dulu di thread latar: sisi maks 2048, JPEG
+                // q85, orientasi EXIF diterapkan. Foto kecil dan semua
+                // pilihan galeri tidak disentuh. Gagal normalisasi =
+                // file asli tetap diserahkan, tidak ada yang hilang.
+                Thread {
+                    val normalized = normalizeCameraPhoto(camFile)
+                    runOnUiThread {
+                        val deliver = if (normalized != null) {
+                            try {
+                                listOf(FileProvider.getUriForFile(
+                                    this, "$packageName.fileprovider", normalized))
+                            } catch (_: Exception) { picked }
+                        } else picked
+                        cb.onReceiveValue(deliver.toTypedArray())
+                        maybeStartCropChip(deliver)
+                    }
+                }.start()
             } else {
                 // Aslinya ke halaman dulu seperti biasa (thumbnail muncul),
                 // salinan cache + chip crop menyusul tanpa menghalangi.

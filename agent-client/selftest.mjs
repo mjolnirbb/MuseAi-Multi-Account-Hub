@@ -1004,6 +1004,15 @@ try {
     assert.ok(mainKt.includes("pollPendingCrop"), "lifecycle chip dipoll");
     assert.ok(mainKt.includes("lampiran terkirim/dihapus"), "chip hilang saat terkirim/dihapus");
     assert.ok(mainKt.includes("uris.size != 1"), "multi-file tidak diganggu chip");
+    // Foto kamera resolusi penuh dinormalkan sebelum ke WebView agar
+    // upload tidak menggantung "sending" sampai error; galeri utuh.
+    assert.ok(mainKt.includes("normalizeCameraPhoto"), "normalisasi foto kamera ada");
+    assert.ok(mainKt.includes("maxSide <= 2048 && file.length() <= 1_500_000L"),
+      "foto kamera kecil tidak disentuh");
+    assert.ok(mainKt.includes("picked == listOf(camUri)"),
+      "hanya hasil kamera yang dinormalkan, bukan galeri");
+    assert.ok(mainKt.includes("CompressFormat.JPEG, 85"),
+      "hasil normalisasi JPEG q85 sisi maks 2048");
     assert.ok(hubKt.includes("__mhAttachmentCount"), "hitung lampiran untuk chip");
     // Chip tidak boleh mengganggu ngetik: jauh dari typing box/keyboard,
     // tidak mencuri fokus, hierarki view tidak disentuh tiap poll.
