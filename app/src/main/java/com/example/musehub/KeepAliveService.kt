@@ -16,9 +16,18 @@ class KeepAliveService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private val tickRunnable = object : Runnable {
         override fun run() {
-            Hub.tickAll()
             val p = getSharedPreferences("hub", MODE_PRIVATE)
-            Hub.checkAutoSleep(Hub.visibleAccountId, p.getBoolean("all", false))
+            val all = p.getBoolean("all", false)
+            // Slot terpilih: yang sedang dilihat, atau terakhir dibuka
+            // saat activity di latar (visibleAccountId = -1).
+            val wanted = if (Hub.visibleAccountId != -1) Hub.visibleAccountId
+                else p.getInt("last", -1)
+            val active = if (Hub.accounts.any { it.id == wanted }) wanted
+                else Hub.accounts.firstOrNull()?.id ?: -1
+            // Switch OFF = hanya akun terpilih yang di-tick/dijaga
+            // bangun; chat slot lain tidak jalan diam-diam.
+            Hub.tickAll(if (all) null else active)
+            Hub.checkAutoSleep(active, all)
             handler.postDelayed(this, 15_000)
         }
     }

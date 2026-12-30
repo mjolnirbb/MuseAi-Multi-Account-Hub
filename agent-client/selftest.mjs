@@ -1968,6 +1968,50 @@ try {
     ok("scroll chat WebView lama: feed dipaksa scrollable, modern tidak disentuh");
   }
 
+  // --- switch semua akun aktif OFF benar-benar menghentikan slot lain ---
+  {
+    const read = (name) => fs.readFileSync(
+      new URL(`../app/src/main/java/com/example/musehub/${name}`, import.meta.url), "utf8");
+    const main = read("MainActivity.kt");
+    const hubKt = read("Hub.kt");
+    const remote = read("RemoteControl.kt");
+    const keepAlive = read("KeepAliveService.kt");
+    // OFF memaksa cleanup saat itu juga, bukan menunggu fade/busy.
+    assert.ok(main.includes("if (!on) cleanupOthers(force = true)"),
+      "setAllActive OFF harus cleanupOthers(force = true)");
+    assert.ok(main.includes("private fun cleanupOthers(force: Boolean = false)"));
+    // Force mengabaikan busy + browser kerja/otak nganggur, tapi
+    // slot yang benar-benar dipakai dilindungi dan diantrekan.
+    assert.ok(main.includes("(!force && Hub.isAccountBusy(other))"),
+      "busy 15 menit hanya menahan cleanup non-force");
+    assert.ok(main.includes("(!force && (Hub.hasWorkView(other) || Hub.hasBrainView(other)))"),
+      "browser kerja/otak nganggur hanya menahan cleanup non-force");
+    assert.ok(main.includes("RemoteControl.isSlotInUse(other)"));
+    assert.ok(main.includes("pendingOffCleanup.addAll(survivors)"));
+    assert.ok(main.includes("offCleanupHandler.postDelayed(offCleanupRetry, 30_000L)"),
+      "slot terlindungi dicek ulang berkala sampai tidak dipakai");
+    // Memasang semua slot tidak mencatat semuanya sebagai aktivitas.
+    assert.ok(main.includes("attachView(it.id, touch = it.id == id)"),
+      "hanya slot dibuka user yang touchActivity");
+    assert.ok(main.includes("if (touch) Hub.touchActivity(id) else Hub.wakeAccount(id)"));
+    assert.ok(hubKt.includes("fun wakeAccount(id: Int)"));
+    // Perlindungan slot dipakai: sesi/pin/approval/upload/download
+    // lewat workAutoCloseBlocked + tugas agen kecil running/paused.
+    assert.ok(remote.includes("fun isSlotInUse(accountId: Int): Boolean"));
+    assert.ok(remote.includes("if (workAutoCloseBlocked(accountId)) return true"));
+    assert.ok(remote.includes('(it.status == "running" || it.status == "paused")'),
+      "agen kecil running/paused tidak dibunuh switch OFF");
+    assert.ok(remote.includes('(it.state == "attached" || it.state == "consumed")'),
+      "upload baru terpasang tidak dibunuh switch OFF");
+    // Latar belakang: switch OFF hanya tick slot terpilih dan chat
+    // slot lain langsung tidur, tidak jalan diam-diam.
+    assert.ok(keepAlive.includes("Hub.tickAll(if (all) null else active)"));
+    assert.ok(hubKt.includes("fun tickAll(onlyId: Int? = null)"));
+    assert.ok(hubKt.includes("val due = !keepAllActive || now - last >= 15 * 60 * 1000L"),
+      "switch OFF: chat slot lain langsung auto-sleep");
+    ok("switch semua akun OFF: slot lain berhenti, yang dipakai dilindungi");
+  }
+
   console.log(`\nSELFTEST LULUS (${passed} grup pemeriksaan)`);
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });

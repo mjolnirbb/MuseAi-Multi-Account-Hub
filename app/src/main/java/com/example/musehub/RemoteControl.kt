@@ -846,6 +846,31 @@ object RemoteControl {
     }
 
     /**
+     * Slot [accountId] sedang benar-benar dipakai dan WebView-nya
+     * (chat/browser kerja/otak agen kecil) tidak boleh dihancurkan:
+     * browser kerja terhalang tutup otomatis (ter-pin, sesi agent
+     * aktif, user menonton, paused, approval pembayaran, upload,
+     * download), dialog izin Shopee menunggu, atau tugas agen kecil
+     * masih running/paused. Browser kerja/otak yang sekadar pernah
+     * dibuat tapi nganggur TIDAK dihitung dipakai.
+     */
+    fun isSlotInUse(accountId: Int): Boolean {
+        if (workAutoCloseBlocked(accountId)) return true
+        // File upload baru terpasang/terkonsumsi: halaman mungkin
+        // masih membacanya (entri dibersihkan terjadwal 10 menit).
+        if (uploads.values.any {
+                it.accountId == accountId &&
+                    (it.state == "attached" || it.state == "consumed")
+            }) return true
+        if (pendingShopeeGrant?.accountId == accountId) return true
+        if (specialistTasks.values.any {
+                it.accountId == accountId &&
+                    (it.status == "running" || it.status == "paused")
+            }) return true
+        return false
+    }
+
+    /**
      * Cek berkala (main thread): tutup jendela kerja yang nganggur
      * >= WORK_AUTO_CLOSE_MS dan tidak terhalang. Slot tanpa catatan
      * aktivitas (mis. sisa sebelum app restart) mulai dihitung dari

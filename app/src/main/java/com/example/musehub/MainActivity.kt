@@ -63,6 +63,29 @@ class MainActivity : Activity() {
     /** Akun yang browser KERJA agent-nya sedang ditampilkan di atas chat (-1 = chat). */
     private var viewingWorkId = -1
     private var allActive = false
+    // Slot lain yang saat switch semua akun dimatikan masih dipakai
+    // agent (sesi/browser kerja ter-pin/agen kecil jalan): tidak
+    // dibunuh saat itu juga, tapi dicek berkala dan dihancurkan
+    // begitu tidak dipakai lagi selama switch tetap OFF.
+    private val pendingOffCleanup = mutableSetOf<Int>()
+    private val offCleanupHandler = Handler(Looper.getMainLooper())
+    private val offCleanupRetry = object : Runnable {
+        override fun run() {
+            if (allActive || pendingOffCleanup.isEmpty()) return
+            pendingOffCleanup.toList().forEach { other ->
+                if (other == currentId || !RemoteControl.isSlotInUse(other)) {
+                    pendingOffCleanup.remove(other)
+                    if (other != currentId) {
+                        revealed.remove(other)
+                        Hub.destroy(other)
+                    }
+                }
+            }
+            if (pendingOffCleanup.isNotEmpty()) {
+                offCleanupHandler.postDelayed(this, 30_000L)
+            }
+        }
+    }
     private var bgEnabled = false
     private var resumedFlag = false
     /** Keyboard layar sedang terbuka (dari window insets). */
@@ -1410,6 +1433,8 @@ class MainActivity : Activity() {
         if (viewingWorkId != -1) hideWorkBrowser()
         prefs.edit().putInt("last", id).apply()
         currentId = id
+        // User memilih slot ini: bukan lagi kandidat cleanup switch OFF.
+        pendingOffCleanup.remove(id)
         applyChatTheme(Hub.chatThemes[id])
         Hub.refreshChatHelpers(id)
         if (resumedFlag) {
@@ -1420,7 +1445,11 @@ class MainActivity : Activity() {
         Hub.clearUnread(id)
         NotificationHelper.cancelForAccount(this, id)
 
-        if (allActive) Hub.accounts.forEach { attachView(it.id) } else attachView(id)
+        // Hanya slot yang dibuka user yang dicatat aktivitasnya;
+        // memasang slot lain (semua akun aktif) tidak boleh membuat
+        // semuanya "busy" sehingga switch OFF gagal membersihkan.
+        if (allActive) Hub.accounts.forEach { attachView(it.id, touch = it.id == id) }
+        else attachView(id)
 
         Hub.ids().forEach { otherId ->
             if (otherId != id) {
@@ -1455,8 +1484,8 @@ class MainActivity : Activity() {
     }
 
     @Suppress("DEPRECATION")
-    private fun attachView(id: Int) {
-        Hub.touchActivity(id)
+    private fun attachView(id: Int, touch: Boolean = true) {
+        if (touch) Hub.touchActivity(id) else Hub.wakeAccount(id)
         val cw = Hub.ensure(this, id)
         val fresh = cw.parent !== container
         Hub.attach(this, id, container)
@@ -1485,12 +1514,44 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun cleanupOthers() {
-        // Akun dengan browser kerja agent jangan dihancurkan: halaman
-        // agent harus tetap hidup untuk bolak-balik chat <-> browser.
-        Hub.ids().filter { it != currentId && !Hub.isAccountBusy(it) && !Hub.hasWorkView(it) && !Hub.hasBrainView(it) }.forEach {
-            revealed.remove(it)
-            Hub.destroy(it)
+    /**
+     * Hancurkan WebView slot selain slot terpilih.
+     *
+     * [force] = user baru saja mematikan switch semua akun aktif:
+     * slot lain yang tidak dipakai langsung dihentikan sekarang juga,
+     * tidak menunggu "busy" 15 menit dan tidak ditahan browser
+     * kerja/otak agen kecil yang sekadar pernah dibuat tapi nganggur.
+     * Yang tetap dilindungi hanya slot yang benar-benar dipakai
+     * (RemoteControl.isSlotInUse: sesi agent aktif, browser kerja
+     * ter-pin/ditonton/paused, approval/upload/download berjalan,
+     * tugas agen kecil running/paused) -- slot itu masuk
+     * pendingOffCleanup dan dihancurkan begitu tidak dipakai lagi.
+     *
+     * Tanpa force (pindah slot biasa): perilaku lama dipertahankan,
+     * slot baru dipakai dan yang punya browser kerja/otak tetap
+     * hidup untuk bolak-balik cepat.
+     */
+    private fun cleanupOthers(force: Boolean = false) {
+        val survivors = mutableSetOf<Int>()
+        Hub.ids().filter { it != currentId }.forEach { other ->
+            val inUse = RemoteControl.isSlotInUse(other)
+            val keep = inUse ||
+                (!force && Hub.isAccountBusy(other)) ||
+                (!force && (Hub.hasWorkView(other) || Hub.hasBrainView(other)))
+            if (keep) {
+                if (force && inUse) survivors.add(other)
+            } else {
+                revealed.remove(other)
+                Hub.destroy(other)
+            }
+        }
+        if (force) {
+            pendingOffCleanup.clear()
+            pendingOffCleanup.addAll(survivors)
+            offCleanupHandler.removeCallbacks(offCleanupRetry)
+            if (pendingOffCleanup.isNotEmpty()) {
+                offCleanupHandler.postDelayed(offCleanupRetry, 30_000L)
+            }
         }
     }
 
@@ -1506,6 +1567,8 @@ class MainActivity : Activity() {
         allActive = on
         prefs.edit().putBoolean("all", on).apply()
         if (on) {
+            pendingOffCleanup.clear()
+            offCleanupHandler.removeCallbacks(offCleanupRetry)
             val heavy = Hub.accounts.size >= 4
             toast(
                 if (heavy) "Semua akun aktif. Butuh RAM besar, matikan kalau HP terasa berat." else "Semua akun aktif",
@@ -1515,6 +1578,10 @@ class MainActivity : Activity() {
             toast("Hanya akun terpilih yang aktif", false)
         }
         open(currentId)
+        // OFF harus benar-benar menghentikan slot lain yang tidak
+        // dipakai sekarang juga, bukan menunggu animasi fade +
+        // masa "busy" 15 menit seperti sebelumnya.
+        if (!on) cleanupOthers(force = true)
     }
 
     // ---------------------------------------------------- kendali browser
@@ -2492,6 +2559,7 @@ class MainActivity : Activity() {
             Hub.workView(it)?.onResume()
             Hub.brainView(it)?.onResume()
         }
+        Hub.markAllAwake()
         AppUpdater.onHostResumed(this)
         // Tampilkan popup pairing yang masuk saat activity tidak di depan.
         RemoteControl.setForeground(true)
@@ -2527,6 +2595,7 @@ class MainActivity : Activity() {
         RemoteControl.onActivityChanged = null
         RemoteControl.currentAccountProvider = null
         pillHandler.removeCallbacks(pillTicker)
+        offCleanupHandler.removeCallbacks(offCleanupRetry)
         pendingGeolocation?.second?.invoke(pendingGeolocation!!.first, false, false)
         pendingGeolocation = null
         pendingWebPermission?.deny()

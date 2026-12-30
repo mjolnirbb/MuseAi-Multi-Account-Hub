@@ -2482,12 +2482,27 @@ object Hub {
 
     fun touchActivity(id: Int) {
         lastActivityMap[id] = System.currentTimeMillis()
+        wakeAccount(id)
+    }
+
+    /**
+     * Bangunkan chat slot [id] dari auto-sleep TANPA mencatatnya
+     * sebagai aktivitas user. Memasang semua slot (mode semua akun
+     * aktif) tidak boleh membuat semuanya "busy" 15 menit, kalau
+     * tidak mematikan switch tidak pernah membersihkan slot lain.
+     */
+    fun wakeAccount(id: Int) {
         if (sleepingSet.remove(id)) {
             mainHandler.post {
                 chatViews[id]?.onResume()
                 chatViews[id]?.resumeTimers()
             }
         }
+    }
+
+    /** Activity kembali ke depan dan me-resume semua view: tidak ada yang tidur. */
+    fun markAllAwake() {
+        sleepingSet.clear()
     }
 
     fun isAccountBusy(id: Int): Boolean {
@@ -2503,12 +2518,18 @@ object Hub {
     }
 
     fun checkAutoSleep(activeId: Int, keepAllActive: Boolean) {
-        if (!keepAllActive) return
         val now = System.currentTimeMillis()
         chatViews.forEach { (id, wv) ->
             if (id != activeId) {
+                // Mode semua akun aktif: tidur setelah nganggur 15 menit.
+                // Switch OFF: hanya akun terpilih yang aktif, chat slot
+                // lain langsung tidur (yang benar-benar tidak dipakai
+                // sudah dihancurkan MainActivity saat switch dimatikan;
+                // yang masih dipakai agent chat-nya saja yang di-pause,
+                // browser kerja/otak agen kecil tidak disentuh).
                 val last = lastActivityMap[id] ?: now
-                if (now - last >= 15 * 60 * 1000L && sleepingSet.add(id)) {
+                val due = !keepAllActive || now - last >= 15 * 60 * 1000L
+                if (due && sleepingSet.add(id)) {
                     mainHandler.post {
                         wv.clearCache(false)
                         wv.onPause()
@@ -2540,9 +2561,12 @@ object Hub {
         }
     }
 
-    fun tickAll() {
+    /** Tick berkala chat. [onlyId] null = semua slot (mode semua akun
+     *  aktif); selain itu hanya slot terpilih, slot lain tidak
+     *  dijalankan diam-diam saat switch OFF. */
+    fun tickAll(onlyId: Int? = null) {
         chatViews.forEach { (id, wv) ->
-            if (id !in sleepingSet) {
+            if ((onlyId == null || id == onlyId) && id !in sleepingSet) {
                 wv.evaluateJavascript("window.__museTick && window.__museTick()", null)
             }
         }
