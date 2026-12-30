@@ -281,7 +281,7 @@ private val LAYOUT_FIX_JS = """
     var noCqw = !(window.CSS && CSS.supports && CSS.supports('width', '100cqw'));
     var noDvh = !(window.CSS && CSS.supports && CSS.supports('height', '100dvh'));
     if (!noCqw && !noDvh) return;
-    if (document.getElementById('__mh_compat_css')) return;
+    if (!document.getElementById('__mh_compat_css')) {
     var s = document.createElement('style');
     s.id = '__mh_compat_css';
     var css = '';
@@ -301,14 +301,98 @@ private val LAYOUT_FIX_JS = """
       // sekali (body overflow hidden). Class Tailwind-nya h-dvh/min-h-dvh/
       // max-h-dvh, bukan "100dvh", jadi selector lama tidak pernah kena.
       // Cabang ini hanya jalan di WebView tanpa dvh; HP lain tidak berubah.
-      css += 'html, body { height: 100% !important; }' +
+      css += 'html, body { height: 100% !important; max-height: 100% !important; }' +
         '.h-dvh, .h-svh, .h-lvh, [class*="100dvh"], [class*="100svh"], [class*="100lvh"] { height: 100vh !important; }' +
         '.min-h-dvh, .min-h-svh, .min-h-lvh { min-height: 100vh !important; }' +
         '.max-h-dvh, .max-h-svh, .max-h-lvh { max-height: 100vh !important; }' +
-        '[class*="chat-feed"] { overflow-y: auto !important; -webkit-overflow-scrolling: touch !important; touch-action: pan-y !important; }';
+        '#__next, main { height: 100% !important; max-height: 100% !important; min-height: 0 !important; }' +
+        '[class*="chat-feed"] { overflow-y: auto !important; -webkit-overflow-scrolling: touch !important; touch-action: pan-y !important; min-height: 0 !important; max-height: 100% !important; }' +
+        '[data-message-item] { touch-action: pan-y !important; }';
     }
     s.textContent = css;
     (document.head || document.documentElement).appendChild(s);
+    }
+    if (!noDvh) return;
+    // CSS class di atas saja tidak cukup bila muse.ai mengganti nama
+    // class/struktur: rantai tinggi tetap runtuh dan chat tidak bisa
+    // di-scroll ke atas. Perbaikan runtime ini tidak bergantung nama
+    // class: cari kontainer scroll chat dari pesan yang tampil, paksa
+    // kontainer itu bisa menyusut + overflow-y auto + pan-y, dan semua
+    // ancestor-nya min-height:0/max-height:100% agar flex lama mau
+    // menyusut (min-height:auto flex item adalah penyebab klasik
+    // kontainer tumbuh setinggi isi di Chrome/WebView lama).
+    // Hanya cabang noDvh; WebView modern tidak disentuh sama sekali.
+    function styleOf(el) {
+      try { return getComputedStyle(el); } catch (e) { return {}; }
+    }
+    function setImp(el, prop, val) {
+      try { el.style.setProperty(prop, val, 'important'); }
+      catch (e) { try { el.style[prop] = val; } catch (e2) {} }
+    }
+    function findFeed() {
+      var byClass = document.querySelector('[class*="chat-feed"]');
+      if (byClass) return byClass;
+      var msg = document.querySelector('[data-message-item]');
+      var n = msg;
+      while (n && n !== document.body) {
+        var cs = styleOf(n);
+        if ((cs.overflowY === 'auto' || cs.overflowY === 'scroll') &&
+            n.clientHeight > 120) return n;
+        n = n.parentElement;
+      }
+      n = msg;
+      var best = null;
+      while (n && n !== document.body) {
+        if (n.clientHeight > 200 && n.scrollHeight > n.clientHeight + 50) best = n;
+        n = n.parentElement;
+      }
+      return best;
+    }
+    function repair() {
+      try {
+        var feed = findFeed();
+        if (!feed) return 'no_feed';
+        setImp(feed, 'overflow-y', 'auto');
+        setImp(feed, '-webkit-overflow-scrolling', 'touch');
+        setImp(feed, 'touch-action', 'pan-y');
+        setImp(feed, 'min-height', '0');
+        setImp(feed, 'max-height', '100%');
+        setImp(feed, 'overscroll-behavior', 'contain');
+        var parent = feed.parentElement;
+        if (parent && styleOf(parent).display === 'flex') {
+          setImp(feed, 'flex-grow', '1');
+          setImp(feed, 'flex-shrink', '1');
+          setImp(feed, 'flex-basis', 'auto');
+        }
+        var n = parent;
+        while (n && n !== document.documentElement) {
+          setImp(n, 'min-height', '0');
+          setImp(n, 'max-height', '100%');
+          n = n.parentElement;
+        }
+        return 'ok';
+      } catch (e) { return 'error'; }
+    }
+    window.__mhScrollRepair = repair;
+    repair();
+    if (window.__mhScrollFix) return;
+    window.__mhScrollFix = true;
+    // SPA mengganti kontainer chat tanpa reload: pasang ulang perbaikan
+    // saat DOM berubah (debounce), resize, dan load. Observer hanya di
+    // WebView lama ini.
+    var pending = false;
+    function schedule() {
+      if (pending) return;
+      pending = true;
+      setTimeout(function() { pending = false; repair(); }, 400);
+    }
+    document.addEventListener('DOMContentLoaded', schedule);
+    window.addEventListener('load', schedule);
+    window.addEventListener('resize', schedule);
+    try {
+      new MutationObserver(schedule).observe(
+        document.documentElement, { childList: true, subtree: true });
+    } catch (e) {}
   } catch(e) {}
 })();
 """.trimIndent()

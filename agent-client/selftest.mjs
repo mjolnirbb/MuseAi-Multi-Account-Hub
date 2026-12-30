@@ -1896,6 +1896,78 @@ try {
     ok("versi 1.4 selaras, agen kecil per induk, tanpa model/API key");
   }
 
+  // --- scroll chat WebView lama tanpa dvh (Oppo lawas) ---
+  {
+    const hubKt = fs.readFileSync(
+      new URL("../app/src/main/java/com/example/musehub/Hub.kt", import.meta.url), "utf8");
+    const m = hubKt.match(/private val LAYOUT_FIX_JS = """([\s\S]*?)"""\.trimIndent\(\)/);
+    assert.ok(m, "LAYOUT_FIX_JS ditemukan di Hub.kt");
+    function fakeEl(clientHeight, scrollHeight) {
+      const props = {};
+      return {
+        parentElement: null, clientHeight, scrollHeight, props,
+        style: { setProperty: (k, v) => { props[k] = v; } },
+      };
+    }
+    function runLayout(supports) {
+      const feed = fakeEl(600, 4000);
+      const main = fakeEl(700, 700);
+      const root = fakeEl(700, 700);
+      const body = fakeEl(700, 700);
+      const msg = fakeEl(80, 80);
+      msg.parentElement = feed;
+      feed.parentElement = main;
+      main.parentElement = root;
+      root.parentElement = body;
+      let cssText = null;
+      const sandbox = {
+        CSS: { supports },
+        innerHeight: 700,
+        getComputedStyle: (el) => el === main
+          ? { display: "flex", flexDirection: "column", overflowY: "visible" }
+          : { display: "block", overflowY: "visible" },
+        MutationObserver: class { observe() {} },
+        setTimeout,
+        document: {
+          body,
+          documentElement: fakeEl(700, 700),
+          head: { appendChild: (s) => { cssText = s.textContent; } },
+          getElementById: () => null,
+          createElement: () => ({}),
+          querySelector: (sel) => sel.includes("chat-feed") ? feed
+            : sel.includes("data-message-item") ? msg : null,
+          addEventListener: () => {},
+        },
+        addEventListener: () => {},
+      };
+      sandbox.window = sandbox;
+      vm.createContext(sandbox);
+      vm.runInContext(m[1], sandbox);
+      return { sandbox, feed, main, root, body, css: () => cssText };
+    }
+    // WebView lama: dvh/cqw tidak dikenal -> CSS compat + repair runtime
+    // memaksa kontainer chat menyusut dan bisa di-scroll ke atas.
+    const old = runLayout(() => false);
+    assert.ok(old.css() && old.css().includes('[class*="chat-feed"]'),
+      "CSS compat chat-feed terpasang di WebView lama");
+    assert.ok(old.css().includes("[data-message-item] { touch-action: pan-y"),
+      "sentuhan di pesan tidak menelan scroll vertikal");
+    assert.equal(old.feed.props["overflow-y"], "auto", "feed overflow-y auto");
+    assert.equal(old.feed.props["touch-action"], "pan-y", "feed touch-action pan-y");
+    assert.equal(old.feed.props["min-height"], "0", "feed boleh menyusut");
+    assert.equal(old.feed.props["max-height"], "100%", "feed tidak tumbuh setinggi isi");
+    assert.equal(old.feed.props["flex-shrink"], "1", "feed menyusut di flex column");
+    assert.equal(old.main.props["min-height"], "0", "ancestor main min-height 0");
+    assert.equal(old.root.props["max-height"], "100%", "ancestor root max-height 100%");
+    assert.equal(old.sandbox.__mhScrollRepair(), "ok", "repair bisa diulang setelah SPA ganti kontainer");
+    // WebView modern: dvh/cqw dikenal -> tidak disentuh sama sekali.
+    const modern = runLayout(() => true);
+    assert.equal(modern.css(), null, "WebView modern tanpa CSS compat");
+    assert.equal(modern.sandbox.__mhScrollFix, undefined, "WebView modern tanpa repair scroll");
+    assert.deepEqual(modern.feed.props, {}, "kontainer chat modern tidak diubah");
+    ok("scroll chat WebView lama: feed dipaksa scrollable, modern tidak disentuh");
+  }
+
   console.log(`\nSELFTEST LULUS (${passed} grup pemeriksaan)`);
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
